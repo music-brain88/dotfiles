@@ -101,21 +101,55 @@ is_our_panel() {
   grep -qx -- 'panel' <<<"$cmdline" && grep -qx -- "--app-id=$app_id" <<<"$cmdline"
 }
 
-# 動いている panel の「PID 絵柄」を表示して 0 を返す。動いていなければ 1 を返す。
-# pid ファイルが自分の panel 以外を指していたら、プロセスには触らず、pid ファイルだけを消す
-# Prints "PID scene" of the running panel and returns 0, or returns 1 when none runs.
-# When the pid file names anything but our panel, only the pid file is removed; the process is left alone
-running_panel() {
+# pid ファイルを読み、状態を次のどれか 1 行で表示する。ファイルもプロセスも変えない (ロックの外から呼んでよい)。
+#   running <PID> <絵柄>  pid ファイルの PID が自分の panel
+#   stale <PID>           pid ファイルはあるが、PID が自分の panel ではない。古い pid ファイルか、
+#                         start が pid ファイルを書いた直後で、まだ kitten panel に置き換わる前かのどちらか
+#   none                  pid ファイルが無い
+# Reads the pid file and prints one line, changing neither files nor processes (safe outside the lock):
+#   running <PID> <scene>  the PID in the pid file is our panel
+#   stale <PID>            a pid file exists but its PID is not our panel: either a stale file, or start has
+#                          just written it and the child has not exec'd into kitten panel yet
+#   none                   no pid file
+panel_state() {
   local pid="" scene=""
-  [[ -f "$pid_file" ]] || return 1
-  read -r pid scene <"$pid_file" || true
-  if [[ "$pid" =~ ^[0-9]+$ ]] && is_our_panel "$pid"; then
-    printf '%s %s\n' "$pid" "$scene"
+  if [[ ! -f "$pid_file" ]]; then
+    echo "none"
     return 0
   fi
-  log "pid ファイルが自分の panel を指していないので消す / removing a stale pid file (pid=${pid:-none})"
-  rm -f "$pid_file"
-  return 1
+  read -r pid scene <"$pid_file" || true
+  if [[ "$pid" =~ ^[0-9]+$ ]] && is_our_panel "$pid"; then
+    printf 'running %s %s\n' "$pid" "$scene"
+  else
+    printf 'stale %s\n' "${pid:-none}"
+  fi
+}
+
+# 動いている panel の「PID 絵柄」を表示して 0 を返す。動いていなければ 1 を返す。
+# pid ファイルが自分の panel 以外を指していたら、プロセスには触らず、pid ファイルだけを消す。
+# pid ファイルを消すので、ロックの中 (start・stop・restart・switch・toggle) からだけ呼ぶ。
+# ロックの外で消すと、別の start が書いた直後の pid ファイルを消してしまうことがある (#844 のレビュー)
+# Prints "PID scene" of the running panel and returns 0, or returns 1 when none runs.
+# When the pid file names anything but our panel, only the pid file is removed; the process is left alone.
+# Because it removes the pid file, call it only under the lock (start, stop, restart, switch, toggle):
+# removing it outside the lock could delete a file another start has just written (review on #844)
+running_panel() {
+  local state pid scene
+  read -r state pid scene < <(panel_state)
+  case "$state" in
+    running)
+      printf '%s %s\n' "$pid" "$scene"
+      return 0
+      ;;
+    stale)
+      log "pid ファイルが自分の panel を指していないので消す / removing a stale pid file (pid=$pid)"
+      rm -f "$pid_file"
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 # hyprpaper の層が出るまで待つ。同じ背景の層では後から作った面が上に描かれるので、panel は hyprpaper より後に作る。
@@ -212,23 +246,38 @@ stop() {
   log "止めた / stopped: pid=$pid scene=$scene"
 }
 
-# 今の絵柄 (動いていなければ既定の絵柄) を表示する / prints the current scene, or the default when stopped
+# 今の絵柄 (動いていなければ既定の絵柄) を表示する。読むだけで、pid ファイルは消さない
+# Prints the current scene, or the default when stopped; read-only, never removes the pid file
 current_scene() {
-  local scene
-  if read -r _ scene < <(running_panel) && [[ -n "$scene" ]]; then
+  local state scene
+  read -r state _ scene < <(panel_state)
+  if [[ "$state" == "running" && -n "$scene" ]]; then
     printf '%s\n' "$scene"
   else
     printf '%s\n' "$default_scene"
   fi
 }
 
+# 状態を表示する。読むだけで、pid ファイルもプロセスも変えない。ロックも取らない
+# (start は panel の層を最大 panel_wait_seconds 秒待つあいだロックを持つので、取ると status がその間止まる)。
+# pid ファイルが自分の panel を指していないときは、古いファイルか起動の途中かを区別できないので、断定せずに表示する
+# Prints the state; read-only, it changes neither the pid file nor processes, and takes no lock
+# (start holds the lock for up to panel_wait_seconds while it waits for the layer, so status would stall).
+# A pid file not naming our panel may be stale or mid-start, which cannot be told apart, so it is reported as such
 status() {
-  local running
-  if running="$(running_panel)"; then
-    printf 'running: %s\n' "$running"
-  else
-    printf 'stopped (default scene: %s)\n' "$default_scene"
-  fi
+  local state pid scene
+  read -r state pid scene < <(panel_state)
+  case "$state" in
+    running)
+      printf 'running: %s %s\n' "$pid" "$scene"
+      ;;
+    stale)
+      printf 'stale pid file (pid=%s): not our panel; a leftover file, or a start still in progress. The next start or stop removes a leftover file\n' "$pid"
+      ;;
+    *)
+      printf 'stopped (default scene: %s)\n' "$default_scene"
+      ;;
+  esac
 }
 
 usage() {
