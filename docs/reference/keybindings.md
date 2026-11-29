@@ -434,6 +434,7 @@ Neovimのキーバインドは量が多いため、別ドキュメントにま�
 | `.config/hypr/hyprland.lua` | Hyprland メイン設定(エントリ。ほかのファイルを `require` で読む) |
 | `.config/hypr/monitors.lua` | Hyprland モニターの配置と、フタに合わせた内蔵画面の有効・無効 |
 | `.config/hypr/plugins.lua` | Hyprland プラグイン(hyprtasking)の設定。俯瞰のジェスチャーもここ |
+| `.config/hypr/machine.lua` | 機械ごとの機能表。動く壁紙などを機械ごとに有効にする([hyprland-config.md](./hyprland-config.md)) |
 
 キーバインドを追加・変更したい場合は [customize-keybindings.md](../how-to/customize-keybindings.md) を参照してください。
 

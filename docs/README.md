@@ -52,6 +52,7 @@
 - [reference/directory-structure.md](./reference/directory-structure.md) - ディレクトリ構造
 - [reference/nix-modules.md](./reference/nix-modules.md) - Nixモジュール構成
 - [reference/keybindings.md](./reference/keybindings.md) - Fish/Tmux/Hyprlandのキーバインド
+- [reference/hyprland-config.md](./reference/hyprland-config.md) - Hyprland の設定ファイルの役割、機械ごとの機能表、動く壁紙の操作
 - [reference/neovim-config.md](./reference/neovim-config.md) - Neovimの設定ファイル構成とキーバインド
 - [reference/ci-cd-pipeline.md](./reference/ci-cd-pipeline.md) - CI/CDパイプラインの仕様
 - [reference/fontconfig.md](./reference/fontconfig.md) - フォント設定

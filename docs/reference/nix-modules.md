@@ -132,6 +132,8 @@ native profile では、デスクトップの設定が名前で指名する次�
 
 配色やフォントを変えたときは、`mocha_arch.svg` の色と `package.nix` のフォントのファイルを直し、`mise run nix:switch` で作り直します。画像だけを確かめるときは `nix build .#mocha-arch-wallpaper` で単体ビルドします。
 
+デスクトップ機 (`hexagon`) では、この静止画の上に、kitty の panel で端末を貼った動く壁紙が重なります。動く壁紙を止めると、この静止画が見えます。動く壁紙の起動のしかたと切り替え方は [hyprland-config.md](./hyprland-config.md#動く壁紙--animated-wallpaper) にあります (Issue #843)。
+
 ### terminal-browser.nix
 
 `terminal-browser.nix` は、device-auth の承認ページを herdr の pane で開くブラウザ terminal-browser に関する次の 4 つを管理します (Issue #701)。`home.nix` は native profile のときだけこのモジュールを読み込みます。WSL 機では ConPTY が kitty graphics を通さないので、terminal-browser は描画できないからです。
