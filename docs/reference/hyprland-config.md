@@ -25,8 +25,8 @@
 | `hyprpaper.conf` | 静止画の壁紙 (hyprpaper) の設定 |
 | `hypridle.conf` / `hyprlock.conf` | 画面の消灯とロックの設定 |
 | `scripts/animated_wallpaper.sh` | 動く壁紙の起動・停止・絵柄の切り替え |
-| `animated_wallpaper/kitty.conf` | 動く壁紙の kitty の設定 (配色・文字の大きさ・描画の頻度・入力) |
-| `animated_wallpaper/cava.conf` | 絵柄 `cava` の設定 (音の入力・色・フレームレート) |
+| `animated_wallpaper/kitty.conf` | 動く壁紙の kitty の設定 (配色・地の透明・文字の大きさ・描画の頻度・入力) |
+| `animated_wallpaper/cava.conf` | 絵柄 `cava` の設定 (音の入力・色・フレームレート・バーの高さ) |
 
 ---
 
@@ -89,17 +89,32 @@
 
 | 絵柄 | 流すコマンド | 色 | 速さの設定 |
 |---|---|---|---|
-| `cmatrix` (既定) | `cmatrix -b -u 6 -C green` | `-C green` は、`kitty.conf` の 16 色の green (Mocha の green `#A6E3A1`) で描かれる | `-u` は描き直しの間隔 (0〜10、既定 4、大きいほど遅い) |
-| `cava` | `cava -p animated_wallpaper/cava.conf` | `cava.conf` の `[color]` で、下から上へ Mocha の teal から red へのグラデーション | `cava.conf` の `framerate` (既定 60 を 30 に下げている) |
+| `cmatrix` | `cmatrix -b -u 6 -C green` | `-C green` は、`kitty.conf` の 16 色の green (Mocha の green `#A6E3A1`) で描かれる | `-u` は描き直しの間隔 (0〜10、既定 4、大きいほど遅い) |
+| `cava` (既定) | `cava -p animated_wallpaper/cava.conf` | `cava.conf` の `[color]` で、下から上へ Mocha の teal から red へのグラデーション | `cava.conf` の `framerate` (既定 60 を 30 に下げている) |
 
-kitty の地の色は、静止画の壁紙と同じ Mocha の base (`#1E1E2E`) である。kitty 自身の描画の頻度は、`kitty.conf` の `repaint_delay` (既定 10 ms を 33 ms に上げている) で抑えている。
+kitty の地は透明 (`kitty.conf` の `background_opacity 0.0`) なので、動く壁紙の後ろに hyprpaper の静止画 (Arch のグリフと `I use Arch btw` の文字) が透けて見え、その手前でバーや文字が動く。kitty が透明にするのは、地の色が `kitty.conf` の `background` (`#1E1E2E`、静止画の地と同じ Mocha の base) と同じセルだけである。絵柄のコマンドが自分で地の色を塗ったセルは透けない。kitty 自身の描画の頻度は、`kitty.conf` の `repaint_delay` (既定 10 ms を 33 ms に上げている) で抑えている。
 
 `cava` は、既定の出力 (スピーカー) の音を PulseAudio の API で拾う (`cava.conf` の `method = pulse`)。音が鳴っていないときは、画面の下端に平らなバーの頭だけが出る。音が無い状態が 5 秒続くと、cava は FFT と描画を止める (`sleep_timer = 5`)。
 
+cava は地の色を塗らない (文字の色だけを出す) ので、`kitty.conf` の透明な地がそのまま効く。cmatrix は、すべての文字の地を 16 色の 0 番 (`kitty.conf` の `color0`、`#45475A`) で塗る。Arch の cmatrix 2.0 が ncurses の `use_default_colors` を使わずにビルドされていて、地を既定の色にできないからである。`kitty.conf` は `transparent_background_colors #45475A` で 0 番の色の地も透明にしている。`color0` を変えるときは、この色も同じ値に変える。
+
+### バーの高さ
+
+`cava.conf` の `max_height = 20` は、cava のバーの高さを端末の高さの 20% までに抑え、透けて見える静止画の文字にバーが重ならないようにする。値の根拠は次の位置である。位置は 3840x1600 の画面 (hexagon の DP-3) で、静止画の PNG の画素から測った。
+
+| 要素 | 画面の y (上から) | 高さに対する割合 |
+|---|---|---|
+| Arch のグリフ | 433〜963 | 27〜60% |
+| 文字 `I use Arch btw` | 1074〜1163 | 67〜73% |
+| 文字の下の空き | 1164〜1599 (436px) | 27% |
+| `max_height = 20` のバーが届く範囲 | 1280〜1599 (320px) | 80〜100% |
+
+既定の `max_height = 100` のままでは、音楽を流したときにバーが y = 953 まで伸び、文字に重なった (hexagon で確認)。20% にすると、バーの上端は文字の下端より約 115px 下に収まる。静止画の絵柄の位置 (`tools/wallpaper/mocha_arch.svg`) か画面の縦横比が変わったときは、上の表を測り直して `max_height` を見直す。
+
 ### 既定の絵柄を替える
 
-- その場だけ替えるときは、`animated_wallpaper.sh switch cava` を打つ。次にログインしたときは既定の絵柄に戻る。
-- いつも流す絵柄を替えるときは、`scripts/animated_wallpaper.sh` の先頭近くの `default_scene="cmatrix"` の 1 行を書き換え、`mise run nix:switch` で配ってから `animated_wallpaper.sh restart <絵柄>` を打つ。
+- その場だけ替えるときは、`animated_wallpaper.sh switch cmatrix` を打つ。次にログインしたときは既定の絵柄に戻る。
+- いつも流す絵柄を替えるときは、`scripts/animated_wallpaper.sh` の先頭近くの `default_scene="cava"` の 1 行を書き換え、`mise run nix:switch` で配ってから `animated_wallpaper.sh restart <絵柄>` を打つ。
 - 絵柄を足すときは、同じスクリプトの `scene_command` の `case` に、絵柄の名前と流すコマンドを足す。
 
 ### pid ファイル
@@ -122,6 +137,7 @@ sudo pacman -S kitty cava cmatrix
 
 - **hyprpaper の層が 10 秒以内に出なかったとき**: `start` は待つのをやめ、そのまま kitty の panel を起動する。hyprpaper が入っていない機械や落ちた機械でも、動く壁紙は出る。スクリプトは `hl.exec_cmd` で裏で動くので、待っている間も Hyprland の起動は止まらない。時間切れはログに書く。
 - **hyprpaper があとから起動し直されたとき**: hyprpaper の面が動く壁紙より後に作られるので、静止画が上に来て、動く壁紙が隠れる。`animated_wallpaper.sh restart` を打つと、panel が作り直されて静止画の上に戻る。hexagon では、動く壁紙の後に別の背景の面を作って隠し、`restart` で上に戻ることを確かめた。hyprpaper そのものを起動し直しての確認は、まだしていない。
+- **静止画の絵柄を変えたとき**: cava のバーの高さ (`cava.conf` の `max_height`) は、静止画の文字の位置に合わせて決めた値である。`tools/wallpaper/mocha_arch.svg` の絵柄の位置か、画面の縦横比が変わったら、「バーの高さ」の節の表を測り直して値を見直す。
 - **絵柄のコマンドが終わったとき**: kitty の panel も一緒に閉じ、静止画が見える状態に戻る。たとえば `cava.conf` で `method = pipewire` を指定すると、音声を PulseAudio が受け持つ機械 (hexagon) では cava がすぐに終わる。panel が消えたときは、ログと `animated_wallpaper.sh status` で確かめる。
 - **入力**: panel は `--focus-policy=not-allowed` で起動するので、キーボードの入力を受け取らない。マウスについては、`kitty.conf` の `clear_all_mouse_actions yes` が、クリック・スクロール・選択の操作をすべて外す。壁紙の上でもカーソルは矢印のまま (`default_pointer_shape arrow`) で、止まっていても隠れない (`mouse_hide_wait 0`)。panel は layer-shell の面なので、`hyprctl clients` には出ず、ウィンドウの切り替えの対象にもならない。
 - **モニターが複数あるとき**: kitty の panel は 1 つの出力にしか出せない。今のスクリプトは出力を指定しないので、Hyprland が選んだ 1 枚にだけ動く壁紙が出て、ほかのモニターは静止画のままになる。hexagon のモニターは 1 枚 (DP-3) である。

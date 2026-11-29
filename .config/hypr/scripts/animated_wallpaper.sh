@@ -23,7 +23,7 @@ set -euo pipefail
 
 # 既定の絵柄。いつも流す絵柄を替えるときは、この 1 行だけを書き換える
 # The default scene; to change the scene for good, edit this one line
-default_scene="cmatrix"
+default_scene="cava"
 
 # hyprpaper の層が出るのを待つ上限 (秒) / how long to wait for hyprpaper's layer, in seconds
 hyprpaper_wait_seconds=10
