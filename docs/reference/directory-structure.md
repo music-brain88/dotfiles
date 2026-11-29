@@ -89,7 +89,7 @@ dotfiles/
 
 | Directory | Description |
 |-----------|-------------|
-| `hypr/` | Hyprland 設定 (Wayland)。`hyprpaper.conf` は、Nix が置いた `~/.local/share/wallpapers/mocha_arch.png` を全モニターに `cover` で貼る (Issue #840) |
+| `hypr/` | Hyprland 設定 (Wayland)。`hyprpaper.conf` は、Nix が置いた `~/.local/share/wallpapers/mocha_arch.png` を全モニターに `cover` で貼る (Issue #840)。`machine.lua` は、ホスト名で機械を見分ける機能表で、表に無い機械ではすべての機能が無効になる。`scripts/animated_wallpaper.sh` は、kitty の panel で背景の層に端末を貼る動く壁紙を起動・停止し、絵柄 (`cava` / `cmatrix`) を切り替える。`animated_wallpaper/` には、その kitty の設定 `kitty.conf` と cava の設定 `cava.conf` を置く。動く壁紙は、機能表で有効な `hexagon` でだけ起動時に動く (Issue #843)。各ファイルの役割と使い方は [hyprland-config.md](./hyprland-config.md) |
 
 ### Notifications & Session
 
