@@ -42,6 +42,10 @@
       recursive = true;
     };
 
+    # GTK3 のスタイルの上書き(CSD の影の余白を消す。gtk.css だけを配り、settings.ini などは機械ごとのまま)
+    # GTK3 style override (drops the CSD shadow margin); only gtk.css is deployed, settings.ini etc. stay per machine
+    ".config/gtk-3.0/gtk.css".source = ../../.config/gtk-3.0/gtk.css;
+
     # Mako config
     ".config/mako" = {
       source = ../../.config/mako;

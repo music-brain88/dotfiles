@@ -95,6 +95,7 @@ dotfiles/
 
 | Directory | Description |
 |-----------|-------------|
+| `gtk-3.0/` | GTK3 のスタイルの上書き (`gtk.css` のみ。CSD の影の余白を消す) |
 | `mako/` | Mako 通知デーモン設定 (Wayland) |
 | `systemd/` | systemd user units (`user/hyprland-session.target`) |
 
@@ -170,7 +171,7 @@ Home Manager の設定は、`nix/modules/` の下でモジュールに分けて�
 | `neovim.nix` | Neovim + LSP + formatters |
 | `dev-tools.nix` | 開発ツール (Docker, AWS CLI, kubectl, etc.) |
 | `fonts.nix` | フォント |
-| `desktop.nix` | GUI 設定群 (hypr, waybar, wezterm, alacritty, wofi, mako, mpd, ncmpcpp, fontconfig) と、`tools/wallpaper/` から描いた壁紙の配置 — native profile のみ |
+| `desktop.nix` | GUI 設定群 (hypr, waybar, wezterm, alacritty, wofi, gtk-3.0 の gtk.css, mako, mpd, ncmpcpp, fontconfig) と、`tools/wallpaper/` から描いた壁紙の配置 — native profile のみ |
 | `terminal-browser.nix` | terminal-browser (device-auth の承認ページを herdr の pane で開くブラウザ) と、その既定の挙動を止める設定 — native profile のみ |
 | `wsl.nix` | WSL 固有: Obsidian vault symlink と Windows 側 WezTerm/Alacritty 設定の配布 — wsl profile のみ |
 

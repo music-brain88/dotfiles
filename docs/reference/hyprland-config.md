@@ -198,7 +198,7 @@ wdisplays は、Hyprland と同じく OS の層として pacman で入れる ([t
 sudo pacman -S wdisplays
 ```
 
-wdisplays のウィンドウは、`window_rules.lua` のルールで浮かせて画面の中央に出す。wdisplays が無い機械でも、保存のキーはいまの配置をそのまま保存できる。
+wdisplays のウィンドウは、`window_rules.lua` のルールで浮かせて画面の中央に出す。wdisplays は GTK3 のアプリで、自前のタイトルバーの影のための透明な余白を持つ。この余白があると、Hyprland の上では中身がウィンドウの枠から右下へずれて描かれ、閉じるボタンが枠の外に切れる。`.config/gtk-3.0/gtk.css` がこの影と余白を消す (GTK3 のアプリ全部に効く)。wdisplays が無い機械でも、保存のキーはいまの配置をそのまま保存できる。
 
 ### テスト
 

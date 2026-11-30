@@ -1,0 +1,17 @@
+/*
+ * GTK3 のアプリが自前で描くタイトルバー(CSD)の影と、影のための透明な余白を消す。
+ * 余白があると、Hyprland の上で wdisplays の中身がウィンドウの枠から右下へ余白のぶんだけずれて描かれ、
+ * 右端のボタン(閉じるボタン)が枠の外に切れて、見えているボタンと当たり判定が合わなくなる(#848)。
+ * タイル型のコンポジタでは枠と影を Hyprland が描くので、アプリ側の影は要らない。
+ *
+ * Drop the shadow of GTK3 client-side decorations and the transparent margin reserved for it.
+ * With the margin, wdisplays on Hyprland is drawn shifted right and down inside its window box by the margin:
+ * the rightmost (close) button is clipped away and the visible buttons no longer match the hit areas (#848).
+ * On a tiling compositor Hyprland draws the border and the shadow, so the client-side one is not needed.
+ */
+decoration,
+decoration:backdrop {
+  box-shadow: none;
+  margin: 0;
+  border: none;
+}
