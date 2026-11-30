@@ -55,9 +55,15 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
   WTLOAD_ATUIN    atuin command (default: atuin) / atuin の代わりに呼ぶコマンド
   WTLOAD_RENAME   commander_rename.sh   WTLOAD_GATE  close_gate.sh
   WTLOAD_GPG      gpg_cache_check.sh    WTLOAD_MAIL  claude_mail.sh
-  WTLOAD_SYNC_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
-  ATUIN_DB_PATH and the atuin config (db_path) are honoured as atuin does.
-  ATUIN_DB_PATH と atuin の設定(db_path)は、atuin と同じ順で読む。
+  WTLOAD_SYNC_TIMEOUT, WTLOAD_INFO_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
+  history.db is looked up as ATUIN_DB_PATH, then the "client db path" line of
+  atuin info (only without ATUIN_DB_PATH, after atuin sync; it applies db_path
+  of the atuin config), then the known defaults ($ATUIN_HOME/data,
+  ~/.atuin/data, $XDG_DATA_HOME/atuin) only when atuin info cannot answer.
+  history.db の置き場は、ATUIN_DB_PATH → atuin info の「client db path」の行
+  (ATUIN_DB_PATH が無いときだけ、atuin sync の後に呼ぶ。atuin の設定の db_path は
+  atuin info が反映する)の順に求め、atuin info が答えられないときだけ既知の既定
+  ($ATUIN_HOME/data・~/.atuin/data・$XDG_DATA_HOME/atuin)を順に試す。
 """
 
 import datetime as dt
@@ -119,6 +125,7 @@ def env_seconds(name, default):
 
 
 SYNC_TIMEOUT = env_seconds("WTLOAD_SYNC_TIMEOUT", 15)
+INFO_TIMEOUT = env_seconds("WTLOAD_INFO_TIMEOUT", 5)
 SSH_TIMEOUT = env_seconds("WTLOAD_SSH_TIMEOUT", 15)
 GH_TIMEOUT = env_seconds("WTLOAD_GH_TIMEOUT", 20)
 GPG_TIMEOUT = 20
@@ -496,33 +503,102 @@ def read_row(command):
 # ---------------------------------------------------------------------------
 # atuin history / atuin の履歴
 # ---------------------------------------------------------------------------
-def atuin_db_path():
-  """Where atuin keeps history.db: ATUIN_DB_PATH, then db_path of config.toml, then the default
+def home_short(path):
+  """Print the home directory as ~ (the output can be pasted in public) / ホームを ~ に縮める"""
+  home = os.path.expanduser("~")
+  if path == home:
+    return "~"
+  return "~" + path[len(home):] if path.startswith(home + "/") else path
 
-  atuin の history.db の置き場。ATUIN_DB_PATH → config.toml の db_path → 既定 の順。
+
+def env_db_path():
+  """The place set by ATUIN_DB_PATH, else None / ATUIN_DB_PATH で決まった置き場
+
+  It is read without running atuin, so it is used before atuin info. The
+  db_path of config.toml is not read here: atuin 18.24.8 picks its config file
+  by five steps with an exception, and copying that rule would read a file
+  atuin does not use. atuin info answers with db_path applied.
+  atuin を動かさずに読めるので、atuin info より先に使う。config.toml の db_path は
+  ここでは読まない。atuin 18.24.8 は設定ファイルを 5 段の決まりと例外で選ぶので、
+  決まりを書き写すと atuin が使わないファイルを読みうる。db_path は atuin info が
+  反映して答える。
   """
   value = os.environ.get("ATUIN_DB_PATH")
-  if value:
-    return norm_path(value)
-  config_dir = os.environ.get("ATUIN_CONFIG_DIR") or os.path.join(
-    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "atuin")
-  try:
-    with open(os.path.join(config_dir, "config.toml"), encoding="utf-8") as f:
-      text = f.read()
-  except OSError:
-    text = ""
-  if text:
-    found = None
-    try:
-      import tomllib
-      found = tomllib.loads(text).get("db_path")
-    except Exception:  # noqa: BLE001 - an unreadable config falls back to a plain match
-      m = re.search(r"""^\s*db_path\s*=\s*["']([^"']*)["']""", text, re.M)
-      found = m.group(1) if m else None
-    if isinstance(found, str) and found:
-      return norm_path(found)
+  return norm_path(value) if value else None
+
+
+INFO_DB_LINE = re.compile(r"^\s*client db path:\s*(.*?)\s*$")
+
+
+def info_db_path(atuin_cmd):
+  """(path, None) from the "client db path" line of atuin info, or (None, reason)
+
+  atuin info の「client db path」の行から置き場を読む。読めなければ (None, 理由)。
+  atuin itself answers, so a new default of atuin is followed. The value is
+  quoted in some versions and bare in others; both are accepted.
+  atuin 自身が答えるので、atuin が既定を変えても追従する。値は版によって二重引用符で
+  囲まれたり囲まれなかったりするので、両方を受ける。
+  atuin info opens the database and creates atuin's files on a machine without
+  them, as atuin sync does; so it is called only after atuin sync (step 2).
+  atuin info は DB を開き、DB が無い機械では atuin sync と同じく atuin のファイルを作る。
+  そのため手順 2 の atuin sync の後にだけ呼ぶ。
+  """
+  code, out, err = run([atuin_cmd, "info"], timeout=INFO_TIMEOUT)
+  if code == 124:
+    return None, f"atuin info が {INFO_TIMEOUT:g} 秒で終わらなかった"
+  if code != 0:
+    return None, f"atuin info が失敗した({first_line(err or out) or f'exit {code}'})"
+  for line in out.splitlines():
+    m = INFO_DB_LINE.match(ANSI.sub("", line))
+    if not m:
+      continue
+    value = m.group(1)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+      value = value[1:-1]
+    if value:
+      return norm_path(value), None
+  return None, "atuin info に client db path の行が無い"
+
+
+def default_db_paths():
+  """atuin's known defaults, newest first / atuin の既知の既定(新しい順)
+
+  $ATUIN_HOME/data (when set), ~/.atuin/data (atuin 18.24), $XDG_DATA_HOME/atuin (older).
+  """
+  places = []
+  atuin_home = os.environ.get("ATUIN_HOME")
+  if atuin_home:
+    places.append(os.path.join(norm_path(atuin_home), "data", "history.db"))
+  places.append(os.path.join(os.path.expanduser("~/.atuin"), "data", "history.db"))
   data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-  return os.path.join(data, "atuin", "history.db")
+  places.append(os.path.join(norm_path(data), "atuin", "history.db"))
+  return list(dict.fromkeys(places))
+
+
+def atuin_db_places(atuin_cmd):
+  """The places to look for history.db, in order, and how they were found
+
+  history.db を探す置き場(順に試す)と、その求め方。(置き場の並び, 求め方) を返す。
+  ATUIN_DB_PATH -> atuin info -> the known defaults. The defaults are tried
+  only when atuin info fails, times out or has no line. atuin_cmd is None on a
+  machine without atuin; atuin info is not run then, so only the defaults are
+  tried (db_path of config.toml cannot be read there).
+  ATUIN_DB_PATH → atuin info → 既知の既定 の順。既知の既定は、atuin info が失敗・
+  時間切れ・行が読めないときだけ試す。atuin が無い機械では atuin_cmd が None で、
+  atuin info を呼ばないので、既知の既定だけを探す(config.toml の db_path は読めない)。
+  """
+  path = env_db_path()
+  if path:
+    return [path], "ATUIN_DB_PATH の値"
+  reason = None
+  if atuin_cmd:
+    path, reason = info_db_path(atuin_cmd)
+    if path:
+      return [path], "atuin info の答え"
+  how = "既知の既定"
+  if reason:
+    how = f"{reason}ので、既知の既定を探した"
+  return default_db_paths(), how
 
 
 class History:
@@ -534,11 +610,15 @@ class History:
     self.con = con
 
   @classmethod
-  def open(cls):
+  def open(cls, atuin_cmd):
     """(History, None) or (None, reason) / 開けなければ理由を返す"""
-    path = atuin_db_path()
-    if not os.path.isfile(path):
-      return None, "atuin の履歴の DB が無い"
+    places, how = atuin_db_places(atuin_cmd)
+    path = next((p for p in places if os.path.isfile(p)), None)
+    if path is None:
+      # Name the places, so that "not found" is not read as "atuin is not used".
+      # 探した置き場を出し、「見つけられない」を「atuin を使っていない」と読ませない。
+      return None, (f"atuin の履歴の DB を見つけられない(探した置き場: "
+                    f"{'・'.join(home_short(p) for p in places)}。{how})")
     try:
       con = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True, timeout=5)
       columns = {row[1] for row in con.execute("pragma table_info(history)")}
@@ -1388,7 +1468,7 @@ def step_units(ctx, rep):
   if not ctx.main_root:
     rep.line("作業単位: 出していない(git リポジトリの外)")
     return
-  ctx.history, ctx.history_reason = History.open()
+  ctx.history, ctx.history_reason = History.open(ctx.atuin_cmd if ctx.atuin else None)
   if ctx.history is None:
     if not ctx.atuin:
       ctx.history_reason = "atuin が無い"
