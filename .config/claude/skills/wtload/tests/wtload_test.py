@@ -221,7 +221,7 @@ class Fixture:
     self.row(end, "gh pr list --state open", self.main, session=session, host=host)
 
   def state(self, as_of=AS_OF, workers="", nxt="- PR #1 のマージ可否を判定する", extra="",
-            name="state_commander-proj.md"):
+            name="state_commander-proj.md", remaining=""):
     text = textwrap.dedent(f"""\
       ---
       name: state-commander-proj
@@ -247,6 +247,8 @@ class Fixture:
 
       {nxt}
       """) + extra
+    if remaining:
+      text = text.replace("## 残っているもの\n", "## 残っているもの\n\n" + remaining + "\n", 1)
     with open(os.path.join(self.mem, name), "w") as f:
       f.write(text)
 
@@ -464,6 +466,88 @@ class QuietConditionTest(Base):
     full = self.run_ok("--full")
     self.assertNotIn("留守のあいだの出来事なし", full)
     self.assertIn("■ feat/cleanup — 片付けを待っている(/wtclean)", full)
+
+
+class OutsideTest(Base):
+  """Units the state file marks 別のセッションの管轄 are folded into one line"""
+
+  def _outside(self, remaining=None, as_of=AS_OF, moved=True, other=True):
+    fx = self.fx
+    wt = fx.worktree("other")
+    fx.row(AS_OF + HOUR if moved else AS_OF - DAY, "git status", wt)
+    fx.pr(5, "feat/other", merge="DIRTY")
+    if other:
+      mine = fx.worktree("mine")
+      fx.row(AS_OF + 2 * HOUR, "git status", mine)
+    fx.state(as_of=as_of, remaining="- [別のセッションの管轄] PR #5 別のセッションの PR" if remaining is None else remaining)
+    return wt
+
+  def test_a_folded_into_one_line(self):
+    self._outside()
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/mine"])
+    self.assertIn("・別のセッションの管轄: 1 単位", out)
+
+  def test_b_only_outside_units_keep_the_quiet(self):
+    self._outside(other=False)
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertNotIn("■", out)
+
+  def test_c_waiting_ask_is_named_with_a_mark(self):
+    wt = self._outside(other=False)
+    self.fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt commander-proj "【相談】feat/other: どうする"', wt)
+    out = self.run_ok()
+    self.assertIn("■ feat/other — 司令塔の番: 返事を待っている【相談】(別のセッションの管轄)", out)
+
+  def test_d_stale_unit_is_named(self):
+    fx = self.fx
+    wt = fx.worktree("old")
+    fx.row(NOW - 20 * DAY, "git status", wt)
+    mine = fx.worktree("mine")
+    fx.row(AS_OF + 2 * HOUR, "git status", mine)  # a resume that is not quiet / 静かでない再開
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {wt} 持ち主が居ない")
+    out = self.run_ok()
+    self.assertIn("■ feat/old — 放置(別のセッションの管轄)", out)
+    self.assertNotIn("・別のセッションの管轄", out)
+
+  def test_e_full_names_them(self):
+    self._outside()
+    out = self.run_ok("--full")
+    self.assertIn("■ feat/other — 司令塔の番: main と衝突している(DIRTY。worker に差し戻すか、利用者に上げる)(別のセッションの管轄)", out)
+    self.assertNotIn("・別のセッションの管轄", out)
+
+  def test_f_old_state_file_marks_are_not_used(self):
+    self._outside(as_of=NOW - 20 * DAY)
+    out = self.run_ok()
+    self.assertIn("■ feat/other — 司令塔の番: main と衝突している", out)
+    self.assertNotIn("別のセッションの管轄", out)
+
+  def test_g_pr_of_another_repository_is_not_used(self):
+    self._outside(remaining="- [別のセッションの管轄] PR other/repo#5 ほかのリポジトリ")
+    self.assertIn("■ feat/other — 司令塔の番", self.run_ok())
+    self.tearDown()
+    self.setUp()
+    self._outside(remaining="- [別のセッションの管轄] PR Owner/Proj#5 このリポジトリ")
+    self.assertIn("・別のセッションの管轄: 1 単位", self.run_ok())
+
+  def test_h_worktree_lines_bind_too(self):
+    fx = self.fx
+    plain = fx.worktree("plain")
+    fx.row(AS_OF + HOUR, "git status", plain)
+    quoted = fx.worktree("quoted")
+    fx.row(AS_OF + HOUR, "git status", quoted)
+    mine = fx.worktree("mine")
+    fx.row(AS_OF + 2 * HOUR, "git status", mine)
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {plain} 補足\n- [別のセッションの管轄] worktree `{quoted}` 補足")
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/mine"])
+    self.assertIn("・別のセッションの管轄: 2 単位", out)
+
+  def test_marks_are_read_like_the_close_gate(self):
+    text = "## 残っているもの\n\n- [別のセッションの管轄] PR #7 x\n- [マージ待ち] PR #8\n* [別のセッションの管轄] PR owner/proj#9\n" \
+           "- [別のセッションの管轄] PR other/x#10\n- [別のセッションの管轄] worktree `/a b/c` y\n"
+    self.assertEqual(wtload.outside_marks(text, "owner/proj"), ({7, 9}, {"/a b/c"}))
 
 
 class PerBranchGhTest(Base):

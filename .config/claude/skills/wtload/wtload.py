@@ -664,6 +664,54 @@ def state_workers(text):
   return out
 
 
+SEC_REMAINING = "残っているもの"
+OUTSIDE_TAG = "別のセッションの管轄"
+OUTSIDE_FOLD = "別のセッションの管轄"
+REPO_RE = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+REMAINING_ITEM = re.compile(r"^\s*[-*]\s+\[([^\]]+)\]\s*(.*)$")
+REMAINING_PR = re.compile(rf"^PR\s*({REPO_RE})?#([0-9]+)")
+REMAINING_WT_QUOTED = re.compile(r"^worktree\s+`([^`]+)`")
+REMAINING_WT = re.compile(r"^worktree\s+([^\s`]+)")
+
+
+def own_repo(top):
+  """owner/repo of this repository from the origin URL, as close_gate.sh does
+
+  自分のリポジトリの owner/repo を origin の URL から求める(close_gate.sh と同じ)。
+  """
+  code, out, _ = run(["git", "-C", top, "remote", "get-url", "origin"], timeout=15)
+  url = out.strip().rstrip("/") if code == 0 else ""
+  url = url[:-4] if url.endswith(".git") else url
+  m = re.search(rf"[/:]({REPO_RE})$", url)
+  return m.group(1) if m else None
+
+
+def outside_marks(text, own):
+  """(PR numbers, worktree paths) that "残っているもの" marks as 別のセッションの管轄
+
+  「残っているもの」が別のセッションの管轄とした (PR の番号, worktree のパス)。
+  The lines are read as close_gate.sh's parse_remaining reads them. A PR line
+  with an owner/repo qualifier counts only when it names this repository.
+  行は close_gate.sh の parse_remaining と同じに読む。owner/repo の修飾子が付いた
+  PR の行は、このリポジトリを名指ししているときだけ使う。
+  """
+  prs, trees = set(), set()
+  for line in section_lines(text, SEC_REMAINING):
+    m = REMAINING_ITEM.match(line)
+    if not m or m.group(1) != OUTSIDE_TAG:
+      continue
+    rest = m.group(2)
+    pr = REMAINING_PR.match(rest)
+    if pr:
+      if pr.group(1) is None or (own and pr.group(1).lower() == own.lower()):
+        prs.add(int(pr.group(2)))
+      continue
+    tree = REMAINING_WT_QUOTED.match(rest) or REMAINING_WT.match(rest)
+    if tree:
+      trees.add(norm_path(tree.group(1)))
+  return prs, trees
+
+
 AS_OF_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
 
 
@@ -883,6 +931,7 @@ class Unit:
     self.rank = None
     self.turn = None
     self.last = None
+    self.outside = False   # 別のセッションの管轄 in the state file / 状態ファイルが管轄の外とした
 
 
 def linked_worktrees(main_root):
@@ -1083,8 +1132,28 @@ def age_days(unit, now):
   return None if unit.last is None else days(now - unit.last)
 
 
+def outside_named(unit, now):
+  """A unit outside this session that is named anyway (the safety valves)
+
+  管轄の外でも名指しに戻す作業単位(安全弁)。この司令塔あての返事待ちの【相談】が
+  ある(rank 0)か、STALE_DAYS 以上動いていない(止まった時期が分からないものも)。
+  持ち主の居なくなった作業単位が、畳まれたまま残らないようにする。
+  """
+  if unit.rank == 0:
+    return True
+  age = age_days(unit, now)
+  return age is None or age >= STALE_DAYS
+
+
+def folded_outside(unit, now):
+  """A unit that is folded into the 別のセッションの管轄 line / 管轄の外の 1 行に畳む作業単位"""
+  return unit.outside and not outside_named(unit, now)
+
+
 def is_named(unit, now):
   """Named units: the commander's turn, moved, or left alone for STALE_DAYS or more"""
+  if unit.outside:
+    return outside_named(unit, now)
   if unit.rank <= 3:
     return True
   if unit.rank == 6:
@@ -1100,7 +1169,8 @@ def block(unit, since, now, after):
     who = "(worker " + "・".join(f"{n}: {s}" for n, s in unit.live) + ")"
   elif unit.listed:
     who = "(worker " + "・".join(unit.listed) + ": herdr に居ない)"
-  lines = [f"■ {unit.branch}{who} — {unit.turn}"]
+  mark = f"({OUTSIDE_TAG})" if unit.outside else ""
+  lines = [f"■ {unit.branch}{who} — {unit.turn}{mark}"]
   if unit.open_ask:
     lines.append(f"【相談】{hm(unit.open_ask[0])}  {clip(unit.open_ask[2])}")
   for ts, _kind, text in unit.silent_asks[-2:]:
@@ -1163,7 +1233,12 @@ def render_units(units, since, now, full, after):
     if full or (is_named(unit, now) and (unit.rank == 0 or sum(1 for s in shown if s.rank) < MAX_UNITS)):
       shown.append(unit)
     else:
-      key = unit.turn if not is_named(unit, now) else f"{unit.turn}(上限 {MAX_UNITS} を超えた分)"
+      if folded_outside(unit, now):
+        key = OUTSIDE_FOLD
+      elif not is_named(unit, now):
+        key = unit.turn
+      else:
+        key = f"{unit.turn}(上限 {MAX_UNITS} を超えた分)"
       folded.setdefault(key, []).append(unit)
   lines = []
   for unit in shown:
@@ -1329,20 +1404,33 @@ def step_units(ctx, rep):
     names = "・".join(b for b, _ in gh_failed)
     rep.note(f"gh のブランチごとの問い合わせが失敗したので、{names} の PR の状態を確かめられなかった"
              f"({gh_failed[0][1]})")
+  # 別のセッションの管轄 from "残っているもの"; an old state file's judgement
+  # is not used to fold units, like its "next entry" is not trusted.
+  # 「残っているもの」の別のセッションの管轄。古い状態ファイルの判断では畳まない
+  # (次の入口を信用しないのと同じ扱い)。
+  marked_prs, marked_trees = set(), set()
+  fresh = ctx.state.as_of_ns is not None and days(ctx.now - ctx.state.as_of_ns) <= STALE_DAYS
+  if ctx.state.text is not None and fresh:
+    marked_prs, marked_trees = outside_marks(ctx.state.text, own_repo(ctx.top))
   for unit in units:
     unit.pr = GH_FAILED if prs is None else prs.get(unit.branch)
     if not unit.rows:
       unit.commit_ns = commit_ns(unit, ctx.main_root)
     judge(unit, since, ctx.now)
+    unit.outside = (norm_path(unit.path) in marked_trees
+                    or (isinstance(unit.pr, dict) and unit.pr.get("number") in marked_prs))
   # Quiet only when nothing moved, no PR changed, nothing is the commander's
   # turn (rank 0-2: a PR that became DIRTY or got a change request shows in
   # neither the history nor the PR dates) and --full is not given.
   # 静かな再開は、何も動かず、PR も変わらず、司令塔の番(rank 0〜2。main が進んで
   # DIRTY になった PR や直しを求められた PR は、履歴にも PR の日時にも出ない)も無く、
   # --full も付いていないときだけ。
+  # Units folded as 別のセッションの管轄 do not break the quiet.
+  # 管轄の外として畳む作業単位は、静かな再開の判定に数えない。
+  counted = [u for u in units if not folded_outside(u, ctx.now)]
   quiet = (ctx.history is not None and since is not None and prs is not None
            and not ctx.opts["full"]
-           and not any(u.moved or u.pr_event or u.rank <= 2 or u.pr is GH_FAILED for u in units))
+           and not any(u.moved or u.pr_event or u.rank <= 2 or u.pr is GH_FAILED for u in counted))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
     return
