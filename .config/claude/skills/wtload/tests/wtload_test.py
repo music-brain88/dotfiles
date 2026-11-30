@@ -92,6 +92,10 @@ if os.environ.get("FAKE_GH_FAIL"):
   print("HTTP 502: Bad Gateway (https://api.github.com/graphql)", file=sys.stderr); sys.exit(1)
 prs = json.load(open(os.environ["FAKE_GH_PRS"])) if os.environ.get("FAKE_GH_PRS") else []
 if "--head" in args:
+  if os.environ.get("FAKE_GH_HEAD") == "fail":
+    print("HTTP 504: Gateway Timeout", file=sys.stderr); sys.exit(1)
+  if os.environ.get("FAKE_GH_HEAD") == "bad":
+    print("<html>not json</html>"); sys.exit(0)
   head = args[args.index("--head") + 1]
   prs = [p for p in prs if p["headRefName"] == head][:1]
 print(json.dumps(prs))
@@ -216,7 +220,8 @@ class Fixture:
     self.row(start, "bash ~/.claude/skills/wt/commander_rename.sh", self.main, session=session, host=host)
     self.row(end, "gh pr list --state open", self.main, session=session, host=host)
 
-  def state(self, as_of=AS_OF, workers="", nxt="- PR #1 のマージ可否を判定する", extra=""):
+  def state(self, as_of=AS_OF, workers="", nxt="- PR #1 のマージ可否を判定する", extra="",
+            name="state_commander-proj.md"):
     text = textwrap.dedent(f"""\
       ---
       name: state-commander-proj
@@ -242,7 +247,7 @@ class Fixture:
 
       {nxt}
       """) + extra
-    with open(os.path.join(self.mem, "state_commander-proj.md"), "w") as f:
+    with open(os.path.join(self.mem, name), "w") as f:
       f.write(text)
 
   def agent(self, name, pane, cwd, status="idle"):
@@ -431,6 +436,84 @@ class OrderTest(Base):
     self.assertIn("【報告】as_of より後", out)
 
 
+class QuietConditionTest(Base):
+  """The quiet line is only for a resume with nothing to act on (review #5)"""
+
+  def _dirty(self):
+    wt = self.fx.worktree("dirty")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(3, "feat/dirty", merge="DIRTY")
+    clean = self.fx.worktree("cleanup")
+    self.fx.row(AS_OF - DAY, "git status", clean)
+    self.fx.pr(4, "feat/cleanup", state="MERGED", merged=AS_OF - 2 * HOUR)
+    self.fx.state()
+
+  def test_commander_turn_pr_without_motion_is_named(self):
+    self._dirty()
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/dirty — 司令塔の番: main と衝突している(DIRTY", out)
+    self.assertIn("・片付けを待っている(/wtclean): 1 単位", out)
+
+  def test_full_shows_every_unit_without_motion(self):
+    wt = self.fx.worktree("cleanup")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(4, "feat/cleanup", state="MERGED", merged=AS_OF - 2 * HOUR)
+    self.fx.state()
+    self.assertIn("留守のあいだの出来事なし", self.run_ok())
+    full = self.run_ok("--full")
+    self.assertNotIn("留守のあいだの出来事なし", full)
+    self.assertIn("■ feat/cleanup — 片付けを待っている(/wtclean)", full)
+
+
+class PerBranchGhTest(Base):
+  """A failed query for one branch is "unknown", never "no PR" (review #7)"""
+
+  def test_failed_or_bad_branch_query(self):
+    for mode in ("fail", "bad"):
+      with self.subTest(mode=mode):
+        self.tearDown()
+        self.setUp()
+        fx = self.fx
+        for i in range(wtload.PR_LIST_LIMIT):
+          fx.pr(1000 + i, f"feat/other{i}", state="MERGED", merged=NOW - 30 * DAY)
+        wt = fx.worktree("lost")
+        fx.row(NOW - 20 * DAY, "git status", wt)
+        fx.state()
+        out = self.run_ok(FAKE_GH_HEAD=mode)
+        self.assertIn("注意: gh のブランチごとの問い合わせが失敗したので、feat/lost の PR の状態を確かめられなかった", out)
+        self.assertIn("・PR の状態が未確認(gh が失敗した): 1 単位", out)
+        self.assertNotIn("放置", out)
+        self.assertNotIn("留守のあいだの出来事なし", out)
+
+
+class StateFileTest(Base):
+  """One state file per project; a newer suffixed one from the old rule wins (review #4)"""
+
+  def test_newer_suffixed_file_is_read(self):
+    self.fx.state(nxt="- 古いほう")
+    self.fx.state(as_of=AS_OF + HOUR, nxt="- 新しいほう", name="state_commander-proj-2.md")
+    out = self.run_ok()
+    self.assertIn("注意: サフィックス付きの状態ファイル state_commander-proj-2.md を読んだ", out)
+    self.assertIn(f"状態ファイル: as_of {stamp(AS_OF + HOUR)}", out)
+    self.assertIn("- 新しいほう", out)
+    self.assertNotIn("- 古いほう", out)
+
+  def test_older_suffixed_file_is_ignored(self):
+    self.fx.state(nxt="- 新しいほう")
+    self.fx.state(as_of=AS_OF - DAY, nxt="- 古いほう", name="state_commander-proj-2.md")
+    out = self.run_ok()
+    self.assertNotIn("サフィックス付き", out)
+    self.assertIn("- 新しいほう", out)
+    self.assertNotIn("- 古いほう", out)
+
+  def test_only_a_suffixed_file(self):
+    self.fx.state(nxt="- これだけ", name="state_commander-proj-dpp.md")
+    out = self.run_ok()
+    self.assertIn("注意: サフィックス付きの状態ファイル state_commander-proj-dpp.md を読んだ", out)
+    self.assertIn("- これだけ", out)
+
+
 class PrTurnTest(unittest.TestCase):
   """2.5: mergeStateStatus decides whose turn an open PR is / だれの番か"""
 
@@ -511,6 +594,12 @@ class RulesTest(Base):
     self.assertEqual(wtload.read_row("cd sub && mise run lint:shellcheck 2>&1 | tail -3")[2],
                      ["mise run lint:shellcheck"])
 
+  def test_here_string_is_not_a_heredoc(self):
+    """<<< is consumed whole, so the next line is still read (review #6)"""
+    command = 'cat <<<"value"\nherdr agent prompt commander-proj "【報告】feat/a: 済"'
+    self.assertEqual(wtload.read_row(command)[0], [("【報告】", "feat/a: 済")])
+    self.assertEqual(wtload.read_row("tr a b <<< 'x'; mise run test")[2], ["mise run test"])
+
   def test_rule2_both_quote_styles(self):
     for command in ("herdr agent prompt 'commander-proj' '【報告】feat/a: 済'",
                     'herdr agent prompt "commander-proj" "【報告】feat/a: 済"',
@@ -548,9 +637,38 @@ class RulesTest(Base):
 
   def test_rule4_reply_bound_through_herdr(self):
     self.fx.agent("claude-live", "w3:p3", os.path.join(self.fx.home, ".herdr", "worktrees", "proj", "ask"))
-    out = self._ask(reply='herdr agent prompt w3:p3 "【回答】A で進めて"')
+    out = self._ask(reply='herdr agent prompt claude-live "【回答】A で進めて"')
     self.assertNotIn("返事を待っている", out)
     self.assertIn("(worker claude-live: idle)", out)
+
+  def test_rule4_reply_to_a_pane_id_does_not_count(self):
+    """herdr packs pane IDs again, so a reply to an old pane ID is no reply (review #3)"""
+    self.fx.agent("claude-live", "w2:p2", os.path.join(self.fx.home, ".herdr", "worktrees", "proj", "ask"))
+    out = self._ask("- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)",
+                    'herdr agent prompt w2:p2 "【回答】A で進めて"')
+    self.assertIn("返事を待っている【相談】", out)
+
+  def test_rule4_reply_from_another_machine_does_not_count(self):
+    """herdr addresses are per machine (review #1)"""
+    fx = self.fx
+    wt = fx.worktree("ask")
+    fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/ask: A か B か"', wt)
+    fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt claude-ask "【回答】A"', fx.main, session="s-far", host="far:me")
+    fx.state(workers=f"- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)")
+    self.assertIn("返事を待っている【相談】", self.run_ok())
+
+  def test_rule4_failed_or_unfinished_reply_does_not_count(self):
+    """Only a line that ended with 0 is a reply (review #2)"""
+    for code in (1, -1):
+      with self.subTest(code=code):
+        self.tearDown()
+        self.setUp()
+        fx = self.fx
+        wt = fx.worktree("ask")
+        fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/ask: A か B か"', wt)
+        fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt claude-ask "【回答】A" && false', fx.main, code=code)
+        fx.state(workers=f"- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)")
+        self.assertIn("返事を待っている【相談】", self.run_ok())
 
   def test_rule4_unbound_reply_counts_as_no_reply(self):
     """A reply that cannot be tied to the unit (pane gone, no state line) is no reply"""
@@ -760,7 +878,9 @@ class DegradeTest(Base):
       (("FAKE_GPG", "timeout"),): "注意: GPG の署名を確かめられなかった(gpg_cache_check.sh: the trial",
       (("FAKE_SSH", "denied"),): "注意: ssh の鍵が使えない(git@github.com: Permission denied (publickey).)",
       (("FAKE_SSH", "refused"),): "注意: ssh の鍵が使えない(sign_and_send_pubkey",
-      (("FAKE_SSH", "hang"), ("WTLOAD_SSH_TIMEOUT", "1")): "注意: ssh の鍵を確かめられなかった(1 秒で git@github.com に届かなかった)",
+      (("FAKE_SSH", "hang"), ("WTLOAD_SSH_TIMEOUT", "1")):
+        "注意: ssh の鍵を確かめられなかった(1 秒で git@github.com に届かなかった。鍵のパスフレーズを待っているのかもしれない)。"
+        "利用者に端末で `ssh -T git@github.com` を 1 回打ってもらう",
     }
     for env, want in cases.items():
       with self.subTest(env=env):

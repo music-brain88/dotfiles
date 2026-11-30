@@ -326,7 +326,13 @@ def split_segments(cmd):
     elif c == "#" and last_char() in ("", " ", "\t"):
       j = cmd.find("\n", i)
       i = n if j < 0 else j
-    elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC.match(cmd, i):
+    elif cmd.startswith("<<<", i):
+      # A here-string: take all three characters, so that the "<<" after the
+      # first one is not read as a heredoc. / here-string は 3 文字まとめて取る。
+      # 1 文字だけ進むと、残りの「<<」を heredoc と読み違える。
+      cur.append("<<<")
+      i += 3
+    elif cmd.startswith("<<", i) and HEREDOC.match(cmd, i):
       m = HEREDOC.match(cmd, i)
       delim = next(g for g in (m.group(2), m.group(3), m.group(4)) if g is not None)
       heredocs.append((delim, m.group(1) == "-"))
@@ -658,6 +664,44 @@ def state_workers(text):
   return out
 
 
+AS_OF_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+
+def choose_state_file(mem_dir, project):
+  """(file name, text, suffixed) of the one state file to read, or (None, None, False)
+
+  読む状態ファイル 1 枚の (名前, 中身, サフィックス付きか)。無ければ (None, None, False)。
+  The state file is one per project, state_commander-<project>.md, also when
+  the commander has a suffixed name (#842, the second comment, 1). A suffixed
+  file written under the older rule (state_commander-<project>-*.md) is read
+  instead only when its as_of is newer; on a tie the plain one wins.
+  状態ファイルは、司令塔がサフィックス付きの名前を名乗っていても、1 プロジェクトに
+  1 枚の state_commander-<project>.md である(#842 の 2 つ目のコメントの 1)。これまで
+  の決まりで書かれたサフィックス付きのファイル(state_commander-<project>-*.md)は、
+  as_of が新しいときだけ代わりに読む。同じなら、サフィックス無しを読む。
+  """
+  plain = f"state_commander-{project}.md"
+  try:
+    names = sorted(os.listdir(mem_dir))
+  except OSError:
+    names = []
+  candidates = []
+  for name in names:
+    if name != plain and not (name.startswith(f"state_commander-{project}-") and name.endswith(".md")):
+      continue
+    try:
+      with open(os.path.join(mem_dir, name), encoding="utf-8") as f:
+        text = f.read()
+    except OSError:
+      continue
+    as_of = frontmatter_get(text, "as_of") or ""
+    candidates.append((as_of if AS_OF_FORMAT.match(as_of) else "", name == plain, name, text))
+  if not candidates:
+    return None, None, False
+  _as_of, _plain, name, text = max(candidates, key=lambda c: (c[0], c[1]))
+  return name, text, name != plain
+
+
 class State:
   def __init__(self):
     self.text = None
@@ -864,35 +908,45 @@ def linked_worktrees(main_root):
 
 
 def fetch_prs(repo, branches):
-  """{branch: newest PR} or (None, reason) / ブランチごとの最新の PR"""
+  """({branch: newest PR}, reason, failed branches) / ブランチごとの最新の PR
+
+  When the whole list fails, the dict is None. When a query for one branch
+  fails, that branch maps to GH_FAILED and is never read as "no PR".
+  一覧の全体が失敗したら辞書は None。ブランチ 1 本の問い合わせが失敗したら、その
+  ブランチは GH_FAILED になり、「PR が無い」とは読まない。
+  """
   fields = "number,state,headRefName,mergeStateStatus,reviewDecision,createdAt,mergedAt,closedAt"
   code, out, err = run(["gh", "pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
                         "--json", fields], cwd=repo, timeout=GH_TIMEOUT)
   if code != 0:
-    return None, first_line(err or out) or f"exit {code}"
+    return None, first_line(err or out) or f"exit {code}", []
   try:
     prs = json.loads(out or "[]")
   except json.JSONDecodeError:
-    return None, "gh の出力が JSON ではない"
+    return None, "gh の出力が JSON ではない", []
   newest = {}
   for pr in sorted(prs, key=lambda p: -p.get("number", 0)):
     newest.setdefault(pr.get("headRefName"), pr)
   # The list stops at the newest PR_LIST_LIMIT PRs; ask the rest one by one.
   # 一覧は新しい PR_LIST_LIMIT 本で止まるので、残りは 1 本ずつ問い合わせる。
+  failed = []
   if len(prs) >= PR_LIST_LIMIT:
     for branch in branches:
       if branch in newest or branch.startswith("("):
         continue
-      code, out, _ = run(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1",
-                          "--json", fields], cwd=repo, timeout=GH_TIMEOUT)
-      if code == 0:
-        try:
-          found = json.loads(out or "[]")
-        except json.JSONDecodeError:
-          found = []
-        if found:
-          newest[branch] = found[0]
-  return newest, None
+      code, out, err = run(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1",
+                            "--json", fields], cwd=repo, timeout=GH_TIMEOUT)
+      try:
+        found = json.loads(out or "[]") if code == 0 else None
+      except json.JSONDecodeError:
+        found = None
+        err = "gh の出力が JSON ではない"
+      if found is None:
+        newest[branch] = GH_FAILED
+        failed.append((branch, first_line(err or out) or f"exit {code}"))
+      elif found:
+        newest[branch] = found[0]
+  return newest, None, failed
 
 
 def commit_ns(unit, main_root):
@@ -913,12 +967,15 @@ def commit_ns(unit, main_root):
 def bind_workers(units, agents, state):
   """Tie herdr agents and the state file's workers to units / worker を作業単位に結び付ける
 
-  A reply counts only when it is sent to a worker of that unit. herdr lists the
-  agents that are alive now only, so the state file's "稼働中の worker" lines
-  (name, pane, worktree) are used too. A unit with no known worker has no reply.
-  返事は、その作業単位の worker あてのときだけ数える。herdr は今居る agent しか出さ
-  ないので、状態ファイルの「稼働中の worker」の行(名前・pane・worktree)も使う。
-  worker を結び付けられない作業単位は、返事なしの側に倒れる。
+  A reply counts only when it is sent to a worker of that unit by name. herdr
+  lists the agents that are alive now only, so the state file's "稼働中の
+  worker" lines (name and worktree) are used too. Pane IDs are never matched:
+  herdr packs them again after a pane closes, so an old ID may belong to
+  another worker now. A unit whose worker has no name has no reply.
+  返事は、その作業単位の worker の名前あてのときだけ数える。herdr は今居る agent
+  しか出さないので、状態ファイルの「稼働中の worker」の行(名前と worktree)も使う。
+  pane ID は照合に使わない。herdr は閉じた pane の ID を詰め直すので、古い ID は
+  今は別の worker のものでありうる。名前の無い worker の作業単位は、返事なしの側に倒れる。
   """
   for unit in units:
     for agent in agents or []:
@@ -926,22 +983,30 @@ def bind_workers(units, agents, state):
         name = agent.get("name")
         if name:
           unit.names.add(name)
-        if agent.get("pane_id"):
-          unit.names.add(agent["pane_id"])
         unit.live.append((name or agent.get("pane_id") or "?", agent.get("agent_status") or "?"))
-    for name, pane, tree in state.workers:
+    for name, _pane, tree in state.workers:
       if tree and norm_path(tree) == norm_path(unit.path):
         unit.names.add(name)
         unit.listed.append(name)
-        if pane:
-          unit.names.add(pane)
 
 
 def read_units(units, history, main_root, since):
   """Fill pushes, tests, asks and motion from the history / 履歴から push・検証・相談・動きを埋める"""
   replies = []
+  here = this_host()
   if history is not None:
-    for ts, _code, command, cwd, _host in history.under(main_root, "herdr agent prompt"):
+    for ts, code, command, cwd, host in history.under(main_root, "herdr agent prompt"):
+      # A reply counts only when it was sent on this machine and the line
+      # ended with 0. herdr addresses are per machine, so a prompt sent on
+      # another machine never reached a worker here; a failed send (no such
+      # agent) or an unfinished line (-1) reached nobody, and a compound line
+      # that failed as a whole cannot show that its prompt succeeded.
+      # 返事として数えるのは、この機械で送り、行が 0 で終わったものだけ。herdr の
+      # 宛先は機械ごとなので、別の機械の prompt はこの機械の worker に届かない。
+      # 失敗した送信(宛先が居ない)と終わっていない行(-1)は誰にも届いていない。
+      # 行の全体が失敗した複合コマンドは、prompt が通ったことを示せない。
+      if code != 0 or (host or "").split(":")[0].lower() != here:
+        continue
       if any(is_under(cwd, u.path) for u in units):
         continue
       for target in read_row(command)[1]:
@@ -1215,14 +1280,15 @@ def step_state(ctx, rep):
     reason = first_line(err).removeprefix("wtclose の検問を省いた: ") or f"exit {code}"
     rep.line(f"状態ファイル: 読めない({reason})。留守のあいだの始まりが分からない")
     return
-  ctx.state.name = f"state_commander-{places.get('project', '')}.md"
-  path = os.path.join(places["memory_dir"], ctx.state.name)
-  try:
-    with open(path, encoding="utf-8") as f:
-      ctx.state.text = f.read()
-  except OSError:
-    rep.line(f"状態ファイル: 無い({ctx.state.name})。留守のあいだの始まりが分からない")
+  plain = f"state_commander-{places.get('project', '')}.md"
+  name, text, suffixed = choose_state_file(places["memory_dir"], places.get("project", ""))
+  if text is None:
+    rep.line(f"状態ファイル: 無い({plain})。留守のあいだの始まりが分からない")
     return
+  ctx.state.name, ctx.state.text = name, text
+  if suffixed:
+    rep.note(f"サフィックス付きの状態ファイル {name} を読んだ({plain} より as_of が新しいか、{plain} が無い)。"
+             f"次に締めるときは {plain} に書く")
   ctx.state.workers = state_workers(ctx.state.text)
   as_of = frontmatter_get(ctx.state.text, "as_of") or ""
   try:
@@ -1256,16 +1322,27 @@ def step_units(ctx, rep):
   units = linked_worktrees(ctx.main_root)
   bind_workers(units, ctx.agents, ctx.state)
   read_units(units, ctx.history, ctx.main_root, since)
-  prs, gh_reason = fetch_prs(ctx.main_root, [u.branch for u in units]) if units else ({}, None)
+  prs, gh_reason, gh_failed = fetch_prs(ctx.main_root, [u.branch for u in units]) if units else ({}, None, [])
   if gh_reason:
     rep.note(f"gh が失敗したので、PR の状態を確かめられなかった({gh_reason})")
+  if gh_failed:
+    names = "・".join(b for b, _ in gh_failed)
+    rep.note(f"gh のブランチごとの問い合わせが失敗したので、{names} の PR の状態を確かめられなかった"
+             f"({gh_failed[0][1]})")
   for unit in units:
     unit.pr = GH_FAILED if prs is None else prs.get(unit.branch)
     if not unit.rows:
       unit.commit_ns = commit_ns(unit, ctx.main_root)
     judge(unit, since, ctx.now)
+  # Quiet only when nothing moved, no PR changed, nothing is the commander's
+  # turn (rank 0-2: a PR that became DIRTY or got a change request shows in
+  # neither the history nor the PR dates) and --full is not given.
+  # 静かな再開は、何も動かず、PR も変わらず、司令塔の番(rank 0〜2。main が進んで
+  # DIRTY になった PR や直しを求められた PR は、履歴にも PR の日時にも出ない)も無く、
+  # --full も付いていないときだけ。
   quiet = (ctx.history is not None and since is not None and prs is not None
-           and not any(u.moved or u.pr_event or u.rank == 0 for u in units))
+           and not ctx.opts["full"]
+           and not any(u.moved or u.pr_event or u.rank <= 2 or u.pr is GH_FAILED for u in units))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
     return
@@ -1317,7 +1394,12 @@ def step_keys(ctx, rep):
   if code == 0 or "successfully authenticated" in text:
     return
   if code == 124:
-    rep.note(f"ssh の鍵を確かめられなかった({SSH_TIMEOUT:g} 秒で {dest} に届かなかった)")
+    # Not "the key is unusable": a timeout is a check that could not finish.
+    # A key waiting for its passphrase timed out here instead of refusing.
+    # 「鍵が使えない」とは言い切らない。時間切れは確かめられなかったことである。
+    # パスフレーズを待っている鍵は、拒否ではなく時間切れになることがある。
+    rep.note(f"ssh の鍵を確かめられなかった({SSH_TIMEOUT:g} 秒で {dest} に届かなかった。"
+             f"鍵のパスフレーズを待っているのかもしれない)。利用者に端末で `ssh -T {dest}` を 1 回打ってもらう")
   elif re.search(r"Permission denied|agent refused operation|sign_and_send_pubkey", text):
     reason = first_line("\n".join(x for x in text.splitlines()
                                   if re.search(r"Permission denied|refused|sign_and_send", x)))
