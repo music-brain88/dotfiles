@@ -1419,18 +1419,23 @@ def step_units(ctx, rep):
     judge(unit, since, ctx.now)
     unit.outside = (norm_path(unit.path) in marked_trees
                     or (isinstance(unit.pr, dict) and unit.pr.get("number") in marked_prs))
-  # Quiet only when nothing moved, no PR changed, nothing is the commander's
-  # turn (rank 0-2: a PR that became DIRTY or got a change request shows in
-  # neither the history nor the PR dates) and --full is not given.
-  # 静かな再開は、何も動かず、PR も変わらず、司令塔の番(rank 0〜2。main が進んで
-  # DIRTY になった PR や直しを求められた PR は、履歴にも PR の日時にも出ない)も無く、
-  # --full も付いていないときだけ。
+  # Quiet only when no unit would be named, no PR changed and --full is not
+  # given. "Named" is the one rule of is_named: the commander's turn (rank 0-2:
+  # a PR that became DIRTY or got a change request shows in neither the history
+  # nor the PR dates), moved during the absence, or left alone for STALE_DAYS
+  # or more (for a unit outside this session too, its safety valves). The quiet
+  # line never hides a unit that the report would name.
+  # 静かな再開は、名指しになる作業単位が 1 つも無く、PR も変わらず、--full も付いて
+  # いないときだけ。名指しの規則は is_named の 1 つである: 司令塔の番(rank 0〜2。
+  # main が進んで DIRTY になった PR や直しを求められた PR は、履歴にも PR の日時にも
+  # 出ない)、留守のあいだに動いた、STALE_DAYS 以上の放置(管轄の外の作業単位は、
+  # その安全弁)。「出来事なし」の 1 行が、名指しで出るはずの作業単位を隠すことはない。
   # Units folded as 別のセッションの管轄 do not break the quiet.
   # 管轄の外として畳む作業単位は、静かな再開の判定に数えない。
   counted = [u for u in units if not folded_outside(u, ctx.now)]
   quiet = (ctx.history is not None and since is not None and prs is not None
            and not ctx.opts["full"]
-           and not any(u.moved or u.pr_event or u.rank <= 2 or u.pr is GH_FAILED for u in counted))
+           and not any(is_named(u, ctx.now) or u.pr_event or u.pr is GH_FAILED for u in counted))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
     return

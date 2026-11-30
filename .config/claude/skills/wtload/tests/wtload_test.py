@@ -467,6 +467,26 @@ class QuietConditionTest(Base):
     self.assertNotIn("留守のあいだの出来事なし", full)
     self.assertIn("■ feat/cleanup — 片付けを待っている(/wtclean)", full)
 
+  def test_stale_unit_alone_breaks_the_quiet(self):
+    # A unit left alone for STALE_DAYS or more is named, so the quiet line must
+    # not hide it even when nothing else happened.
+    # STALE_DAYS 以上の放置は名指しになるので、ほかに何も起きていなくても、
+    # 「出来事なし」の 1 行で隠さない。
+    wt = self.fx.worktree("old")
+    self.fx.row(NOW - 20 * DAY, "git status", wt)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/old — 放置", out)
+
+  def test_recent_idle_unit_alone_keeps_the_quiet(self):
+    wt = self.fx.worktree("young")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertNotIn("■", out)
+
 
 class OutsideTest(Base):
   """Units the state file marks 別のセッションの管轄 are folded into one line"""
@@ -510,6 +530,17 @@ class OutsideTest(Base):
     out = self.run_ok()
     self.assertIn("■ feat/old — 放置(別のセッションの管轄)", out)
     self.assertNotIn("・別のセッションの管轄", out)
+
+  def test_d2_stale_outside_unit_alone_breaks_the_quiet(self):
+    # The safety valve also works in a resume where nothing else happened.
+    # 安全弁は、ほかに何も起きていない再開でも効く。
+    fx = self.fx
+    wt = fx.worktree("old")
+    fx.row(NOW - 20 * DAY, "git status", wt)
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {wt} 持ち主が居ない")
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/old — 放置(別のセッションの管轄)", out)
 
   def test_e_full_names_them(self):
     self._outside()
