@@ -56,14 +56,14 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
   WTLOAD_RENAME   commander_rename.sh   WTLOAD_GATE  close_gate.sh
   WTLOAD_GPG      gpg_cache_check.sh    WTLOAD_MAIL  claude_mail.sh
   WTLOAD_SYNC_TIMEOUT, WTLOAD_INFO_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
-  history.db is looked up as ATUIN_DB_PATH, db_path of the atuin config, the
-  "client db path" line of atuin info (only when neither is set, after atuin
-  sync), then the known defaults ($ATUIN_HOME/data, ~/.atuin/data,
-  $XDG_DATA_HOME/atuin) only when atuin info cannot answer.
-  history.db の置き場は、ATUIN_DB_PATH → atuin の設定の db_path → atuin info の
-  「client db path」の行(前の 2 つが無いときだけ、atuin sync の後に呼ぶ)の順に求め、
-  atuin info が答えられないときだけ既知の既定($ATUIN_HOME/data・~/.atuin/data・
-  $XDG_DATA_HOME/atuin)を順に試す。
+  history.db is looked up as ATUIN_DB_PATH, then the "client db path" line of
+  atuin info (only without ATUIN_DB_PATH, after atuin sync; it applies db_path
+  of the atuin config), then the known defaults ($ATUIN_HOME/data,
+  ~/.atuin/data, $XDG_DATA_HOME/atuin) only when atuin info cannot answer.
+  history.db の置き場は、ATUIN_DB_PATH → atuin info の「client db path」の行
+  (ATUIN_DB_PATH が無いときだけ、atuin sync の後に呼ぶ。atuin の設定の db_path は
+  atuin info が反映する)の順に求め、atuin info が答えられないときだけ既知の既定
+  ($ATUIN_HOME/data・~/.atuin/data・$XDG_DATA_HOME/atuin)を順に試す。
 """
 
 import datetime as dt
@@ -511,34 +511,20 @@ def home_short(path):
   return "~" + path[len(home):] if path.startswith(home + "/") else path
 
 
-def configured_db_path():
-  """(path, source) set by ATUIN_DB_PATH or db_path of config.toml, else (None, None)
+def env_db_path():
+  """The place set by ATUIN_DB_PATH, else None / ATUIN_DB_PATH で決まった置き場
 
-  ATUIN_DB_PATH か config.toml の db_path で決まった置き場。どちらも無ければ (None, None)。
-  These are read without running atuin, so they are used up before atuin info.
-  atuin を動かさずに読めるので、atuin info より先に使い切る。
+  It is read without running atuin, so it is used before atuin info. The
+  db_path of config.toml is not read here: atuin 18.24.8 picks its config file
+  by five steps with an exception, and copying that rule would read a file
+  atuin does not use. atuin info answers with db_path applied.
+  atuin を動かさずに読めるので、atuin info より先に使う。config.toml の db_path は
+  ここでは読まない。atuin 18.24.8 は設定ファイルを 5 段の決まりと例外で選ぶので、
+  決まりを書き写すと atuin が使わないファイルを読みうる。db_path は atuin info が
+  反映して答える。
   """
   value = os.environ.get("ATUIN_DB_PATH")
-  if value:
-    return norm_path(value), "ATUIN_DB_PATH の値"
-  config_dir = os.environ.get("ATUIN_CONFIG_DIR") or os.path.join(
-    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "atuin")
-  try:
-    with open(os.path.join(config_dir, "config.toml"), encoding="utf-8") as f:
-      text = f.read()
-  except OSError:
-    text = ""
-  if text:
-    found = None
-    try:
-      import tomllib
-      found = tomllib.loads(text).get("db_path")
-    except Exception:  # noqa: BLE001 - an unreadable config falls back to a plain match
-      m = re.search(r"""^\s*db_path\s*=\s*["']([^"']*)["']""", text, re.M)
-      found = m.group(1) if m else None
-    if isinstance(found, str) and found:
-      return norm_path(found), "config.toml の db_path の値"
-  return None, None
+  return norm_path(value) if value else None
 
 
 INFO_DB_LINE = re.compile(r"^\s*client db path:\s*(.*?)\s*$")
@@ -593,16 +579,17 @@ def atuin_db_places(atuin_cmd):
   """The places to look for history.db, in order, and how they were found
 
   history.db を探す置き場(順に試す)と、その求め方。(置き場の並び, 求め方) を返す。
-  ATUIN_DB_PATH -> db_path of config.toml -> atuin info -> the known defaults.
-  The defaults are tried only when atuin info fails, times out or has no line.
-  atuin_cmd is None on a machine without atuin, and atuin info is not run then.
-  ATUIN_DB_PATH → config.toml の db_path → atuin info → 既知の既定 の順。既知の既定は、
-  atuin info が失敗・時間切れ・行が読めないときだけ試す。atuin が無い機械では
-  atuin_cmd が None で、atuin info を呼ばない。
+  ATUIN_DB_PATH -> atuin info -> the known defaults. The defaults are tried
+  only when atuin info fails, times out or has no line. atuin_cmd is None on a
+  machine without atuin; atuin info is not run then, so only the defaults are
+  tried (db_path of config.toml cannot be read there).
+  ATUIN_DB_PATH → atuin info → 既知の既定 の順。既知の既定は、atuin info が失敗・
+  時間切れ・行が読めないときだけ試す。atuin が無い機械では atuin_cmd が None で、
+  atuin info を呼ばないので、既知の既定だけを探す(config.toml の db_path は読めない)。
   """
-  path, source = configured_db_path()
+  path = env_db_path()
   if path:
-    return [path], source
+    return [path], "ATUIN_DB_PATH の値"
   reason = None
   if atuin_cmd:
     path, reason = info_db_path(atuin_cmd)

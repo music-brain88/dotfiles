@@ -1042,9 +1042,9 @@ class DegradeTest(Base):
 # Where history.db is (#851) / 履歴の DB の置き場
 # ---------------------------------------------------------------------------
 class DbPlaceTest(Base):
-  """ATUIN_DB_PATH -> db_path -> atuin info -> the known defaults
+  """ATUIN_DB_PATH -> atuin info -> the known defaults
 
-  ATUIN_DB_PATH → db_path → atuin info → 既知の既定 の順に求める。
+  ATUIN_DB_PATH → atuin info → 既知の既定 の順に求める。
   """
 
   NEW = os.path.join(".atuin", "data", "history.db")           # atuin 18.24
@@ -1091,18 +1091,43 @@ class DbPlaceTest(Base):
     calls = self.atuin_calls()
     self.assertEqual(calls[:2], ["atuin sync", "atuin info"], calls)
 
-  def test_info_is_not_run_when_the_place_is_set(self):
-    """ATUIN_DB_PATH or db_path decides it without running atuin info"""
-    out = self.run_ok("--no-rename")
+  def test_info_is_not_run_with_atuin_db_path(self):
+    """ATUIN_DB_PATH decides it without running atuin info / ATUIN_DB_PATH なら呼ばない"""
+    self.assert_read(self.run_ok("--no-rename"))
+    self.assertEqual(self.atuin_calls(), ["atuin sync"])
+
+  def write_config(self, db_path):
+    for d in (os.path.join(self.fx.home, ".atuin"), os.path.join(self.fx.home, ".config", "atuin")):
+      os.makedirs(d, exist_ok=True)
+      with open(os.path.join(d, "config.toml"), "w") as f:
+        f.write(f'db_path = "{db_path}"\n')
+
+  def test_config_db_path_is_left_to_atuin_info(self):
+    """db_path in a config file is not read; the answer of atuin info is used
+
+    config.toml の db_path は読まず、atuin info の答えを使う(atuin が使う設定
+    ファイルの選び方を書き写さない)。
+    """
+    stale = os.path.join(self.fx.home, "stale", "history.db")
+    self.broken_db("stale", "history.db")
+    self.write_config(stale)
+    path = os.path.join(self.fx.tmp, "answered", "history.db")
+    os.makedirs(os.path.dirname(path))
+    os.replace(self.fx.db, path)
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None, FAKE_ATUIN_INFO_DB=path)
     self.assert_read(out)
-    path = self.move_db("db", "history.db")
-    config = os.path.join(self.fx.home, ".config", "atuin")
-    os.makedirs(config)
-    with open(os.path.join(config, "config.toml"), "w") as f:
-      f.write(f'db_path = "{path}"\n')
-    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None)
-    self.assert_read(out)
-    self.assertEqual(self.atuin_calls(), ["atuin sync", "atuin sync"])
+    self.assertEqual(self.atuin_calls(), ["atuin sync", "atuin info"])
+
+  def test_no_atuin_tries_only_the_defaults(self):
+    """Without atuin, db_path of config.toml is not read; the defaults are
+
+    atuin が無い機械では config.toml の db_path を読まず、既知の既定だけを探す。
+    """
+    self.move_db(self.NEW)
+    self.write_config(os.path.join(self.fx.home, "nowhere.db"))
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None,
+                      WTLOAD_ATUIN=os.path.join(self.fx.tmp, "missing", "atuin"))
+    self.assertFalse([n for n in self.notes(out) if "履歴の DB" in n or "atuin が無い" in n], out)
 
   def test_info_answer_without_the_file(self):
     """atuin info is believed: the defaults are not tried / atuin info の答えを信じる"""

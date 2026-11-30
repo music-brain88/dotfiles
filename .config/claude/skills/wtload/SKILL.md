@@ -29,7 +29,7 @@ allowed-tools:
 |---|---|
 | 司令塔の herdr の名前(手順 1) | worker は `commander-<repo名>` を宛先にして push を送る。名前が付くまでのあいだに送られた push は、宛先が見つからずに失敗する |
 | atuin の同期(手順 2 と、呼び鈴の確認の中の同期) | 別の機械の履歴と呼び鈴を取り込む |
-| atuin のファイル(`ATUIN_DB_PATH` も `db_path` も無いときに手順 4 で呼ぶ `atuin info`) | スクリプトは、履歴の DB の置き場を atuin 自身に答えさせる(下記「履歴の読み方の決まり」)。`atuin info` は履歴の DB を開く。atuin 18.24.8 で実測すると、既存の DB の中身は変わらなかった。DB が無い機械では、`atuin info` は `atuin sync` と同じく atuin のファイル(`history.db`・`records.db`・`meta.db`・`config.toml`)を作る。手順 2 の `atuin sync` が先に同じファイル(`meta.db` を除く)を作るので、`atuin info` は `atuin sync` の後にだけ呼ぶ |
+| atuin のファイル(`ATUIN_DB_PATH` が無いときに手順 4 で呼ぶ `atuin info`) | スクリプトは、履歴の DB の置き場を atuin 自身に答えさせる(下記「履歴の読み方の決まり」)。`atuin info` は履歴の DB を開く。atuin 18.24.8 で実測すると、既存の DB の中身は変わらなかった。DB が無い機械では、`atuin info` は `atuin sync` と同じく atuin のファイル(`history.db`・`records.db`・`meta.db`・`config.toml`)を作る。手順 2 の `atuin sync` が先に同じファイル(`meta.db` を除く)を作るので、`atuin info` は `atuin sync` の後にだけ呼ぶ |
 
 **Constraints:**
 - **MUST NOT**: `/wtload` は状態ファイルを書き換えない。状態ファイルを上書きするのは `/wtclose` である
@@ -177,7 +177,7 @@ open の PR は、`mergeStateStatus` でだれの番かを決める(2.5)。対�
 
 ### 履歴の読み方の決まり
 
-スクリプトは、atuin の履歴の DB(`history.db`)を読むだけで開く(SQLite の `mode=ro`)。DB の置き場は、`ATUIN_DB_PATH` → atuin の `config.toml` の `db_path` → `atuin info` の `client db path` の行 → 既知の既定の順に求める。スクリプトは、前の 2 つのどちらかで置き場が決まったときは `atuin info` を呼ばない(atuin を動かさずに読める経路を先に使い切る)。既知の既定は `$ATUIN_HOME/data`・`~/.atuin/data`(atuin 18.24 の既定)・`$XDG_DATA_HOME/atuin`(それより前の版の既定)の下の `history.db` で、スクリプトは `atuin info` が失敗・時間切れ(`WTLOAD_INFO_TIMEOUT`、既定 5 秒)・行が読めないときだけ、これらを順に試す。atuin が無い機械では、スクリプトは `atuin info` を呼ばない。どの置き場にも DB が無いときは、スクリプトは探した置き場(ホームは `~` に縮める)と求め方を注意の行に出す。`atuin search` の出力は使わない。`atuin search --cwd` は作業ディレクトリの完全一致だけで、worktree のサブディレクトリで実行したコマンド(実測で worktree の下のコマンドの 40%)を落とす。`--filter-mode workspace` は、linked worktree の中では main のチェックアウトの履歴を返す。
+スクリプトは、atuin の履歴の DB(`history.db`)を読むだけで開く(SQLite の `mode=ro`)。DB の置き場は、`ATUIN_DB_PATH` → `atuin info` の `client db path` の行 → 既知の既定の順に求める。スクリプトは、`ATUIN_DB_PATH` で置き場が決まったときは `atuin info` を呼ばない(atuin を動かさずに読める経路を先に使う)。スクリプトは atuin の `config.toml` を自分で読まない。`config.toml` の `db_path` は、`atuin info` が反映して答える。既知の既定は `$ATUIN_HOME/data`・`~/.atuin/data`(atuin 18.24 の既定)・`$XDG_DATA_HOME/atuin`(それより前の版の既定)の下の `history.db` で、スクリプトは `atuin info` が失敗・時間切れ(`WTLOAD_INFO_TIMEOUT`、既定 5 秒)・行が読めないときだけ、これらを順に試す。atuin が無い機械では、スクリプトは `atuin info` を呼ばず、`config.toml` の `db_path` も読めないので、既知の既定だけを探す。どの置き場にも DB が無いときは、スクリプトは探した置き場(ホームは `~` に縮める)と求め方を注意の行に出す。`atuin search` の出力は使わない。`atuin search --cwd` は作業ディレクトリの完全一致だけで、worktree のサブディレクトリで実行したコマンド(実測で worktree の下のコマンドの 40%)を落とす。`--filter-mode workspace` は、linked worktree の中では main のチェックアウトの履歴を返す。
 
 - コマンドは、単純コマンド(`;`・`&&`・`|`・改行で区切った 1 つ 1 つ)の先頭の語で判定する。heredoc の本文と、引用符の中の文は、push・返事・検証として数えない。司令塔が heredoc で書く指示書には push の雛形が入るためである
 - push は、worker の worktree(かそのサブディレクトリ)を作業ディレクトリにした `herdr agent prompt commander-…` だけから拾う。引用符は一重と二重の両方を受ける
@@ -186,14 +186,15 @@ open の PR は、`mergeStateStatus` でだれの番かを決める(2.5)。対�
 - 検証は、`mise run` の test・lint・check を名前に含むタスク、`cargo test`、`pytest`、`*_test.sh`、`*_test.py`、`nix flake check`、`shellcheck` などである。成否は、その行の終了コードで判定する
 - DB の表の形が変わったとき(読む列が無いとき)は、スクリプトは 1 行で知らせて、履歴なしで続ける
 
-DB の置き場の求め方について、採らなかった案は次の 2 つである(#851)。
+DB の置き場の求め方について、採らなかった案は次の 3 つである(#851、PR #853 のレビュー)。
 
 | 採らなかった案 | 採らなかった理由 |
 |---|---|
 | `atuin info` を呼ばず、atuin の既定の決め方をスクリプトに書き写す(既知の既定に `~/.atuin/data` と `$ATUIN_HOME/data` を足すだけの案) | スクリプトは読むだけを守れる。しかし、atuin が次に既定を変えると、スクリプトはまた何も知らせずに古い置き場を見て「DB が無い」と結論する。#851 は、まさにこの形で起きた |
-| `ATUIN_DB_PATH` と `db_path` より先に `atuin info` を呼ぶ | 2 つは atuin を動かさずに読める。`atuin info` は DB を開き、DB が無い機械では atuin のファイルを作るので、読むだけで決まる経路を先に使い切る |
+| `ATUIN_DB_PATH` より先に `atuin info` を呼ぶ | `ATUIN_DB_PATH` は atuin を動かさずに読める。`atuin info` は DB を開き、DB が無い機械では atuin のファイルを作るので、読むだけで決まる経路を先に使う |
+| atuin が設定ファイルを選ぶ決まりを書き写し、スクリプトが `config.toml` の `db_path` を読んで、決まったときは `atuin info` を呼ばない | atuin 18.24.8 で実測すると、atuin は設定ファイルを 5 段で選んだ。`ATUIN_CONFIG_DIR` があれば `$ATUIN_CONFIG_DIR/config.toml`(ファイルが無くてもほかへ行かない)、次に `ATUIN_HOME` があれば `$ATUIN_HOME/config.toml`(同じ)、次に `~/.atuin/config.toml` が在ればそれ(`~/.config/atuin/config.toml` と両方在っても `~/.atuin` が勝つ)、次に `$XDG_CONFIG_HOME/atuin/config.toml` が在ればそれ、どれも無ければ `~/.atuin/config.toml` を使う。例外が 1 つあり、`XDG_CONFIG_HOME` が `~/.config` 以外でファイルが `~/.config/atuin` にだけ在るとき、atuin は無い方の `$XDG_CONFIG_HOME/atuin/config.toml` を選び、そこに新しく作った(在るかの判定とパスの組み立てがずれている)。決まりを書き写すと、atuin が版を上げて決まりを変えたときに、スクリプトは atuin が使わない設定ファイルの古い `db_path` を採り、置き場を間違える。これは #851 と同じ形の誤りである。この案で省けるのは `atuin info` の 1 回だけで、その副作用は `atuin sync` が既に負っている |
 
-見直すきっかけは、`atuin info` が `client db path` の行の形を変えることと、`atuin info` が DB の中身を変える、または時間がかかるようになったと分かることである。前者では、スクリプトは既知の既定に縮退し、注意の行に「atuin info に client db path の行が無い」と出る。
+見直すきっかけは、`atuin info` が `client db path` の行の形を変えることと、`atuin info` が DB の中身を変える、または時間がかかるようになったと分かることと、atuin が設定ファイルの置き場を 1 か所に固めることである。前者では、スクリプトは既知の既定に縮退し、注意の行に「atuin info に client db path の行が無い」と出る。
 
 ### 留守のあいだの始まり
 
@@ -234,7 +235,7 @@ DB の置き場の求め方について、採らなかった案は次の 2 つ�
 ### atuin が無い・同期に失敗した
 - atuin が無い機械では、留守のあいだの出来事を出さず、現物(worktree・PR・herdr)の突き合わせだけを出す。「留守のあいだの出来事なし」の行も出ない(分からないため)
 - `atuin sync` が失敗したときは、この機械の履歴で続ける。別の機械の worker の動きは、古いかもしれない
-- 「atuin の履歴の DB を見つけられない(探した置き場: …)」と出たときは、atuin は在るが、スクリプトが履歴の DB を見つけられなかった。この注意は「atuin が無い」とは別の状態である。括弧の中の求め方が `ATUIN_DB_PATH` の値か `db_path` の値なら、その設定が指すファイルが無い。`atuin info` の答えなら、atuin 自身が答えた置き場にファイルが無い。「…ので、既知の既定を探した」(`atuin info` の失敗・時間切れ・行が無い)なら、司令塔は `atuin info` を手で実行して、`client db path` の行を確かめる
+- 「atuin の履歴の DB を見つけられない(探した置き場: …)」と出たときは、atuin は在るが、スクリプトが履歴の DB を見つけられなかった。この注意は「atuin が無い」とは別の状態である。括弧の中の求め方が `ATUIN_DB_PATH` の値なら、その環境変数が指すファイルが無い。`atuin info` の答えなら、atuin 自身が答えた置き場(`config.toml` の `db_path` を反映した置き場)にファイルが無い。「…ので、既知の既定を探した」(`atuin info` の失敗・時間切れ・行が無い)なら、司令塔は `atuin info` を手で実行して、`client db path` の行を確かめる
 - 「atuin の履歴の DB の形が想定と違う」と出たときは、atuin の版が変わって表の列が変わった。スクリプトの `HISTORY_COLUMNS` と問い合わせを直す
 
 ### gh が失敗した
