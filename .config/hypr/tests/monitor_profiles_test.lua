@@ -610,6 +610,33 @@ test("無いディレクトリを作って書き、読み戻せる / writes into
   assert_true(final[profiles.key({ { description = OTHER } })] ~= nil, "the second set is added")
 end)
 
+-- Hyprland 0.57 は SIGCHLD に SA_NOCLDWAIT を付けるので、Hyprland の中の os.execute は、コマンドが成功しても
+-- nil, "No child processes", 10 を返す。本当に mkdir はするがその値を返す os.execute に差し替えて、保存が通ることを確かめる。
+-- Inside Hyprland 0.57 (SA_NOCLDWAIT on SIGCHLD) os.execute returns nil, "No child processes", 10 even on success.
+-- Swap in an os.execute that really runs mkdir but returns that, and check that saving still works.
+test("os.execute が偽を返しても、ディレクトリができていれば書ける / writes even when os.execute reports failure", function ()
+  local real_execute = os.execute
+  os.execute = function (command)
+    real_execute(command)
+    return nil, "No child processes", 10
+  end
+  local ok, wrote, reason = pcall(profiles.write_file, temp_dir .. "/reaped/hypr/monitor_profiles.lua", "return {}\n")
+  os.execute = real_execute
+  assert_true(ok, tostring(wrote))
+  assert_equal(wrote, true, "write_file failed: " .. tostring(reason))
+  assert_equal(profiles.read_file(temp_dir .. "/reaped/hypr/monitor_profiles.lua"), {})
+end)
+
+test("ディレクトリを本当に作れないときは nil と理由 / a directory that cannot be made gives nil and a reason", function ()
+  -- ふつうのファイルの下にはディレクトリを作れない / no directory can be made under a regular file
+  local blocker = temp_dir .. "/blocker"
+  local file = assert(io.open(blocker, "w"))
+  file:close()
+  local wrote, reason = profiles.write_file(blocker .. "/hypr/monitor_profiles.lua", "return {}\n")
+  assert_equal(wrote, nil)
+  assert_true(reason:find("blocker", 1, true) ~= nil, "the reason names the path")
+end)
+
 test("壊れたファイルを読むと nil と理由 / reading a broken file gives nil and a reason", function ()
   local path = temp_dir .. "/broken.lua"
   local file = assert(io.open(path, "w"))

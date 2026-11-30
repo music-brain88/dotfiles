@@ -568,20 +568,29 @@ end
 -- 書きかけのファイルが読まれることは無い。ディレクトリが無ければ作る。失敗したら nil と理由を返す。
 -- Writes source to path via a temporary file in the same directory and a rename, so a half-written file is
 -- never read. Creates the directory when missing; returns nil and the reason on failure.
+--
+-- mkdir の成否は os.execute の戻り値で判定せず、一時ファイルを開き直せたかで決める。Hyprland 0.57 は起動時に
+-- SIGCHLD へ SA_NOCLDWAIT を付ける(src/main.cpp の reapZombieChildrenAutomatically)ので、終わった子プロセスは
+-- 自動で回収される。そのため os.execute の中の waitpid は、子が終わるまで待ってから ECHILD で失敗し、
+-- コマンドが成功しても os.execute は nil, "No child processes", 10 を返す(wait(2) の NOTES)。
+-- waitpid は子が終わるまで待つので、os.execute が戻った時点で mkdir は終わっている。
+-- The success of mkdir is decided by reopening the temporary file, not by os.execute's return value. Hyprland 0.57
+-- sets SA_NOCLDWAIT on SIGCHLD at startup (reapZombieChildrenAutomatically in src/main.cpp), so finished children
+-- are reaped automatically: the waitpid inside os.execute waits for the child to end and then fails with ECHILD,
+-- and os.execute returns nil, "No child processes", 10 even when the command succeeded (see NOTES in wait(2)).
+-- Since waitpid waits for the child to end, mkdir has finished by the time os.execute returns.
 function M.write_file(path, source)
   local directory = path:match("^(.*)/[^/]*$")
   local temporary = path .. ".tmp"
 
   local file = io.open(temporary, "w")
   if file == nil and directory ~= nil and directory ~= "" then
-    local made = os.execute("mkdir -p -- " .. shell_quote(directory))
-    if not made then
-      return nil, directory .. ": ディレクトリを作れない / cannot create the directory"
-    end
+    os.execute("mkdir -p -- " .. shell_quote(directory))
     file = io.open(temporary, "w")
   end
   if file == nil then
-    return nil, temporary .. ": 書き込めない / cannot be written"
+    return nil, temporary .. ": 書き込めない(ディレクトリを作れないか、書き込む権限が無い)"
+      .. " / cannot be written (the directory cannot be created, or no write permission)"
   end
 
   local written, write_error = file:write(source)
