@@ -1,0 +1,1401 @@
+#!/usr/bin/env python3
+"""Resume check for the /wt commander / /wt の司令塔が続きを始めるときの突き合わせ
+
+The /wt commander runs this script at the start of a new session that continues
+the previous one (#842). It reads the state file that /wtclose wrote, checks it
+against the real state (git, GitHub, herdr) and fills the time since the state
+file with the atuin history. It prints, per unit of work (a worktree and its
+branch), what the unit is waiting for and whose turn it is, in the order the
+commander should act.
+/wt の司令塔が、前のセッションの続きを新しいセッションで始めるときに呼ぶ(#842)。
+/wtclose が書いた状態ファイルを読み、現物(git・GitHub・herdr)と突き合わせ、状態
+ファイルより後の時間を atuin の履歴で埋める。作業単位(worktree とそのブランチの
+1 組)ごとに、何を待っていて、だれの番かを、司令塔が手を打つ順に出す。
+
+What each source answers / 情報源の役割:
+  git worktree list : does the unit still exist      / その作業単位は、いまも在るか
+  atuin history     : what happened there, and when  / そこで何が起きたか、いつ止まったか
+  gh pr list        : what became of the PR          / PR はどうなったか
+  herdr agent list  : who is alive now               / いま居る agent はだれか
+
+Steps / 手順 (#842, the second comment, "5"):
+  1. name the commander (the shared commander_rename.sh) / 司令塔の名前を付け直す
+  2. run "atuin sync" once                               / atuin sync を 1 回実行する
+  3. read the state file                                 / 状態ファイルを読む
+  4. build the state of each unit                        / 作業単位ごとの現況を作る
+  5. check GPG and ssh                                   / GPG と ssh を確かめる
+  6. take the unread bells (claude_mail.sh list)         / 未読の呼び鈴を取る
+  7. copy "next entry" of the state file                 / 状態ファイルの「次の入口」を写す
+
+The script changes nothing but the commander's herdr name (step 1) and the atuin
+sync (step 2, and the sync inside claude_mail.sh list). It never writes the state
+file, never touches worktrees, branches or PRs, and never runs "git fetch". The
+atuin history database is opened read-only (mode=ro).
+このスクリプトが変えるのは、司令塔の herdr の名前(手順 1)と atuin の同期(手順 2
+と、claude_mail.sh list の中の同期)だけである。状態ファイルを書かず、worktree・
+ブランチ・PR に触らず、git fetch を実行しない。atuin の履歴の DB は読むだけで開く
+(mode=ro)。
+
+Usage / 使い方:
+  python3 -I ~/.claude/skills/wtload/wtload.py [--full] [--no-rename] [--cwd <dir>]
+    --full       name every unit instead of folding them / 畳まずに全部の作業単位を出す
+    --no-rename  skip step 1 (for a check by a worker) / 手順 1 を飛ばす(worker の確認用)
+    --cwd <dir>  run as if called in <dir> / <dir> で呼ばれたものとして動く
+
+Exit codes / 終了コード:
+  0  printed the report, also when a source was missing (each gap is one line)
+     出せた(情報源が欠けたときも、欠けた理由を 1 行ずつ出して 0 で終わる)
+  1  a step failed unexpectedly; the other steps were still printed
+     ある手順が想定外に失敗した(ほかの手順の結果は出してある)
+  64 wrong usage / 使い方の誤り
+
+Overrides (mainly for tests) / 差し替え(主にテスト用):
+  WTLOAD_NOW      current time, epoch seconds / 現在時刻(エポック秒)
+  WTLOAD_HOST     this machine's host name / この機械のホスト名
+  WTLOAD_ATUIN    atuin command (default: atuin) / atuin の代わりに呼ぶコマンド
+  WTLOAD_RENAME   commander_rename.sh   WTLOAD_GATE  close_gate.sh
+  WTLOAD_GPG      gpg_cache_check.sh    WTLOAD_MAIL  claude_mail.sh
+  WTLOAD_SYNC_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
+  ATUIN_DB_PATH and the atuin config (db_path) are honoured as atuin does.
+  ATUIN_DB_PATH と atuin の設定(db_path)は、atuin と同じ順で読む。
+"""
+
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------------------
+# Tunables / 閾値
+# STALE_DAYS is the same 14 days that the close gate uses for forgetting
+# candidates and stale state files. MAX_UNITS was chosen from the prototype and
+# is to be reviewed after real use (#842, the first comment, 2.6).
+# STALE_DAYS は、締めの検問が忘れる候補と古い状態ファイルに使う 14 日と同じ。
+# MAX_UNITS は試作から決めた値で、実際の再開で使ってから見直す(#842 の 1 つ目の
+# コメントの 2.6)。
+# ---------------------------------------------------------------------------
+STALE_DAYS = 14
+MAX_UNITS = 8
+TEXT_WIDTH = 100
+PR_LIST_LIMIT = 100
+NS = 10**9
+DAY_NS = 86400 * NS
+# Columns this script reads from atuin's history table. When atuin changes the
+# table, the script says so in one line and goes on without history.
+# atuin の history 表から読む列。atuin が表を変えたら、1 行で知らせて履歴なしで続ける。
+HISTORY_COLUMNS = {"timestamp", "exit", "command", "cwd", "hostname", "session", "deleted_at"}
+
+# Markers of a commander session in the history (a string contract: the tests
+# check that the commands written in wt/SKILL.md and wtload/SKILL.md match).
+# The rename that /wtload runs happens inside wtload.py and is not recorded,
+# so the call of wtload.py itself is a marker too. Sessions before #842 are
+# found by the "herdr agent rename <pane> commander-..." they ran by hand.
+# 履歴の中の司令塔のセッションの目印(字面の契約。wt/SKILL.md と wtload/SKILL.md に
+# 書いたコマンドが一致することをテストで守る)。/wtload の名前の付け直しは
+# wtload.py の中で走って記録に残らないので、wtload.py の呼び出しも目印にする。
+# #842 より前のセッションは、手で打った「herdr agent rename <pane> commander-...」で拾う。
+RENAME_SCRIPT = "commander_rename.sh"
+LOAD_SCRIPT = "wtload.py"
+MARKER_NEEDLES = (RENAME_SCRIPT, LOAD_SCRIPT, "herdr agent rename")
+
+
+def env_seconds(name, default):
+  try:
+    value = float(os.environ.get(name, default))
+  except ValueError:
+    return default
+  return value if value > 0 else default
+
+
+SYNC_TIMEOUT = env_seconds("WTLOAD_SYNC_TIMEOUT", 15)
+SSH_TIMEOUT = env_seconds("WTLOAD_SSH_TIMEOUT", 15)
+GH_TIMEOUT = env_seconds("WTLOAD_GH_TIMEOUT", 20)
+GPG_TIMEOUT = 20
+MAIL_TIMEOUT = 25
+RENAME_TIMEOUT = 120
+
+
+# ---------------------------------------------------------------------------
+# Small helpers / 小さな道具
+# ---------------------------------------------------------------------------
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def run(args, cwd=None, timeout=30, env=None):
+  """Run a command and return (code, stdout, stderr). 124 = timeout, 127 = not found.
+
+  コマンドを実行し (終了コード, stdout, stderr) を返す。124 は時間切れ、127 はコマンドが無い。
+  The child gets its own process group, so that a timeout kills its children too.
+  子は自分のプロセスグループを持つので、時間切れのときは孫まで止まる。
+  """
+  try:
+    proc = subprocess.Popen(
+      args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+  except FileNotFoundError:
+    return 127, "", f"{args[0]}: not found"
+  except OSError as exc:
+    return 126, "", str(exc)
+  try:
+    out, err = proc.communicate(timeout=timeout)
+  except subprocess.TimeoutExpired:
+    try:
+      os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+      pass
+    proc.communicate()
+    return 124, "", f"did not finish within {timeout:g}s"
+  return proc.returncode, out, err
+
+
+def first_line(text, width=160):
+  for line in ANSI.sub("", text or "").splitlines():
+    line = line.strip()
+    if line:
+      return line if len(line) <= width else line[:width - 1] + "…"
+  return ""
+
+
+def ja_part(message):
+  """Keep the Japanese half of an "english / 日本語" message / 「英語 / 日本語」の日本語の側を残す"""
+  return message.rsplit(" / ", 1)[-1] if " / " in message else message
+
+
+def clip(text, width=TEXT_WIDTH):
+  text = re.sub(r"\s+", " ", text).strip()
+  return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def norm_path(path):
+  if not path:
+    return ""
+  home = os.path.expanduser("~")
+  if path.startswith("~/"):
+    path = home + path[1:]
+  elif path.startswith("$HOME/"):
+    path = home + path[5:]
+  return os.path.normpath(path)
+
+
+def is_under(path, root):
+  path, root = norm_path(path), norm_path(root)
+  return bool(path) and bool(root) and (path == root or path.startswith(root + "/"))
+
+
+def hm(ns):
+  return dt.datetime.fromtimestamp(ns / NS).strftime("%m-%d %H:%M")
+
+
+def days(ns):
+  return ns / DAY_NS
+
+
+def iso_ns(text):
+  """GitHub's "2026-11-30T01:02:03Z" as epoch ns, or None / GitHub の時刻をエポック ns に"""
+  if not text:
+    return None
+  try:
+    return int(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * NS)
+  except ValueError:
+    return None
+
+
+class Report:
+  """The lines to print, in the order of the steps / 出す行を手順の順にためる"""
+
+  def __init__(self):
+    self.lines = []
+    self.broken = False
+
+  def line(self, text=""):
+    self.lines.append(text)
+
+  def note(self, text):
+    self.lines.append(f"注意: {text}")
+
+  def guard(self, label, func, *args):
+    """Run one step; an unexpected failure becomes one line / 想定外の失敗は 1 行にする"""
+    try:
+      return func(*args)
+    except Exception as exc:  # noqa: BLE001 - the report must still come out
+      self.broken = True
+      self.note(f"{label}が想定外に失敗した({type(exc).__name__}: {first_line(str(exc))})")
+      return None
+
+  def text(self):
+    return "\n".join(self.lines)
+
+
+# ---------------------------------------------------------------------------
+# Reading commands / コマンドの読み方
+# The rules come from #842 (the first comment, "3"): a command counts only by the
+# first word of a simple command, so the text inside a heredoc (a brief with the
+# push template, a PR body) or inside a quoted argument never counts as a push,
+# a PR or a verification. Both quote styles are accepted, and a push whose body
+# is a variable or $(...) is only known to have happened.
+# 規則は #842 の 1 つ目のコメントの「3」による。コマンドは単純コマンドの先頭の語
+# だけで判定するので、heredoc の中(push の雛形を含む指示書や PR の本文)や引用符
+# の中の文は、push・PR・検証として数えない。引用符は一重と二重の両方を受ける。
+# 本文が変数か $(...) の push は、push があったことだけが分かる。
+# ---------------------------------------------------------------------------
+HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z_][\w.-]*))")
+
+
+def skip_paren(cmd, i):
+  """Index just after the ")" that closes the "(" at i / i の「(」を閉じる「)」の直後"""
+  depth, n = 0, len(cmd)
+  while i < n:
+    c = cmd[i]
+    if c in "'\"":
+      j = cmd.find(c, i + 1)
+      i = n if j < 0 else j + 1
+      continue
+    if c == "\\":
+      i += 2
+      continue
+    if c == "(":
+      depth += 1
+    elif c == ")":
+      depth -= 1
+      if depth == 0:
+        return i + 1
+    i += 1
+  return n
+
+
+def split_segments(cmd):
+  """Split a command line into simple commands / コマンドの行を単純コマンドに分ける
+
+  Separators are newline, ";", "&", "&&", "|", "||", "(" and ")" outside quotes.
+  Heredoc bodies and comments are dropped; $(...), `...` and quoted strings stay
+  inside the word they belong to.
+  区切りは、引用符の外の改行・;・&・&&・|・||・(・) である。heredoc の本文とコメ
+  ントは捨てる。$(...)・`...`・引用符の中は、その語の一部として残す。
+  """
+  segs, cur, heredocs = [], [], []
+  i, n = 0, len(cmd)
+
+  def flush():
+    text = "".join(cur).strip()
+    if text:
+      segs.append(text)
+    cur.clear()
+
+  def last_char():
+    return cur[-1][-1:] if cur else ""
+
+  while i < n:
+    c = cmd[i]
+    if c == "'":
+      j = cmd.find("'", i + 1)
+      j = n - 1 if j < 0 else j
+      cur.append(cmd[i:j + 1])
+      i = j + 1
+    elif c == '"':
+      j = i + 1
+      while j < n and cmd[j] != '"':
+        j += 2 if cmd[j] == "\\" else 1
+      cur.append(cmd[i:j + 1])
+      i = j + 1
+    elif c == "\\":
+      if cmd.startswith("\\\n", i):
+        cur.append(" ")
+      else:
+        cur.append(cmd[i:i + 2])
+      i += 2
+    elif cmd.startswith("$(", i):
+      j = skip_paren(cmd, i + 1)
+      cur.append(cmd[i:j])
+      i = j
+    elif c == "`":
+      j = cmd.find("`", i + 1)
+      j = n - 1 if j < 0 else j
+      cur.append(cmd[i:j + 1])
+      i = j + 1
+    elif c == "#" and last_char() in ("", " ", "\t"):
+      j = cmd.find("\n", i)
+      i = n if j < 0 else j
+    elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC.match(cmd, i):
+      m = HEREDOC.match(cmd, i)
+      delim = next(g for g in (m.group(2), m.group(3), m.group(4)) if g is not None)
+      heredocs.append((delim, m.group(1) == "-"))
+      cur.append(m.group(0))
+      i = m.end()
+    elif c == "\n":
+      flush()
+      i += 1
+      # The bodies start on the next line and end at their delimiter lines.
+      # 本文は次の行から始まり、区切りの語だけの行で終わる。
+      while heredocs:
+        delim, strip_tabs = heredocs.pop(0)
+        while i < n:
+          j = cmd.find("\n", i)
+          line = cmd[i:] if j < 0 else cmd[i:j]
+          i = n if j < 0 else j + 1
+          if (line.lstrip("\t") if strip_tabs else line) == delim:
+            break
+    elif c == "&" and (last_char() == ">" or cmd.startswith("&>", i)):
+      cur.append(c)  # a redirection such as 2>&1 or &> / 2>&1 や &> のリダイレクト
+      i += 1
+    elif c in ";&|()":
+      flush()
+      i += 1
+    else:
+      cur.append(c)
+      i += 1
+  flush()
+  return segs
+
+
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+PREFIX_WORDS = {"{", "}", "!", "if", "then", "elif", "else", "while", "until", "do",
+                "time", "command", "builtin", "exec", "nohup", "env"}
+
+
+def words_of(segment):
+  """The words of a simple command without assignments and wrappers
+
+  単純コマンドの語から、先頭の代入とラッパー(timeout・env など)を外したもの。
+  """
+  try:
+    words = shlex.split(segment, posix=True)
+  except ValueError:
+    words = segment.split()
+  while words:
+    head = words[0]
+    if head in PREFIX_WORDS or ASSIGNMENT.match(head):
+      words = words[1:]
+    elif head == "timeout":
+      words = words[1:]
+      while words and words[0].startswith("-"):
+        opt = words.pop(0)
+        if opt in ("-s", "-k", "--signal", "--kill-after") and words:
+          words.pop(0)
+      words = words[1:]  # the duration / 秒数
+    else:
+      break
+  return words
+
+
+PROMPT_VALUE_OPTIONS = {"--until", "--timeout"}
+
+
+def prompt_args(words):
+  """(target, text) of "herdr agent prompt <target> <text>", or None
+
+  text が None のときは、本文を引数で渡していない(読めない)。
+  """
+  if words[:3] != ["herdr", "agent", "prompt"]:
+    return None
+  positional, rest = [], words[3:]
+  while rest:
+    word = rest.pop(0)
+    if word.startswith("--"):
+      if "=" not in word and word in PROMPT_VALUE_OPTIONS and rest:
+        rest.pop(0)
+      continue
+    positional.append(word)
+  if not positional:
+    return None
+  return positional[0], (positional[1] if len(positional) > 1 else None)
+
+
+TAGS = ("【報告】", "【相談】")
+
+
+def push_of(words):
+  """A push to a commander: (kind, text) / 司令塔あての push を (種類, 本文) で返す
+
+  kind is "【報告】", "【相談】" or "opaque" (the body is a variable or $(...)).
+  Returns None for a non-push, a push to someone else, or the template of a brief.
+  種類は【報告】・【相談】・opaque(本文が変数か $(...))のどれか。push でないもの、
+  司令塔あてでないもの、指示書の雛形のままのものは None を返す。
+  """
+  args = prompt_args(words)
+  if not args or not args[0].startswith("commander-"):
+    return None
+  text = args[1]
+  if text is None or text.lstrip().startswith(("$", "`")):
+    return "opaque", ""
+  body = text.lstrip()
+  for tag in TAGS:
+    if body.startswith(tag):
+      rest = body[len(tag):].strip()
+      after_branch = re.sub(r"^\S+?:\s*", "", rest, count=1)
+      if rest.startswith("<") or after_branch.startswith("<"):
+        return None  # the template "<一行サマリ>" etc. / 雛形のままの文
+      return tag, rest
+  return None
+
+
+TEST = re.compile(r"""^(?:
+    mise\s+(?:run\s+)?[\w:./-]*(?:test|lint|check)[\w:./-]*
+  | cargo\s+(?:test|clippy|nextest)
+  | pytest\b | python3?\s+(?:-\S+\s+)*-m\s+(?:pytest|unittest)
+  | python3?\s+(?:-\S+\s+)*\S*_test\.py
+  | (?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|check)\S*
+  | go\s+(?:test|vet)
+  | nix\s+flake\s+check
+  | shellcheck\b
+  | make\s+(?:test|check|lint)
+  | bash\s+\S*_test\.sh
+)""", re.X)
+
+
+def test_of(words):
+  """The verification a simple command runs, or None / 単純コマンドが実行する検証"""
+  m = TEST.match(" ".join(words))
+  return clip(m.group(0), 60) if m else None
+
+
+# A cheap test before read_row: only rows with one of these words can hold a
+# push, a reply or a verification. / read_row の前の安い検査。この語を含む行だけが
+# push・返事・検証を持ちうる。
+MAY_MATTER = re.compile(r"herdr|mise|cargo|pytest|python|npm|pnpm|yarn|bun|go |nix|shellcheck|make|_test")
+
+
+def read_row(command):
+  """(pushes, replies, tests) found in one history row / 履歴の 1 行から拾ったもの
+
+  pushes: [(kind, text)], replies: [target], tests: [label]
+  """
+  pushes, replies, tests = [], [], []
+  for seg in split_segments(command):
+    words = words_of(seg)
+    if not words:
+      continue
+    push = push_of(words)
+    if push:
+      pushes.append(push)
+    args = prompt_args(words)
+    if args:
+      replies.append(args[0])
+    label = test_of(words)
+    if label:
+      tests.append(label)
+  return pushes, replies, tests
+
+
+# ---------------------------------------------------------------------------
+# atuin history / atuin の履歴
+# ---------------------------------------------------------------------------
+def atuin_db_path():
+  """Where atuin keeps history.db: ATUIN_DB_PATH, then db_path of config.toml, then the default
+
+  atuin の history.db の置き場。ATUIN_DB_PATH → config.toml の db_path → 既定 の順。
+  """
+  value = os.environ.get("ATUIN_DB_PATH")
+  if value:
+    return norm_path(value)
+  config_dir = os.environ.get("ATUIN_CONFIG_DIR") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "atuin")
+  try:
+    with open(os.path.join(config_dir, "config.toml"), encoding="utf-8") as f:
+      text = f.read()
+  except OSError:
+    text = ""
+  if text:
+    found = None
+    try:
+      import tomllib
+      found = tomllib.loads(text).get("db_path")
+    except Exception:  # noqa: BLE001 - an unreadable config falls back to a plain match
+      m = re.search(r"""^\s*db_path\s*=\s*["']([^"']*)["']""", text, re.M)
+      found = m.group(1) if m else None
+    if isinstance(found, str) and found:
+      return norm_path(found)
+  data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+  return os.path.join(data, "atuin", "history.db")
+
+
+class History:
+  """Read-only access to atuin's history table / atuin の history 表を読むだけで使う"""
+
+  SELECT = "select timestamp, exit, command, cwd, hostname from history where deleted_at is null"
+
+  def __init__(self, con):
+    self.con = con
+
+  @classmethod
+  def open(cls):
+    """(History, None) or (None, reason) / 開けなければ理由を返す"""
+    path = atuin_db_path()
+    if not os.path.isfile(path):
+      return None, "atuin の履歴の DB が無い"
+    try:
+      con = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True, timeout=5)
+      columns = {row[1] for row in con.execute("pragma table_info(history)")}
+    except sqlite3.Error as exc:
+      return None, f"atuin の履歴の DB を開けない({exc})"
+    missing = sorted(HISTORY_COLUMNS - columns)
+    if missing:
+      return None, (f"atuin の履歴の DB の形が想定と違う(無い列: {', '.join(missing)})。"
+                    "atuin の版が変わったかもしれない")
+    return cls(con), None
+
+  def under(self, path, needle=None):
+    """Rows whose cwd is path or below it, oldest first / cwd が path かその下の行(古い順)
+
+    The range "path/" <= cwd < "path0" is the subtree ("/" + 1 = "0"), so a
+    sibling such as path-2 never matches, and the cwd index is used.
+    「path/」以上「path0」未満が path の下の全部である(「/」の次の文字が「0」)。
+    名前が前方一致する隣の path-2 は入らず、cwd の索引が効く。
+    """
+    rows = []
+    extra, args = (" and instr(command, ?) > 0", (needle,)) if needle else ("", ())
+    for p in {norm_path(path), os.path.realpath(path)}:
+      rows += self.con.execute(
+        self.SELECT + " and (cwd = ? or (cwd >= ? and cwd < ?))" + extra, (p, p + "/", p + "0", *args)).fetchall()
+    return sorted(set(rows))
+
+  def marker_rows(self, exclude_session):
+    """Rows that may name a commander, outside one session / 司令塔の目印になりうる行"""
+    like = " or ".join("instr(command, ?) > 0" for _ in MARKER_NEEDLES)
+    return self.con.execute(
+      "select session, timestamp, command, cwd from history where deleted_at is null"
+      f" and session != ? and ({like})", (exclude_session, *MARKER_NEEDLES)).fetchall()
+
+  def session_end(self, session):
+    """(timestamp, hostname) of the last row of a session / セッションの最後の行"""
+    return self.con.execute(
+      "select timestamp, hostname from history where deleted_at is null and session = ?"
+      " order by timestamp desc limit 1", (session,)).fetchone()
+
+
+# ---------------------------------------------------------------------------
+# The state file / 状態ファイル
+# The format is defined in wtclose/SKILL.md, "状態ファイルの書式", and read the
+# same way as close_gate.sh does (fm_get, section_body).
+# 書式の正は wtclose/SKILL.md の「状態ファイルの書式」。読み方は close_gate.sh
+# (fm_get・section_body)とそろえる。
+# ---------------------------------------------------------------------------
+SEC_WORKERS = "稼働中の worker"
+SEC_NEXT = "次の入口"
+
+
+def unquote(value):
+  value = value.strip()
+  if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+    value = value[1:-1]
+  return value
+
+
+def frontmatter_get(text, key):
+  """A frontmatter value; a top-level key wins over a direct child of metadata:
+
+  frontmatter の値。一番上の階層のキーを優先し、無いときだけ metadata: の直下を読む。
+  """
+  lines = text.splitlines()
+  if not lines or lines[0] != "---":
+    return None
+  nested, in_meta, child = None, False, None
+  for line in lines[1:]:
+    if line == "---":
+      break
+    if re.match(r"^[ \t]*(#.*)?$", line):
+      continue
+    if line[:1] in (" ", "\t"):
+      if not in_meta or nested is not None:
+        continue
+      indent = re.match(r"^[ \t]*", line).group(0)
+      child = child if child is not None else indent
+      if indent != child:
+        continue
+      k, _, v = line[len(indent):].partition(":")
+      if k == key:
+        nested = unquote(v)
+      continue
+    in_meta, child = bool(re.match(r"^metadata:[ \t]*$", line)), None
+    k, _, v = line.partition(":")
+    if k == key:
+      return unquote(v)
+  return nested
+
+
+def section_lines(text, title):
+  out, inside = [], False
+  for line in text.splitlines():
+    if re.match(r"^##? ", line):
+      if inside:
+        break
+      inside = line.startswith("## ") and line[3:].rstrip() == title
+      continue
+    if inside:
+      out.append(line)
+  while out and not out[-1].strip():
+    out.pop()
+  while out and not out[0].strip():
+    out.pop(0)
+  return out
+
+
+WORKER_LINE = re.compile(r"^\s*[-*]\s+([^\s(（]+)\s*[(（](.*)$")
+
+
+def state_workers(text):
+  """[(name, pane, worktree)] from "稼働中の worker" / 「稼働中の worker」の行から"""
+  out = []
+  for line in section_lines(text, SEC_WORKERS):
+    m = WORKER_LINE.match(line)
+    if not m:
+      continue
+    inner = m.group(2)
+    pane = re.search(r"pane\s+([^\s、,)）]+)", inner)
+    tree = re.search(r"worktree\s+(?:`([^`]+)`|([^\s、,)）]+))", inner)
+    out.append((m.group(1), pane.group(1) if pane else None,
+                norm_path((tree.group(1) or tree.group(2)) if tree else "")))
+  return out
+
+
+class State:
+  def __init__(self):
+    self.text = None
+    self.as_of = None      # "YYYY-MM-DD HH:MM"
+    self.as_of_ns = None
+    self.name = None       # state_commander-<project>.md
+    self.workers = []
+
+
+def at_project(cwd, main_root):
+  """cwd is the main checkout, below it, or a directory of the same name
+
+  cwd が main のチェックアウトかその下か、同じ名前のディレクトリ(別の機械は別の
+  パスに置きうる)。herdr の worktree は worker のものなので外す。
+  """
+  if "/.herdr/worktrees/" in cwd:
+    return False
+  return is_under(cwd, main_root) or os.path.basename(norm_path(cwd)) == os.path.basename(norm_path(main_root))
+
+
+def script_word(words):
+  """The script a simple command runs: "bash x.sh", "python3 -I x.py" or "x.sh"
+
+  単純コマンドが実行するスクリプトの語と、その後ろの語を返す。
+  """
+  if re.match(r"^(?:ba|z)?sh$|^python3?(?:\.\d+)?$", os.path.basename(words[0])):
+    rest = words[1:]
+    while rest and rest[0].startswith("-"):
+      rest = rest[1:]
+    return (rest[0], rest[1:]) if rest else (None, [])
+  return words[0], words[1:]
+
+
+def commander_marker(words, cwd, base, main_root):
+  """A simple command that names a commander of this project / この司令塔の名乗りか
+
+  - "bash .../commander_rename.sh" (not --base) run at the project
+  - "python3 -I .../wtload.py" (not --no-rename) run at the project
+  - "herdr agent rename <pane> <base or base-...>", or the literal
+    "commander-$(...)" of the old /wt step 3 run at the project (before #842)
+  """
+  if words[:3] == ["herdr", "agent", "rename"] and len(words) >= 5:
+    target = words[4]
+    if base and (target == base or target.startswith(base + "-")):
+      return True
+    return target.startswith("commander-$(") and at_project(cwd, main_root)
+  if not at_project(cwd, main_root):
+    return False
+  word, rest = script_word(words)
+  name = os.path.basename(word or "")
+  if name == RENAME_SCRIPT:
+    return "--base" not in rest
+  if name == LOAD_SCRIPT:
+    return "--no-rename" not in rest
+  return False
+
+
+def previous_session(history, base, main_root):
+  """(end ns, host) of the previous commander session of this project, or None
+
+  前の司令塔のセッションの (最後のコマンドの時刻, ホスト)。見つからなければ None。
+  The session that runs now is left out by its atuin session ID (ATUIN_SESSION,
+  which atuin's shell integration exports). Without it the own session cannot
+  be told apart, so nothing is returned.
+  今動いているセッションは、atuin の session の ID(atuin のシェル連携が export する
+  ATUIN_SESSION)で外す。これが無いと自分のセッションを見分けられないので、何も返さない。
+  """
+  current = os.environ.get("ATUIN_SESSION")
+  if not current:
+    return None
+  sessions = set()
+  for session, _ts, command, cwd in history.marker_rows(current):
+    if session in sessions:
+      continue
+    for seg in split_segments(command):
+      words = words_of(seg)
+      if words and commander_marker(words, cwd, base, main_root):
+        sessions.add(session)
+        break
+  best = None
+  for session in sessions:
+    end = history.session_end(session)
+    if end and (best is None or end[0] > best[0]):
+      best = end
+  return best
+
+
+AFTER_SESSION = "前のセッションの最後より後"
+AFTER_AS_OF = "as_of より後"
+
+
+def absence_start(ctx, rep):
+  """The start of "the absence": (ns, words for "after it", anchor), or (None, None, None)
+
+  「留守のあいだ」の始まり。(ns, 「より後」の言い方, 起点の説明) を返す。
+  The later of (a) the state file's as_of and (b) the last command of the
+  previous commander session found in the atuin history. Both are times the
+  commander was surely there, so the later one hides nothing it had not seen.
+  Without (b) it falls back to (a), the side that shows more. When (b) ran on
+  another machine, that commander could not receive this machine's pushes, so
+  the note is printed and (a) is used. When another commander of this project
+  is alive in herdr, (b) may be that live session, so (a) is used too.
+  (a) 状態ファイルの as_of と、(b) atuin の履歴から見つけた前の司令塔のセッションの
+  最後のコマンドの時刻の、遅いほう。どちらも司令塔が確かに居た時刻なので、遅いほう
+  を採っても見落としが出ない。(b) が無ければ (a) に戻る(出しすぎる側)。(b) が別の
+  機械のときは、その司令塔はこの機械の worker の push を受け取れていないので、注意を
+  出して (a) を使う。このプロジェクトの別の司令塔が herdr で動いているときも、(b) が
+  その司令塔のセッションでありうるので (a) を使う。
+  """
+  a = ctx.state.as_of_ns
+  b = None
+  found = previous_session(ctx.history, ctx.base, ctx.main_root) if ctx.history else None
+  if found:
+    end, host = found
+    if (host or "").split(":")[0].lower() != this_host():
+      rep.note("前のセッションは別の機械で動いていた。その司令塔は、この機械の worker の push を"
+               "受け取れていない。留守のあいだは as_of から数える")
+    elif not ctx.other_commanders:
+      b = end
+  if b is not None and (a is None or b >= a):
+    return b, AFTER_SESSION, f"前のセッションの最後 {hm(b)}"
+  if a is not None:
+    return a, AFTER_AS_OF, f"as_of {ctx.state.as_of}"
+  return None, None, None
+
+
+# ---------------------------------------------------------------------------
+# Units / 作業単位
+# ---------------------------------------------------------------------------
+GH_FAILED = object()  # PR state could not be checked / PR の状態を確かめられなかった
+
+PR_TURNS = {
+  # The same handling as /wt step 6 (#842, the first comment, 2.5).
+  # 対応は /wt の手順 6 の表とそろえる(#842 の 1 つ目のコメントの 2.5)。
+  "CLEAN": ("司令塔の番: マージできる(CLEAN)", True),
+  "BEHIND": ("司令塔の番: main に追随させる(BEHIND。gh pr update-branch)", True),
+  "DIRTY": ("司令塔の番: main と衝突している(DIRTY。worker に差し戻すか、利用者に上げる)", True),
+  # BLOCKED mixes "CI is running" with "a review is unresolved".
+  # BLOCKED は「CI の途中」と「未解決のレビュー」が混ざる。
+  "BLOCKED": ("司令塔の番: 止まっている理由を確かめる(BLOCKED。CI の途中か、未解決のレビューか)", True),
+  "UNSTABLE": ("司令塔の番: 必須でないチェックが通っていない(UNSTABLE)", True),
+  # UNKNOWN lasts the few seconds GitHub recalculates. / GitHub が再計算する数秒の値。
+  "UNKNOWN": ("外を待っている(UNKNOWN。GitHub が状態を計算している)", False),
+}
+
+
+def pr_turn(pr):
+  """(text, is it the commander's turn) for an open PR / open の PR がだれの番か
+
+  CHANGES_REQUESTED comes before the table. A value GitHub adds later goes to
+  the commander, so that it never sinks silently into "waiting outside".
+  CHANGES_REQUESTED は表より先に見る。GitHub が後から足した値は司令塔の番にして、
+  黙って外待ちに沈めない。
+  """
+  if pr.get("reviewDecision") == "CHANGES_REQUESTED":
+    return "司令塔の番: レビューで直しを求められている(CHANGES_REQUESTED)", True
+  status = pr.get("mergeStateStatus") or "UNKNOWN"
+  return PR_TURNS.get(status, (f"司令塔の番: 知らない状態 {status} を確かめる", True))
+
+
+class Unit:
+  def __init__(self, path, branch, prunable=False):
+    self.path = path
+    self.branch = branch
+    self.prunable = prunable
+    self.rows = []
+    self.pushes = []       # [(ts, kind, text)]
+    self.tests = []        # [(ts, exit, label)]
+    self.names = set()     # herdr names and pane ids of its workers / worker の名前と pane
+    self.live = []         # [(name, status)] alive in herdr now / いま herdr に居る worker
+    self.listed = []       # names in the state file's "稼働中の worker"
+    self.pr = None
+    self.commit_ns = None
+    self.open_ask = None
+    self.silent_asks = []
+    self.moved = False
+    self.after = 0
+    self.pr_event = None
+    self.rank = None
+    self.turn = None
+    self.last = None
+
+
+def linked_worktrees(main_root):
+  """[Unit] for every linked worktree (not the main checkout) / linked worktree ごとに 1 つ"""
+  code, out, err = run(["git", "-C", main_root, "worktree", "list", "--porcelain"], timeout=15)
+  if code != 0:
+    raise RuntimeError(f"git worktree list: {first_line(err)}")
+  units, cur = [], None
+  for line in out.splitlines() + [""]:
+    if line.startswith("worktree "):
+      cur = {"path": line[9:], "branch": None, "prunable": False}
+    elif cur is not None and line.startswith("branch "):
+      cur["branch"] = line[7:].removeprefix("refs/heads/")
+    elif cur is not None and line.startswith("detached"):
+      cur["branch"] = "(detached)"
+    elif cur is not None and line.startswith("prunable"):
+      cur["prunable"] = True
+    elif not line and cur is not None:
+      if norm_path(cur["path"]) != norm_path(main_root):
+        units.append(Unit(cur["path"], cur["branch"] or "(no branch)", cur["prunable"]))
+      cur = None
+  return units
+
+
+def fetch_prs(repo, branches):
+  """{branch: newest PR} or (None, reason) / ブランチごとの最新の PR"""
+  fields = "number,state,headRefName,mergeStateStatus,reviewDecision,createdAt,mergedAt,closedAt"
+  code, out, err = run(["gh", "pr", "list", "--state", "all", "--limit", str(PR_LIST_LIMIT),
+                        "--json", fields], cwd=repo, timeout=GH_TIMEOUT)
+  if code != 0:
+    return None, first_line(err or out) or f"exit {code}"
+  try:
+    prs = json.loads(out or "[]")
+  except json.JSONDecodeError:
+    return None, "gh の出力が JSON ではない"
+  newest = {}
+  for pr in sorted(prs, key=lambda p: -p.get("number", 0)):
+    newest.setdefault(pr.get("headRefName"), pr)
+  # The list stops at the newest PR_LIST_LIMIT PRs; ask the rest one by one.
+  # 一覧は新しい PR_LIST_LIMIT 本で止まるので、残りは 1 本ずつ問い合わせる。
+  if len(prs) >= PR_LIST_LIMIT:
+    for branch in branches:
+      if branch in newest or branch.startswith("("):
+        continue
+      code, out, _ = run(["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1",
+                          "--json", fields], cwd=repo, timeout=GH_TIMEOUT)
+      if code == 0:
+        try:
+          found = json.loads(out or "[]")
+        except json.JSONDecodeError:
+          found = []
+        if found:
+          newest[branch] = found[0]
+  return newest, None
+
+
+def commit_ns(unit, main_root):
+  """The time of the last commit of the unit (ns), or None / 作業単位の最後のコミットの時刻"""
+  if os.path.isdir(unit.path):
+    args = ["git", "-C", unit.path, "log", "-1", "--format=%ct"]
+  elif not unit.branch.startswith("("):
+    args = ["git", "-C", main_root, "log", "-1", "--format=%ct", unit.branch, "--"]
+  else:
+    return None
+  code, out, _ = run(args, timeout=15)
+  try:
+    return int(out.strip()) * NS if code == 0 else None
+  except ValueError:
+    return None
+
+
+def bind_workers(units, agents, state):
+  """Tie herdr agents and the state file's workers to units / worker を作業単位に結び付ける
+
+  A reply counts only when it is sent to a worker of that unit. herdr lists the
+  agents that are alive now only, so the state file's "稼働中の worker" lines
+  (name, pane, worktree) are used too. A unit with no known worker has no reply.
+  返事は、その作業単位の worker あてのときだけ数える。herdr は今居る agent しか出さ
+  ないので、状態ファイルの「稼働中の worker」の行(名前・pane・worktree)も使う。
+  worker を結び付けられない作業単位は、返事なしの側に倒れる。
+  """
+  for unit in units:
+    for agent in agents or []:
+      if any(is_under(agent.get(k) or "", unit.path) for k in ("cwd", "foreground_cwd")):
+        name = agent.get("name")
+        if name:
+          unit.names.add(name)
+        if agent.get("pane_id"):
+          unit.names.add(agent["pane_id"])
+        unit.live.append((name or agent.get("pane_id") or "?", agent.get("agent_status") or "?"))
+    for name, pane, tree in state.workers:
+      if tree and norm_path(tree) == norm_path(unit.path):
+        unit.names.add(name)
+        unit.listed.append(name)
+        if pane:
+          unit.names.add(pane)
+
+
+def read_units(units, history, main_root, since):
+  """Fill pushes, tests, asks and motion from the history / 履歴から push・検証・相談・動きを埋める"""
+  replies = []
+  if history is not None:
+    for ts, _code, command, cwd, _host in history.under(main_root, "herdr agent prompt"):
+      if any(is_under(cwd, u.path) for u in units):
+        continue
+      for target in read_row(command)[1]:
+        replies.append((ts, target))
+  for unit in units:
+    if history is not None:
+      unit.rows = history.under(unit.path)
+    for ts, code, command, _cwd, _host in unit.rows:
+      if not MAY_MATTER.search(command):
+        continue
+      pushes, _replies, tests = read_row(command)
+      unit.pushes += [(ts, kind, text) for kind, text in pushes]
+      unit.tests += [(ts, code, label) for label in tests]
+    asks = [p for p in unit.pushes if p[1] == "【相談】"]
+
+    def answered(ask_ts):
+      return any(ts > ask_ts and target in unit.names for ts, target in replies)
+
+    # Waiting = the last push is an ask with no reply after it (2.4).
+    # 返事待ち = 最後の push が【相談】で、その後に返事が無い(2.4)。
+    if unit.pushes and unit.pushes[-1][1] == "【相談】" and not answered(unit.pushes[-1][0]):
+      unit.open_ask = unit.pushes[-1]
+    unit.silent_asks = [a for a in asks if a is not unit.open_ask and since is not None
+                        and a[0] > since and not answered(a[0])]
+    if since is not None:
+      unit.after = sum(1 for r in unit.rows if r[0] > since)
+      unit.moved = unit.after > 0
+
+
+def judge(unit, since, now):
+  """Set rank and turn (2.3 and 2.4) / 並び順とだれの番かを決める(2.3 と 2.4)
+
+  0 a waiting ask, 1 a failing verification, 2 an open PR that is the commander's
+  turn, 3 moved during the absence, 4 waiting outside, 5 waiting for /wtclean,
+  6 left alone, 7 PR state unknown. A merged or closed PR settles 0 and 1.
+  0 返事待ちの【相談】、1 落ちた検証、2 司令塔の番の open の PR、3 留守のあいだに
+  動いた、4 外待ち、5 片付け待ち、6 放置、7 PR の状態が未確認。マージ済みか閉じた
+  PR は 0 と 1 を決着済みとする。
+  """
+  pr = unit.pr
+  is_pr = isinstance(pr, dict)
+  done = is_pr and pr.get("state") in ("MERGED", "CLOSED")
+  last_test = unit.tests[-1] if unit.tests else None
+  failed = last_test is not None and last_test[1] not in (0, -1)
+  if unit.rows:
+    unit.last = unit.rows[-1][0]
+  else:
+    unit.last = unit.commit_ns
+  if is_pr and since is not None:
+    for key, label in (("mergedAt", "マージ"), ("closedAt", "クローズ"), ("createdAt", "作成")):
+      when = iso_ns(pr.get(key))
+      if when and when > since:
+        unit.pr_event = label
+        break
+  if unit.open_ask and not done:
+    unit.rank, unit.turn = 0, "司令塔の番: 返事を待っている【相談】"
+  elif failed and not done:
+    unit.rank, unit.turn = 1, "司令塔の番: 最後の検証が落ちている"
+  elif is_pr and pr.get("state") == "OPEN" and pr_turn(pr)[1]:
+    unit.rank, unit.turn = 2, pr_turn(pr)[0]
+  elif unit.moved:
+    unit.rank, unit.turn = 3, "留守のあいだに動いた"
+  elif pr is GH_FAILED:
+    unit.rank, unit.turn = 7, "PR の状態が未確認(gh が失敗した)"
+  elif is_pr and pr.get("state") == "OPEN":
+    unit.rank, unit.turn = 4, pr_turn(pr)[0]
+  elif is_pr and pr.get("state") == "MERGED":
+    unit.rank, unit.turn = 5, "片付けを待っている(/wtclean)"
+  else:
+    unit.rank, unit.turn = 6, "放置"
+
+
+def age_days(unit, now):
+  return None if unit.last is None else days(now - unit.last)
+
+
+def is_named(unit, now):
+  """Named units: the commander's turn, moved, or left alone for STALE_DAYS or more"""
+  if unit.rank <= 3:
+    return True
+  if unit.rank == 6:
+    age = age_days(unit, now)
+    return age is None or age >= STALE_DAYS
+  return False
+
+
+def block(unit, since, now, after):
+  """The lines of one unit (2.2) / 作業単位 1 つのかたまり(2.2)"""
+  who = ""
+  if unit.live:
+    who = "(worker " + "・".join(f"{n}: {s}" for n, s in unit.live) + ")"
+  elif unit.listed:
+    who = "(worker " + "・".join(unit.listed) + ": herdr に居ない)"
+  lines = [f"■ {unit.branch}{who} — {unit.turn}"]
+  if unit.open_ask:
+    lines.append(f"【相談】{hm(unit.open_ask[0])}  {clip(unit.open_ask[2])}")
+  for ts, _kind, text in unit.silent_asks[-2:]:
+    lines.append(f"【相談】{hm(ts)} 返事が履歴に無いまま worker は先へ進んだ: {clip(text)}")
+  if since is not None:
+    reports = [p for p in unit.pushes if p[1] == "【報告】" and p[0] > since]
+    if reports:
+      more = f"(ほか {len(reports) - 1} 件)" if len(reports) > 1 else ""
+      lines.append(f"【報告】{after} {hm(reports[-1][0])}  {clip(reports[-1][2])}{more}")
+    opaque = [p for p in unit.pushes if p[1] == "opaque" and p[0] > since]
+    if opaque:
+      lines.append(f"push {hm(opaque[-1][0])}: 本文は変数経由で、履歴から読めない(worker の pane で読む)"
+                   + (f"(ほか {len(opaque) - 1} 件)" if len(opaque) > 1 else ""))
+  pr = unit.pr
+  if pr is GH_FAILED:
+    lines.append("PR: 未確認(gh が失敗した)")
+  elif isinstance(pr, dict):
+    state = pr.get("state")
+    detail = f" / {pr.get('mergeStateStatus')}" if state == "OPEN" else ""
+    if pr.get("reviewDecision") == "CHANGES_REQUESTED":
+      detail += " / CHANGES_REQUESTED"
+    event = f"({after}に{unit.pr_event})" if unit.pr_event else ""
+    lines.append(f"PR #{pr.get('number')}: {state}{detail}{event}")
+  if unit.tests:
+    ts, code, label = unit.tests[-1]
+    verdict = {0: "通った", -1: "記録が終わっていない(実行中か、途中で止まった)"}.get(code, f"落ちた(exit {code})")
+    lines.append(f"最後の検証 `{label}`: {verdict}({hm(ts)})")
+  if unit.rows:
+    count = f"、{after}に {unit.after} コマンド" if unit.after else ""
+    lines.append(f"最後に動いた: {hm(unit.last)}({days(now - unit.last):.1f} 日前{count})")
+  elif unit.commit_ns is not None:
+    lines.append(f"最後に動いた: atuin に記録なし。最後のコミットは {hm(unit.commit_ns)}"
+                 f"({max(days(now - unit.commit_ns), 0):.1f} 日前)")
+  else:
+    lines.append("最後に動いた: atuin に記録なし。最後のコミットも分からない")
+  if unit.prunable:
+    lines.append("worktree のディレクトリが無い(git worktree prune の対象)")
+  return ["    " + x if i else x for i, x in enumerate(lines)]
+
+
+def fold_line(turn, units, now, after):
+  ages = [age_days(u, now) for u in units]
+  known = [a for a in ages if a is not None]
+  if len(known) == len(units):
+    when = f"最古は {max(known):.0f} 日前"
+  else:
+    # Never print "0 days" for a unit whose stop time is unknown (rule 5).
+    # 止まった時期が分からない単位を「0 日」と出さない(守ること 5)。
+    when = f"うち {len(units) - len(known)} 単位は止まった時期が分からない"
+  merged = sum(1 for u in units if u.pr_event == "マージ")
+  if merged:
+    when += f"、うち {merged} 単位は{after}にマージ"
+  return f"・{turn}: {len(units)} 単位({when})"
+
+
+def render_units(units, since, now, full, after):
+  units = sorted(units, key=lambda u: (u.rank, -(u.last or 0)))
+  shown, folded = [], {}
+  for unit in units:
+    if full or (is_named(unit, now) and (unit.rank == 0 or sum(1 for s in shown if s.rank) < MAX_UNITS)):
+      shown.append(unit)
+    else:
+      key = unit.turn if not is_named(unit, now) else f"{unit.turn}(上限 {MAX_UNITS} を超えた分)"
+      folded.setdefault(key, []).append(unit)
+  lines = []
+  for unit in shown:
+    lines += block(unit, since, now, after)
+  for turn, group in folded.items():
+    lines.append(fold_line(turn, group, now, after))
+  if folded:
+    lines.append("  畳んだ分は --full で全部出る")
+  return lines
+
+
+# ---------------------------------------------------------------------------
+# Steps / 手順
+# ---------------------------------------------------------------------------
+class Context:
+  def __init__(self, cwd, opts):
+    self.cwd = cwd
+    self.opts = opts
+    self.now = int(float(os.environ.get("WTLOAD_NOW") or time.time()) * NS)
+    self.top = None        # git toplevel / git のルート
+    self.main_root = None  # the main checkout / main のチェックアウト
+    self.base = None       # commander-<repo>
+    self.name = None
+    self.agents = None
+    self.other_commanders = []
+    self.atuin_cmd = os.environ.get("WTLOAD_ATUIN") or "atuin"
+    self.atuin = shutil.which(self.atuin_cmd) is not None
+    self.state = State()
+    self.history = None
+    self.history_reason = None
+
+
+def script(env_name, *parts):
+  return os.environ.get(env_name) or os.path.join(HERE, *parts)
+
+
+def locate(ctx, rep):
+  code, out, _ = run(["git", "-C", ctx.cwd, "rev-parse", "--show-toplevel"], timeout=15)
+  if code != 0:
+    return
+  ctx.top = out.strip()
+  code, out, _ = run(["git", "-C", ctx.cwd, "rev-parse", "--path-format=absolute",
+                      "--git-common-dir"], timeout=15)
+  ctx.main_root = os.path.dirname(out.strip().rstrip("/")) if code == 0 and out.strip() else ctx.top
+  if norm_path(ctx.top) != norm_path(ctx.main_root):
+    rep.note("linked worktree の中で呼ばれた。/wtload は司令塔のチェックアウト(main)で呼ぶ")
+
+
+def step_rename(ctx, rep):
+  """1. Name the commander / 司令塔の名前を付け直す"""
+  rename = script("WTLOAD_RENAME", os.pardir, "wt", "commander_rename.sh")
+  if ctx.top:
+    code, out, _ = run(["bash", rename, "--base"], cwd=ctx.top, timeout=15)
+    ctx.base = out.strip() if code == 0 else None
+  if not ctx.top:
+    rep.line("名前: 付け直していない。git リポジトリの外で呼ばれた")
+  elif ctx.opts["no_rename"]:
+    rep.line(f"名前: 付け直していない(--no-rename)。規則の名前は {ctx.base or '分からない'}")
+  else:
+    code, out, err = run(["bash", rename], cwd=ctx.top, timeout=RENAME_TIMEOUT)
+    reason = ja_part(first_line(err).removeprefix("commander_rename.sh: "))
+    if code == 0 and out.strip():
+      ctx.name = out.strip()
+      rep.line(f"名前: {ctx.name}")
+    elif code == 2:
+      rep.line(f"名前: 付け直していない。{reason}")
+    else:
+      rep.line(f"名前: 付けられなかった。{reason or f'exit {code}'}")
+      rep.note("worker の push が司令塔に届かない。利用者に、名前を持っている古い pane を閉じるか、"
+               "使う名前を決めてもらう")
+  if not os.environ.get("HERDR_PANE_ID"):
+    return
+  code, out, err = run(["herdr", "agent", "list"], timeout=10)
+  try:
+    ctx.agents = json.loads(out).get("result", {}).get("agents", []) if code == 0 else None
+  except json.JSONDecodeError:
+    ctx.agents = None
+  if ctx.agents is None:
+    rep.note(f"herdr の agent の一覧を取れなかった({first_line(err or out) or f'exit {code}'})。"
+             "別の司令塔と worker の状態を確かめていない")
+    return
+  own = os.environ.get("HERDR_PANE_ID")
+  others = [a for a in ctx.agents
+            if ctx.base and (a.get("name") == ctx.base or (a.get("name") or "").startswith(ctx.base + "-"))
+            and a.get("pane_id") != own
+            and any(is_under(a.get(k) or "", ctx.main_root) for k in ("cwd", "foreground_cwd"))]
+  ctx.other_commanders = others
+  if others:
+    names = "・".join(f"{a.get('name')}(pane {a.get('pane_id')})" for a in others)
+    rep.note(f"別の司令塔 {names} が動いている。状態ファイルはその司令塔が上書きしうる")
+
+
+def step_sync(ctx, rep):
+  """2. Run atuin sync once / atuin sync を 1 回実行する"""
+  if not ctx.atuin:
+    return
+  code, out, err = run([ctx.atuin_cmd, "sync"], timeout=SYNC_TIMEOUT)
+  if code == 124:
+    rep.note(f"atuin sync が {SYNC_TIMEOUT:g} 秒で終わらなかった。別の機械の履歴は古いかもしれない")
+  elif code != 0:
+    rep.note(f"atuin sync が失敗した({first_line(err or out) or f'exit {code}'})。"
+             "別の機械の履歴は古いかもしれない")
+
+
+def step_state(ctx, rep):
+  """3. Read the state file / 状態ファイルを読む"""
+  if not ctx.top:
+    rep.line("状態ファイル: 読んでいない(git リポジトリの外)")
+    return
+  gate = script("WTLOAD_GATE", os.pardir, "wtclose", "close_gate.sh")
+  code, out, err = run(["bash", gate, "--where", "--cwd", ctx.top], cwd=ctx.top, timeout=30)
+  places = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+  if code != 0 or "memory_dir" not in places:
+    reason = first_line(err).removeprefix("wtclose の検問を省いた: ") or f"exit {code}"
+    rep.line(f"状態ファイル: 読めない({reason})。留守のあいだの始まりが分からない")
+    return
+  ctx.state.name = f"state_commander-{places.get('project', '')}.md"
+  path = os.path.join(places["memory_dir"], ctx.state.name)
+  try:
+    with open(path, encoding="utf-8") as f:
+      ctx.state.text = f.read()
+  except OSError:
+    rep.line(f"状態ファイル: 無い({ctx.state.name})。留守のあいだの始まりが分からない")
+    return
+  ctx.state.workers = state_workers(ctx.state.text)
+  as_of = frontmatter_get(ctx.state.text, "as_of") or ""
+  try:
+    ctx.state.as_of_ns = int(time.mktime(time.strptime(as_of, "%Y-%m-%d %H:%M"))) * NS
+    ctx.state.as_of = as_of
+  except ValueError:
+    rep.line(f"状態ファイル: as_of が読めない({as_of or '値が無い'})。留守のあいだの始まりが分からない")
+    return
+  rep.line(f"状態ファイル: as_of {as_of}")
+  age = days(ctx.now - ctx.state.as_of_ns)
+  if age > STALE_DAYS:
+    rep.note(f"状態ファイルが古い(as_of が {age:.0f} 日前)。次の入口を信用せず、現物で進める")
+
+
+def this_host():
+  return (os.environ.get("WTLOAD_HOST") or os.environ.get("ATUIN_HOST_NAME")
+          or socket.gethostname()).split(":")[0].lower()
+
+
+def step_units(ctx, rep):
+  """4. Build the state of each unit (2.2-2.6) / 作業単位ごとの現況を作る"""
+  if not ctx.main_root:
+    rep.line("作業単位: 出していない(git リポジトリの外)")
+    return
+  ctx.history, ctx.history_reason = History.open()
+  if ctx.history is None:
+    if not ctx.atuin:
+      ctx.history_reason = "atuin が無い"
+    rep.note(f"{ctx.history_reason}。留守のあいだの出来事を出さず、現物の突き合わせだけを出す")
+  since, after, anchor = absence_start(ctx, rep)
+  units = linked_worktrees(ctx.main_root)
+  bind_workers(units, ctx.agents, ctx.state)
+  read_units(units, ctx.history, ctx.main_root, since)
+  prs, gh_reason = fetch_prs(ctx.main_root, [u.branch for u in units]) if units else ({}, None)
+  if gh_reason:
+    rep.note(f"gh が失敗したので、PR の状態を確かめられなかった({gh_reason})")
+  for unit in units:
+    unit.pr = GH_FAILED if prs is None else prs.get(unit.branch)
+    if not unit.rows:
+      unit.commit_ns = commit_ns(unit, ctx.main_root)
+    judge(unit, since, ctx.now)
+  quiet = (ctx.history is not None and since is not None and prs is not None
+           and not any(u.moved or u.pr_event or u.rank == 0 for u in units))
+  if quiet:
+    rep.line(f"留守のあいだの出来事なし({anchor} より後)")
+    return
+  if not units:
+    rep.line("作業単位なし")
+    return
+  if since is None:
+    rep.line("## 作業単位(司令塔が手を打つ順。留守のあいだの始まりが分からないので、動いたかどうかは出さない)")
+  else:
+    rep.line(f"## 作業単位(司令塔が手を打つ順。留守のあいだ = {anchor} より後)")
+  for line in render_units(units, since, ctx.now, ctx.opts["full"], after or AFTER_AS_OF):
+    rep.line(line)
+
+
+def ssh_target(url):
+  """(destination, port) when origin is reached by ssh, else None / origin が ssh のとき"""
+  if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("ssh", "git+ssh", "ssh+git") or not parts.hostname:
+      return None
+    dest = f"{parts.username}@{parts.hostname}" if parts.username else parts.hostname
+    return dest, parts.port
+  m = re.match(r"^(?:([^@/:]+)@)?([^:/]+):(?!/)", url)
+  if not m:
+    return None
+  return (f"{m.group(1)}@{m.group(2)}" if m.group(1) else m.group(2)), None
+
+
+def step_keys(ctx, rep):
+  """5. Check GPG and ssh; print only what needs the user / GPG と ssh を確かめる"""
+  gpg = script("WTLOAD_GPG", os.pardir, "wt", "gpg_cache_check.sh")
+  code, out, err = run(["bash", gpg], cwd=ctx.top or ctx.cwd, timeout=GPG_TIMEOUT)
+  if code == 1:
+    rep.note("GPG の署名鍵が冷えている。利用者に端末で `echo test | gpg --clearsign -o /dev/null` を"
+             "1 回打ってもらう")
+  elif code != 0:
+    rep.note(f"GPG の署名を確かめられなかった({first_line(err) or f'exit {code}'})")
+  if not ctx.top:
+    return
+  code, out, _ = run(["git", "-C", ctx.top, "remote", "get-url", "origin"], timeout=15)
+  target = ssh_target(out.strip()) if code == 0 else None
+  if target is None:
+    return
+  dest, port = target
+  args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+  args += ["-p", str(port)] if port else []
+  code, out, err = run(args + [dest], timeout=SSH_TIMEOUT)
+  text = (out or "") + "\n" + (err or "")
+  if code == 0 or "successfully authenticated" in text:
+    return
+  if code == 124:
+    rep.note(f"ssh の鍵を確かめられなかった({SSH_TIMEOUT:g} 秒で {dest} に届かなかった)")
+  elif re.search(r"Permission denied|agent refused operation|sign_and_send_pubkey", text):
+    reason = first_line("\n".join(x for x in text.splitlines()
+                                  if re.search(r"Permission denied|refused|sign_and_send", x)))
+    rep.note(f"ssh の鍵が使えない({reason})。利用者に端末で `ssh -T {dest}` を 1 回打ってもらう"
+             "(パスフレーズを入れる)")
+  else:
+    rep.note(f"ssh の鍵を確かめられなかった({first_line(err or out) or f'exit {code}'})")
+
+
+def step_mail(ctx, rep):
+  """6. Unread bells; nothing when there is none / 未読の呼び鈴。無ければ何も出さない"""
+  mail = script("WTLOAD_MAIL", os.pardir, os.pardir, "scripts", "claude_mail.sh")
+  code, out, err = run(["bash", mail, "list"], cwd=ctx.top or ctx.cwd, timeout=MAIL_TIMEOUT)
+  for line in (err or "").splitlines():
+    if line.strip():
+      rep.note(f"呼び鈴を確かめられなかった({ja_part(first_line(line).removeprefix('claude_mail.sh: '))})")
+      break
+  else:
+    if code not in (0, 124) and not out.strip():
+      rep.note(f"呼び鈴を確かめられなかった(exit {code})")
+    elif code == 124:
+      rep.note(f"呼び鈴を確かめられなかった({MAIL_TIMEOUT} 秒で終わらなかった)")
+  bells = [line for line in (out or "").splitlines() if line.strip()]
+  if bells:
+    rep.line("## 連絡(未読の呼び鈴。扱い方は wtload/SKILL.md の手順 3)")
+    for line in bells:
+      rep.line(f"- {line}")
+
+
+def step_next(ctx, rep):
+  """7. Copy "next entry" / 「次の入口」を写す"""
+  if ctx.state.text is None:
+    return
+  body = [line for line in section_lines(ctx.state.text, SEC_NEXT)
+          if not re.match(r"^\s*(<!--.*-->)?\s*$", line)]
+  if not body:
+    rep.line(f"## {SEC_NEXT}: 状態ファイルに無い")
+    return
+  rep.line(f"## {SEC_NEXT}(状態ファイルの写し)")
+  for line in body:
+    rep.line(line)
+
+
+def parse_args(argv):
+  opts = {"full": False, "no_rename": False, "cwd": None}
+  args = list(argv)
+  while args:
+    arg = args.pop(0)
+    if arg == "--full":
+      opts["full"] = True
+    elif arg == "--no-rename":
+      opts["no_rename"] = True
+    elif arg == "--cwd" and args:
+      opts["cwd"] = args.pop(0)
+    elif arg in ("-h", "--help"):
+      print(__doc__.strip())
+      sys.exit(0)
+    else:
+      print(f"wtload.py: unknown argument: {arg}", file=sys.stderr)
+      sys.exit(64)
+  return opts
+
+
+def main(argv):
+  opts = parse_args(argv)
+  ctx = Context(os.path.abspath(opts["cwd"] or os.getcwd()), opts)
+  rep = Report()
+  rep.guard("場所の確認", locate, ctx, rep)
+  rep.guard("手順 1(名前の付け直し)", step_rename, ctx, rep)
+  rep.guard("手順 2(atuin sync)", step_sync, ctx, rep)
+  rep.guard("手順 3(状態ファイル)", step_state, ctx, rep)
+  rep.guard("手順 4(作業単位)", step_units, ctx, rep)
+  rep.guard("手順 5(GPG と ssh)", step_keys, ctx, rep)
+  rep.guard("手順 6(呼び鈴)", step_mail, ctx, rep)
+  rep.guard("手順 7(次の入口)", step_next, ctx, rep)
+  print(rep.text())
+  return 1 if rep.broken else 0
+
+
+if __name__ == "__main__":
+  sys.exit(main(sys.argv[1:]))

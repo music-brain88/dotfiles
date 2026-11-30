@@ -581,16 +581,17 @@ check_p2() {
   fi
 }
 
-# P3: the "next entry" section exists and is not empty.
-# P3: 「次の入口」の節があり、空でない。
+# P3: the "next entry" section exists and is not empty. The routine of a
+# resume is not required there: /wtload runs it (#842).
+# P3: 「次の入口」の節があり、空でない。再開の定型はここに求めない(/wtload が行う。#842)。
 check_p3() {
   local src="${own_state:-/dev/null}"
   if ! has_section "$src" "$sec_next"; then
     fail P3 "状態ファイルに「## ${sec_next}」の節が無い" \
-      "「## ${sec_next}」の節を作り、次のセッションの司令塔が最初にすることを書く"
+      "「## ${sec_next}」の節を作り、このセッションに固有の次の一手を書く(再開の定型は次のセッションの /wtload が行うので書かない)"
   elif ! section_body "$src" "$sec_next" | grep -qvE '^[[:space:]]*(<!--.*-->)?[[:space:]]*$'; then
     fail P3 "「## ${sec_next}」の節が空" \
-      "次のセッションの司令塔が最初にすることを、節の中に 1 行以上書く"
+      "このセッションに固有の次の一手を、節の中に 1 行以上書く(再開の定型は次のセッションの /wtload が行うので書かない)"
   fi
 }
 
