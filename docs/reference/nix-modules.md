@@ -54,7 +54,7 @@
 - device-auth の承認 URL を、herdr の中では terminal-browser の pane に開く `$BROWSER` ラッパー (Issue #523, #701)。terminal-browser 本体は `terminal-browser.nix` が native 機だけに入れる。
 - herdr 公式の Claude Code 用フックを、`~/.claude/hooks/herdr-agent-state.sh` に置きます (Issue #755)。仕組みと制約は、次の「Claude Code の pane の復元」に書きます。
 - herdr-ctx パッケージ。司令塔と決定者が見る盤面の値を集める自作の CLI です。各 agent の context 使用率を pane の幅に依存せず読み (Issue #784)、決定者に割り当てられた open のレビュー依頼を集めます (Issue #805)。詳細は [tools/herdr-ctx/README.md](../../tools/herdr-ctx/README.md) に書きます。
-- systemd の user service `herdr-ctx-watch`。`herdr-ctx watch` を常駐させます。`systemd.user.startServices` の既定値が `true` なので、`mise run nix:switch` のときに起動します。unit の `PATH` には `herdr` と `gh` を入れます。`gh` はレビュー依頼の取得に使います。
+- systemd の user service `herdr-ctx-watch`。`herdr-ctx watch` を常駐させます。`systemd.user.startServices` の既定値が `true` なので、`mise run nix:switch` のときに起動します。unit の `PATH` には `herdr` と `gh` と `systemd` を入れます。`gh` はレビュー依頼の取得に使います。`systemd` の `busctl` は、ログイン鍵束がロックされているかを読むのに使います。ロックされている間は `gh` を呼びません (Issue #823)。
 
 #### Claude Code の pane の復元
 
@@ -110,6 +110,11 @@ herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entrie
 - source-han-sans, source-han-serif (システムUI用)
 - noto-fonts-color-emoji (絵文字フォールバック用)
 
+native profile では、デスクトップの設定が名前で指名する次のフォントも入れます (WSL profile では入れません)。
+- noto-fonts (fontconfig の sans-serif・serif の標準)
+- noto-fonts-cjk-sans, noto-fonts-cjk-serif (Waybar・Wofi・hyprlock・fontconfig の日本語)
+- nerd-fonts.jetbrains-mono (Waybar・Wofi・Mako の文字とアイコン)
+
 ### desktop.nix
 
 `desktop.nix` は、ネイティブArch (Hyprland) 専用のGUI設定群を定義します (WSL profileではimportされません)。
@@ -117,6 +122,17 @@ herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entrie
 - Waybar, Wofi, Mako
 - WezTerm (メインターミナル), Alacritty (併存期間中のフォールバック)
 - MPD, ncmpcpp, fontconfig
+- 壁紙 `~/.local/share/wallpapers/mocha_arch.png` (Issue #840)
+
+#### 壁紙の生成と置き場
+
+`desktop.nix` は、`tools/wallpaper/` の SVG から Nix が描いた PNG を `~/.local/share/wallpapers/mocha_arch.png` に置きます (`home.file`)。描くのは `tools/wallpaper/package.nix` で、resvg が `mocha_arch.svg` を 3840x2400 の PNG にします。Nix のサンドボックスには fontconfig の設定が無いので、`package.nix` はフォントを名前で探させず、`nerd-fonts.jetbrains-mono` のパッケージの中の ttf を `--use-font-file` で直接渡します。生成した画像は Nix ストアにだけあり、git には入れません。
+
+`.config/hypr/hyprpaper.conf` は、Nix ストアのパスではなくこの固定パスを `~/.local/share/wallpapers/mocha_arch.png` と書いて指します。hyprpaper 0.8 系は `path` の先頭の `~` を `$HOME` に展開します。`monitor` を空にした `wallpaper` ブロックは、個別の指定が無いすべてのモニターに貼るフォールバックになり、`fit_mode = cover` は縦横比を保ったまま画面を覆ってはみ出た部分を切り取ります。そのため元絵は、グリフと文字を中央の約 1000x740 の範囲に収め、2.4:1 から 4:3 までのどの比率で切り取られても欠けないようにしています。
+
+配色やフォントを変えたときは、`mocha_arch.svg` の色と `package.nix` のフォントのファイルを直し、`mise run nix:switch` で作り直します。画像だけを確かめるときは `nix build .#mocha-arch-wallpaper` で単体ビルドします。
+
+デスクトップ機 (`hexagon`) では、この静止画の上に、kitty の panel で端末を貼った動く壁紙が重なります。動く壁紙を止めると、この静止画が見えます。動く壁紙の起動のしかたと切り替え方は [hyprland-config.md](./hyprland-config.md#動く壁紙--animated-wallpaper) にあります (Issue #843)。
 
 ### terminal-browser.nix
 
