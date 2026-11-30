@@ -725,6 +725,52 @@ function M.resolve_roles(entry, monitors)
   return nil, 0
 end
 
+-- 役割のワークスペースのルールを、番号ごとの handle で宣言する係を作る。declare には hl.workspace_rule を渡す
+-- (hl に触らないよう引数で受け取るので、テストでは偽の declare を渡せる)。返す表の assign(first, monitor, enabled) は、
+-- first から 3 つのワークスペースを monitor に割り当てる(先頭をそのモニターが最初に表示するワークスペースにする)。
+-- Hyprland 0.57 の hl.workspace_rule は、同じ番号の「有効な」ルールだけを探して上書きし(WorkspaceRuleManager の
+-- replaceOrAdd)、見つからなければ新しいルールを足す。そのため、無効にしたルールを宣言し直して無効にすると、
+-- 呼ぶたびに無効なルールが 1 つずつ増える。この係は次のようにして、割り当て直してもルールの数を増やさない。
+--   無効にする: 宣言し直さず、持っている handle の set_enabled(false) だけを呼ぶ。一度も宣言していなければ何もしない
+--   (無効なルールは Hyprland も hyprtasking も無いものとして扱うので、宣言しないのと同じ)。
+--   有効にする: 無効にしてあった handle を先に set_enabled(true) で有効へ戻し、それから宣言する。宣言はその handle を
+--   見つけて上書きする。set_enabled は反映を次の更新まで遅らせるので、戻した直後の古い割り当てが当たることは無い。
+-- モニターの割り当ては空文字で上書きしても外れないので、「どのモニターにも割り当てない」は無効化で表す。
+-- Builds the declarer of the role workspace rules, keeping a handle per workspace number. Pass hl.workspace_rule as
+-- declare (taken as an argument so this module never touches hl and tests can pass a fake). The returned table's
+-- assign(first, monitor, enabled) gives monitor the three workspaces from first (first is what it shows first).
+-- In Hyprland 0.57, hl.workspace_rule only looks for an *enabled* rule of the same number to update
+-- (WorkspaceRuleManager::replaceOrAdd) and adds a new rule otherwise, so re-declaring and disabling a disabled rule
+-- adds one more disabled rule on every call. This declarer never grows the rule list:
+--   disable: call set_enabled(false) on the handle without re-declaring; do nothing if never declared
+--   (Hyprland and hyprtasking ignore disabled rules, so that equals not declaring them).
+--   enable: first turn a disabled handle back on with set_enabled(true), then declare, which finds and updates it.
+--   set_enabled defers its effect to the next refresh, so the old assignment never applies in between.
+-- An empty monitor string does not clear an assignment, so "assigned to no monitor" is expressed by disabling.
+function M.workspace_rules(declare)
+  local handles = {}
+  local rules = {}
+  function rules.assign(first, monitor, enabled)
+    for id = first, first + 2 do
+      local handle = handles[id]
+      if enabled then
+        if handle ~= nil then
+          handle:set_enabled(true)
+        end
+        handles[id] = declare({
+          workspace  = tostring(id),
+          monitor    = monitor,
+          default    = id == first,
+          persistent = true,
+        })
+      elseif handle ~= nil then
+        handle:set_enabled(false)
+      end
+    end
+  end
+  return rules
+end
+
 -- 俯瞰(hyprtasking)のマスの数。役割を持つ有効なモニターが 2 枚以上なら、各モニターが 3 つずつ持つので 1 行 3 列。
 -- そうでなければ作業台と詰め所が同じ画面に乗るので、plugins.lua の既定と同じ 3 行 2 列。
 -- The overview (hyprtasking) slot count: 1 row x 3 columns when at least two enabled monitors hold a role (three

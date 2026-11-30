@@ -550,6 +550,85 @@ test("同じ役割の行が 2 つあれば先の行が取る / a role shared by 
   assert_equal(assigned.depot, nil)
 end)
 
+-- Hyprland 0.57 の hl.workspace_rule をまねた偽物。同じ番号の「有効な」ルールだけを探して上書きし
+-- (WorkspaceRuleManager::replaceOrAdd と CWorkspaceRule::mergeLeft)、見つからなければ新しいルールを足す。
+-- A fake of Hyprland 0.57's hl.workspace_rule: it only updates an *enabled* rule of the same number
+-- (replaceOrAdd and mergeLeft) and adds a new rule otherwise.
+local function fake_workspace_rules()
+  local list = {}
+  local function declare(spec)
+    for _, rule in ipairs(list) do
+      if rule.enabled and rule.workspace == spec.workspace then
+        if spec.monitor ~= nil and spec.monitor ~= "" then
+          rule.monitor = spec.monitor
+        end
+        rule.default, rule.persistent = spec.default, spec.persistent
+        return rule.handle
+      end
+    end
+    local rule = { workspace = spec.workspace, monitor = spec.monitor, default = spec.default,
+                   persistent = spec.persistent, enabled = true }
+    rule.handle = { set_enabled = function (_, value) rule.enabled = value end }
+    list[#list + 1] = rule
+    return rule.handle
+  end
+  return list, declare
+end
+
+local function count_rules(list, workspace)
+  local total, enabled = 0, 0
+  for _, rule in ipairs(list) do
+    if workspace == nil or rule.workspace == workspace then
+      total = total + 1
+      if rule.enabled then
+        enabled = enabled + 1
+      end
+    end
+  end
+  return total, enabled
+end
+
+test("割り当て直しを繰り返してもルールの数が増えない / re-assigning never grows the rule list", function ()
+  local list, declare = fake_workspace_rules()
+  local rules = profiles.workspace_rules(declare)
+  -- デスクトップ機で 1 枚の組を保存した状態: 作業台だけがあり、詰め所と予備は割り当て先が無い
+  -- A desktop with a one-monitor profile: only the workbench, no monitor for the depot or the spares
+  for _ = 1, 5 do
+    rules.assign(1, "desc:" .. OTHER, true)
+    rules.assign(4, nil, false)
+    rules.assign(7, nil, false)
+  end
+  assert_equal({ count_rules(list) }, { 3, 3 }, "only ws1-3 exist, all enabled")
+  assert_equal(list[1].monitor, "desc:" .. OTHER)
+end)
+
+test("一度も宣言していない役割を無効にしても何も宣言しない / disabling a never-declared role declares nothing", function ()
+  local list, declare = fake_workspace_rules()
+  local rules = profiles.workspace_rules(declare)
+  for _ = 1, 3 do
+    for _, first in ipairs({ 1, 4, 7 }) do
+      rules.assign(first, nil, false)
+    end
+  end
+  assert_equal(#list, 0)
+end)
+
+test("無効にした役割を有効に戻すと同じルールを使い直す / re-enabling reuses the same rule", function ()
+  local list, declare = fake_workspace_rules()
+  local rules = profiles.workspace_rules(declare)
+  -- 外部モニターのつなぎ外しを繰り返す: 予備は内蔵画面と外部の間を行き来し、外している間は無効になる
+  -- Dock and undock repeatedly: the spares move between monitors and are disabled while undocked
+  for cycle = 1, 5 do
+    rules.assign(7, "desc:" .. PANEL, true)
+    rules.assign(7, nil, false)
+    rules.assign(7, "desc:" .. (cycle % 2 == 0 and WIDE or NARROW), true)
+  end
+  assert_equal({ count_rules(list, "7") }, { 1, 1 }, "one rule for ws7, enabled")
+  assert_equal({ count_rules(list) }, { 3, 3 }, "three rules in total for ws7-9")
+  assert_equal(list[1].monitor, "desc:" .. NARROW, "the last assignment wins")
+  assert_equal(list[1].default, true, "ws7 is the default of its monitor")
+end)
+
 test("description が空のモニターは出力名で指す / an empty description falls back to the output name", function ()
   assert_equal(profiles.selector({ name = "eDP-1", description = "" }), "eDP-1")
   assert_equal(profiles.selector({ name = "eDP-1", description = PANEL }), "desc:" .. PANEL)

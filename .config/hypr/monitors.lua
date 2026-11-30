@@ -184,37 +184,23 @@ apply_profile()
 -- On machines with no internal panel and no matching profile (desktops) this section does nothing.
 -- See https://wiki.hypr.land/configuring/core/rules/workspace-rules/
 
--- first から 3 つのワークスペースを monitor に割り当てる。先頭をそのモニターが最初に表示するワークスペースにする。
+-- 役割のワークスペースのルールを宣言する係。role_rules.assign(first, monitor, enabled) は、first から 3 つの
+-- ワークスペースを monitor に割り当てる(enabled が false なら、宣言済みのルールを無効にする)。
 -- 同じ番号のルールをもう一度宣言すると、Hyprland は項目を上書きし、ワークスペースをその場で動かす。
--- Assigns three workspaces starting at first to monitor; the first one is what that monitor shows first.
--- Declaring a rule for the same number again overwrites its fields, and Hyprland moves the workspace at once.
--- enabled が false のときは、宣言したルールを無効にする。モニターの割り当ては空文字で上書きしても外れないので、
--- 「どのモニターにも割り当てない」は無効化で表す。無効のルールは Hyprland も hyprtasking も無いものとして扱う。
--- 無効にするときは monitor を nil にしてよい(項目を省くと、前の割り当てが残ったまま無効になる)。
--- With enabled = false the declared rules are disabled. An empty monitor string does not clear an assignment,
--- so "assigned to no monitor" is expressed by disabling; Hyprland and hyprtasking both ignore disabled rules.
--- monitor may be nil when disabling (an omitted field keeps the old assignment, which is then disabled).
-local function assign_workspaces(first, monitor, enabled)
-  for id = first, first + 2 do
-    local rule = hl.workspace_rule({
-      workspace  = tostring(id),
-      monitor    = monitor,
-      default    = id == first,
-      persistent = true,
-    })
-    rule:set_enabled(enabled)
-  end
-end
-
--- 役割のルールをこの設定の読み込みで宣言したか。デスクトップ機で一致が外れたとき、宣言したルールだけを無効にする。
--- Whether this config load declared role rules; on a desktop that loses its match, only those are disabled.
-local roles_declared = false
+-- 番号ごとの handle を持ち、割り当て直してもルールの数が増えないようにしてある(monitor_profiles.workspace_rules)。
+-- The declarer of the role workspace rules. role_rules.assign(first, monitor, enabled) gives monitor the three
+-- workspaces from first (with enabled = false it disables the rules already declared). Declaring a rule for the
+-- same number again overwrites its fields, and Hyprland moves the workspace at once. It keeps a handle per number,
+-- so re-assigning never grows the rule list (monitor_profiles.workspace_rules).
+local role_rules = monitor_profiles.workspace_rules(hl.workspace_rule)
 
 -- 役割を、いまつないでいる組に合わせて割り当て直す。設定の読み込み時とモニターの抜き差しのたびに、apply_profile の後に呼ぶ。
 -- 起動直後の最初の読み込みではモニターがまだ 1 枚も無いので何も割り当てず、モニターが現れた時点で
 -- 下の monitor.added から割り当て直す。
 -- 順序に意味がある: 作業台を先に動かすと、作業台のモニターが仮に表示していたワークスペースが別の役割へ移ったあと、
 -- そのモニターには作業台(ws1〜3)だけが残り、そのどれかが表示される(monitor_profiles.ROLES の順)。
+-- 一致が無く内蔵画面も無いとき(デスクトップ機)は、どの役割も割り当てない。前に宣言したルールがあれば無効にし、
+-- 一度も宣言していなければ何も宣言しない。
 -- 役割を持つモニターが無い役割は、ルールを無効にする。たとえばノート PC 単体のとき、予備(ws7〜9)は内蔵画面に
 -- 割り当てない(内蔵画面は作業台なので、バーには 1 2 3 を出す)。割り当てたままだと、hyprtasking が俯瞰のマスを
 -- ws7〜9 のために先に確保し、同じ画面にいる ws4〜6(詰め所)がマスからあふれて俯瞰に出なくなる。
@@ -222,22 +208,16 @@ local roles_declared = false
 -- apply_profile. On the very first load there are no monitors yet, so nothing is assigned until monitor.added below.
 -- Order matters: with the workbench moved first, once the workbench monitor's temporary workspace leaves for
 -- another role, only the workbench (ws1-3) remains there and one of them is shown (the order of monitor_profiles.ROLES).
+-- Without a match and without an internal panel (a desktop) no role is assigned: rules declared earlier are disabled,
+-- and nothing is declared if none ever was.
 -- A role held by no monitor has its rules disabled. On a lone laptop, for example, the spares (ws7-9) are not
 -- assigned to the panel (it is the workbench; its bar shows 1 2 3). Left assigned, hyprtasking would reserve
 -- overview slots for ws7-9 first, pushing ws4-6 (the depot), which then live on the same screen, out of the overview.
 local function sync_workspace_roles()
   local assigned, enabled_count = monitor_profiles.resolve_roles(current.entry, current.monitors)
-  if assigned ~= nil then
-    for _, role in ipairs(monitor_profiles.ROLES) do
-      local monitor = assigned[role]
-      assign_workspaces(monitor_profiles.FIRST_WORKSPACE[role], monitor, monitor ~= nil)
-    end
-    roles_declared = true
-  elseif roles_declared then
-    for _, role in ipairs(monitor_profiles.ROLES) do
-      assign_workspaces(monitor_profiles.FIRST_WORKSPACE[role], nil, false)
-    end
-    roles_declared = false
+  for _, role in ipairs(monitor_profiles.ROLES) do
+    local monitor = assigned and assigned[role]
+    role_rules.assign(monitor_profiles.FIRST_WORKSPACE[role], monitor, monitor ~= nil)
   end
 
   -- 俯瞰(hyprtasking)のマスの数を、モニター 1 枚あたりのワークスペースの数に合わせる。
