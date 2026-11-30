@@ -168,11 +168,39 @@ test("無効にした内蔵画面を含めても同じキー / a disabled panel 
   assert_equal(profiles.key(closed), profiles.key(desk()))
 end)
 
-test("抜かれたモニターはキーから除く / an unplugged monitor leaves the key", function ()
-  local remaining = profiles.without(desk(), "DP-4")
+test("抜かれた外部モニターはキーから除く / an unplugged external monitor leaves the key", function ()
+  local remaining = profiles.connected(desk(), "DP-4")
   assert_equal(#remaining, 2)
   assert_equal(profiles.key(remaining), table.concat({ NARROW, PANEL }, "\n"))
-  assert_equal(#profiles.without(desk(), nil), 3, "removed = nil keeps everything")
+  assert_equal(#profiles.connected(desk(), nil), 3, "removed = nil keeps everything")
+end)
+
+-- monitor.removed はルールで無効にしたときにも飛ぶ(Hyprland 0.57 の ensureMonitorStatus → onDisconnect)。
+-- 内蔵画面は物理的に抜けないので、removed が内蔵画面なら無効になったものとして残す。
+-- monitor.removed also fires when a rule disables an output (ensureMonitorStatus -> onDisconnect in Hyprland 0.57);
+-- the internal panel cannot be unplugged, so a removed panel is kept as disabled.
+test("removed が内蔵画面なら一覧に残し、無効として扱う / a removed panel stays, read as disabled", function ()
+  local monitors = desk()
+  local listed = profiles.connected(monitors, "eDP-1")
+  assert_equal(#listed, 3)
+  assert_equal(by_name(listed, "eDP-1").enabled, false)
+  assert_equal(by_name(monitors, "eDP-1").enabled, true, "the input list is not modified")
+  assert_equal(profiles.key(listed), profiles.key(desk()))
+end)
+
+test("フタを閉じた 3 枚構成で monitor.removed(内蔵画面) が来ても一致し続ける / lid close keeps the three-monitor match", function ()
+  local profiles_table = saved(desk())
+  -- フタを閉じると、Hyprland は内蔵画面を無効にして monitor.removed を出す。その時点の一覧には内蔵画面が残っている
+  -- Closing the lid makes Hyprland disable the panel and emit monitor.removed; the panel is still listed then
+  local at_removed = desk()
+  by_name(at_removed, "eDP-1").enabled = false
+  local listed = profiles.connected(at_removed, "eDP-1")
+  local entry = profiles.find(profiles_table, profiles.key(listed))
+  assert_true(entry ~= nil, "the entry still matches")
+  local assigned, enabled_count = profiles.resolve_roles(entry, listed)
+  assert_equal(assigned, { workbench = "desc:" .. WIDE, depot = "desc:" .. NARROW, spare = "desc:" .. PANEL })
+  assert_equal({ profiles.overview_grid(enabled_count) }, { 1, 3 })
+  assert_equal(row_of(entry, WIDE).position, "1920x0", "the externals keep their saved layout")
 end)
 
 ---------------------------------------
@@ -348,6 +376,47 @@ test("形の壊れたファイルは nil と理由 / a wrong shape gives nil and
   local bad_transform = copy(good)
   row_of(bad_transform[key], WIDE).transform = 9
   assert_equal(profiles.parse(profiles.serialize(bad_transform)), nil, "transform out of range")
+
+  -- 誤った position と scale は、hl.monitor に届く前にファイルごと落とす
+  -- Bad position and scale values reject the whole file before they can reach hl.monitor
+  for _, field in ipairs({ "mode", "position", "scale" }) do
+    local bad = copy(good)
+    row_of(bad[key], NARROW)[field] = "oops"
+    local rejected, why = profiles.parse(profiles.serialize(bad))
+    assert_equal(rejected, nil, field .. " = \"oops\" is rejected")
+    assert_true(why:find(field, 1, true) ~= nil, "the reason mentions " .. field)
+  end
+end)
+
+test("mode は語と 幅x高さ と 幅x高さ@レート だけ / mode accepts keywords, WxH and WxH@RATE only", function ()
+  for _, value in ipairs({ "preferred", "highrr", "highres", "maxwidth", "1920x1080", "2560x1440@59.95", "3840x1600@144" }) do
+    assert_true(profiles.valid_mode(value), value .. " is accepted")
+  end
+  for _, value in ipairs({ "oops", "pref", "preferred ", "1920", "1920x", "x1080", "0x1080", "1920x0", "1920x1080@0",
+                           "1920x1080@", "-1920x1080", "1920x1080@60Hz", "99999999999x1080",
+                           "modeline 173.00 1920 2048 2248 2576 1080 1083 1088 1120 -hsync +vsync" }) do
+    assert_true(not profiles.valid_mode(value), string.format("%q is rejected", value))
+  end
+  assert_true(not profiles.valid_mode(1920), "a number is rejected")
+end)
+
+test("position は auto の語と 整数x整数 だけ / position accepts auto keywords and INTxINT only", function ()
+  for _, value in ipairs({ "auto", "auto-right", "auto-left", "auto-up", "auto-down", "auto-center-right",
+                           "auto-center-left", "auto-center-up", "auto-center-down", "0x0", "1920x0", "-1280x-800" }) do
+    assert_true(profiles.valid_position(value), value .. " is accepted")
+  end
+  for _, value in ipairs({ "oops", "auto-sideways", "1920", "1920x", "x0", "1.5x0", "0 x 0", "99999999999x0" }) do
+    assert_true(not profiles.valid_position(value), string.format("%q is rejected", value))
+  end
+end)
+
+test("scale は \"auto\" か 0.25〜10 の数 / scale accepts \"auto\" or a number from 0.25 to 10", function ()
+  for _, value in ipairs({ "auto", 0.25, 1, 1.5, 1.6666666269302368, 10 }) do
+    assert_true(profiles.valid_scale(value), tostring(value) .. " is accepted")
+  end
+  for _, value in ipairs({ "oops", "1.5", 0, -1, 0.2, 10.5, 0 / 0, math.huge }) do
+    assert_true(not profiles.valid_scale(value), tostring(value) .. " is rejected")
+  end
 end)
 
 test("ファイルの中からは os も io も呼べない / the file cannot reach os or io", function ()
@@ -362,7 +431,7 @@ end)
 
 test("一部一致は不一致として扱う / a partial match is no match", function ()
   local profiles_table = saved(desk())
-  local unplugged = profiles.without(desk(), "DP-4")
+  local unplugged = profiles.connected(desk(), "DP-4")
   assert_equal(profiles.find(profiles_table, profiles.key(unplugged)), nil)
   assert_true(profiles.find(profiles_table, profiles.key(reversed(desk()))) ~= nil, "an exact match is found")
 end)
@@ -407,13 +476,34 @@ end)
 
 test("外部を抜いて一致が外れると、ws1〜3 は内蔵画面へ戻る / losing the match brings ws1-3 back to the panel", function ()
   local profiles_table = saved(desk())
-  local unplugged = profiles.without(desk(), "DP-4")
+  local unplugged = profiles.connected(desk(), "DP-4")
   local entry = profiles.find(profiles_table, profiles.key(unplugged))
   local assigned, enabled_count = profiles.resolve_roles(entry, unplugged)
   assert_equal(assigned, { workbench = "desc:" .. PANEL })
   assert_equal({ profiles.overview_grid(enabled_count) }, { 3, 2 })
   assert_equal(profiles.internal_rule(entry, unplugged),
-    { output = "eDP-1", mode = "preferred", position = "auto", scale = "auto" })
+    { output = "eDP-1", mode = "preferred", position = "auto", scale = "auto", transform = 0 })
+end)
+
+-- hl.monitor は同じ output の既存のルールを写してから渡した項目だけを更新する(Hyprland 0.57 の hlMonitor)。
+-- 省いた項目は前のルールの値が残るので、既定に戻すルールにも行のルールにも transform を入れる。
+-- hl.monitor copies the same output's existing rule and only updates the fields passed (hlMonitor in 0.57),
+-- so both the default rule and row rules carry transform, or an old rotation would linger.
+test("既定に戻すルールは transform を 0 に戻す / the default rule resets transform to 0", function ()
+  assert_equal(profiles.default_rule("desc:" .. WIDE),
+    { output = "desc:" .. WIDE, mode = "preferred", position = "auto", scale = "auto", transform = 0 })
+end)
+
+test("transform を省いた行は transform 0 で当てる / a row without transform is applied with transform 0", function ()
+  local profiles_table = saved(desk())
+  local key = profiles.key(desk())
+  row_of(profiles_table[key], WIDE).transform = nil
+  local reloaded = profiles.parse(profiles.serialize(profiles_table))
+  assert_true(reloaded ~= nil, "omitting transform is allowed")
+  local rules = profiles.monitor_rules(reloaded[key])
+  for _, rule in ipairs(rules) do
+    assert_equal(rule.transform, 0, rule.output .. " carries transform")
+  end
 end)
 
 test("ノート PC 単体(プロファイルなし): 内蔵画面が作業台、俯瞰は 3 行 2 列 / lone laptop: panel workbench, 3 x 2", function ()

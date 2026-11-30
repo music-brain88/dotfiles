@@ -72,15 +72,17 @@ local function notify(text, icon, timeout)
 end
 
 -- つないでいるモニターの一覧を素の表で返す。無効にした出力(フタを閉じた内蔵画面)も数えるので all = true を付ける。
--- removed には、いま抜かれたモニターの名前を渡す(monitor.removed の時点でまだ一覧に残っていても数えない)。
+-- removed には、monitor.removed で渡された出力名を渡す。外部モニターなら抜かれたものとして除き、
+-- 内蔵画面ならルールで無効になったものとして残す(monitor_profiles.connected)。
 -- Returns the connected monitors as plain tables; all = true also counts disabled outputs (the panel with the lid
--- closed). removed names a monitor being unplugged, so it is not counted even if still listed at monitor.removed.
+-- closed). removed is the output name given by monitor.removed: an external one is dropped as unplugged, the
+-- internal panel is kept as disabled by a rule (monitor_profiles.connected).
 local function read_monitors(removed)
   local monitors = {}
   for _, monitor in ipairs(hl.get_monitors({ all = true })) do
     monitors[#monitors + 1] = monitor_profiles.snapshot(monitor)
   end
-  return monitor_profiles.without(monitors, removed)
+  return monitor_profiles.connected(monitors, removed)
 end
 
 -- プロファイルを読む。ファイルが無いのは正常で、通知せず空の表を返す。
@@ -106,12 +108,20 @@ end
 -- そうしないと、前の組の座標が残ったモニターが離れて配置され、一部一致を当てたのと同じことになる。
 -- 同じ output の文字列で宣言するとルールは置き換わり、Hyprland は後から宣言したルールを優先する。
 -- そのため、フタの処理(sync_internal_panel)はこの後に呼び、内蔵画面のルールを最後に宣言する。
+-- hl.monitor は同じ output の既存のルールを写してから、渡した項目だけを更新する。ここで内蔵画面の行を宣言し直すときは
+-- disabled を渡さないので、フタの処理が前に宣言した disabled = true が残る。フタを閉じたままの抜き差しでは、
+-- 内蔵画面は無効のまま sync_internal_panel が disabled を宣言し直すので、望ましい。Hyprland がルールを当てるのは
+-- 次のフレームなので、どちらにしても最後に宣言した値が効く。
 -- Applies the layout for the connected set; called on config load and on every hotplug, before roles and the lid.
 -- A matching entry gives each monitor its row; without a match nothing is applied (a partial match included).
 -- Monitor rules last until the config is reloaded, so rules declared from the previous set's rows are declared
 -- again with the default rule; otherwise their old coordinates would leave screens apart, as a partial match would.
 -- Declaring the same output string replaces a rule and Hyprland prefers the rule declared last, so the lid handling
 -- (sync_internal_panel) runs after this and declares the panel's rule last.
+-- hl.monitor copies the existing rule of the same output and only updates the fields passed. Re-declaring the
+-- panel's row here passes no disabled, so a disabled = true from the lid handling stays; on a hotplug with the lid
+-- closed the panel simply stays disabled until sync_internal_panel states it again. Hyprland applies rules on the
+-- next frame, so the value declared last wins either way.
 local function apply_profile(removed)
   local monitors = read_monitors(removed)
   local entry = nil
@@ -326,6 +336,21 @@ hl.on("monitor.added", function ()
   sync_internal_panel()
   sync_workspace_roles()
 end)
+-- monitor.removed は、抜いたときだけでなく、ルールで出力を無効にしたときにも飛ぶ(Hyprland 0.57 の
+-- MonitorRuleManager::ensureMonitorStatus が CMonitor::onDisconnect を呼ぶ)。フタを閉じて内蔵画面を無効にしたときも
+-- 飛ぶので、内蔵画面の removed は「無効になった」と読み、組のキーから外さない(read_monitors → monitor_profiles.connected)。
+-- このとき処理は 1 周だけ再入する: フタを閉じる → sync_internal_panel が無効のルールを宣言する → 次のフレームで
+-- Hyprland が内蔵画面を無効にして monitor.removed を出す → このハンドラが同じルールを宣言し直す。
+-- 2 周目は、宣言したルールがいま当たっているルールと同じ(CMonitorRule::compare が FULL_MATCH)なので、
+-- Hyprland は何もせず、イベントも出ない。フタを開けたときの onConnect → monitor.added も同じく 1 周で止まる。
+-- この再入は変更前(#836)の monitors.lua にもあった。
+-- monitor.removed fires not only on unplugging but also when a rule disables an output (in Hyprland 0.57,
+-- MonitorRuleManager::ensureMonitorStatus calls CMonitor::onDisconnect). It fires when the lid disables the panel,
+-- so a removed panel is read as disabled and stays in the set's key (read_monitors -> monitor_profiles.connected).
+-- This re-enters once: lid closed -> sync_internal_panel declares the disabled rule -> on the next frame Hyprland
+-- disables the panel and emits monitor.removed -> this handler declares the same rule again. The second time the
+-- rule equals the active one (CMonitorRule::compare gives FULL_MATCH), so Hyprland does nothing and emits nothing.
+-- Opening the lid (onConnect -> monitor.added) stops after one round the same way. The #836 version re-entered too.
 hl.on("monitor.removed", function (monitor)
   local removed = monitor and monitor.name
   apply_profile(removed)

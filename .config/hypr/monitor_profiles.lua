@@ -85,13 +85,32 @@ function M.is_internal(monitor)
   return type(monitor.name) == "string" and monitor.name:match(M.INTERNAL_PATTERN) ~= nil
 end
 
--- removed という名前のモニターを除いた一覧を返す。monitor.removed の時点で抜かれたモニターがまだ一覧に残っていても数えない。
--- Returns the list without the monitor named removed, so one being unplugged is not counted at monitor.removed.
-function M.without(monitors, removed)
+-- つないでいるモニターの一覧を返す。removed には、monitor.removed で渡された出力名を渡す(それ以外のときは nil)。
+-- monitor.removed は、抜いたときだけでなく、ルールで出力を無効にしたときにも飛ぶ(Hyprland 0.57 の
+-- MonitorRuleManager::ensureMonitorStatus が CMonitor::onDisconnect を呼び、onDisconnect がイベントを出す)。
+--   外部モニター: 抜かれたものとして一覧から除く。monitor.removed の時点でまだ一覧に残っていても数えない。
+--   内蔵画面(出力名が eDP で始まる): 物理的には抜けないので「無効になった」と読み、enabled を false にして一覧に残す。
+--   フタを閉じて無効にした内蔵画面もキーに数える設計なので、フタを閉じても組のキーは変わらない。
+-- 外部モニターがルール以外の経路(wdisplays など)で無効にされたときは、抜かれたものとして扱われる(docs の「制約」)。
+-- Returns the connected monitors. removed is the output name given by monitor.removed (nil otherwise).
+-- monitor.removed fires not only on unplugging but also when a rule disables an output (in Hyprland 0.57,
+-- MonitorRuleManager::ensureMonitorStatus calls CMonitor::onDisconnect, which emits the event).
+--   External monitors: treated as unplugged and dropped, even if still listed at monitor.removed.
+--   The internal panel (output name starting with eDP): it cannot be unplugged, so it is read as "disabled" and
+--   kept with enabled = false. A disabled panel counts in the key by design, so closing the lid keeps the set's key.
+-- An external monitor disabled by other means than a rule (wdisplays etc.) is treated as unplugged (see the docs).
+function M.connected(monitors, removed)
   local list = {}
   for _, monitor in ipairs(monitors) do
     if removed == nil or monitor.name ~= removed then
       list[#list + 1] = monitor
+    elseif M.is_internal(monitor) then
+      local disabled = {}
+      for key, value in pairs(monitor) do
+        disabled[key] = value
+      end
+      disabled.enabled = false
+      list[#list + 1] = disabled
     end
   end
   return list
@@ -370,6 +389,90 @@ local function key_label(key)
   return "[" .. tostring(key):gsub("\n", " + ") .. "]"
 end
 
+-- 行の値の検査。Hyprland は、hl.monitor に渡した値が誤っていても例外を出さず、誤りを記録して残りの項目だけを
+-- 更新したルールを登録する(Hyprland 0.57 の hlMonitor)。そのため、誤った値は読み込みの時点で落とし、
+-- ファイル全体を壊れたものとして扱う(通知を出して既定の配置で続ける)。受け付ける形は、Hyprland 0.57 の
+-- CMonitorRuleParser(parseMode / parsePosition / parseScale)が受け付ける形のうち、行に書いてよいものに絞った。
+-- Row value checks. Hyprland never throws on a bad hl.monitor value: it records an error and registers the rule
+-- with the remaining fields updated (hlMonitor in Hyprland 0.57). Bad values are therefore rejected on load and
+-- the whole file is treated as broken (a notification, then the default layout). The accepted forms are the subset
+-- of what Hyprland 0.57's CMonitorRuleParser (parseMode / parsePosition / parseScale) takes that a row may hold.
+
+-- mode の語。Hyprland は前方一致で見るが、行には語そのものだけを書く。modeline は受け付けない。
+-- Mode keywords; Hyprland matches prefixes, but a row must hold the exact word. Modelines are not accepted.
+M.MODE_WORDS = { "preferred", "highrr", "highres", "maxwidth" }
+
+-- position の語 / position keywords
+M.POSITION_WORDS = {
+  "auto", "auto-right", "auto-left", "auto-up", "auto-down",
+  "auto-center-right", "auto-center-left", "auto-center-up", "auto-center-down",
+}
+
+-- scale の範囲。下限は Hyprland の parseScale が拒む 0.25 未満に合わせる。Hyprland に上限は無いので、上限 10 は
+-- 書き間違い(1.5 を 15 と書くなど)を拾うためにこのモジュールが置いたもの。
+-- The scale range. The minimum matches parseScale, which rejects values below 0.25. Hyprland has no maximum;
+-- 10 is this module's own cap to catch typos (15 for 1.5, say).
+M.SCALE_MIN = 0.25
+M.SCALE_MAX = 10
+
+local function word_set(words)
+  local set = {}
+  for _, word in ipairs(words) do
+    set[word] = true
+  end
+  return set
+end
+local MODE_WORD_SET = word_set(M.MODE_WORDS)
+local POSITION_WORD_SET = word_set(M.POSITION_WORDS)
+
+-- Hyprland は数を stoi で読むので、int の範囲に収まる整数だけを受け付ける
+-- Hyprland reads the numbers with stoi, so only integers that fit an int are accepted
+local INT_MAX = 2147483647
+local function fits_int(text)
+  local number = tonumber(text)
+  return number ~= nil and number >= -INT_MAX - 1 and number <= INT_MAX
+end
+
+-- mode: 語、"幅x高さ"、"幅x高さ@リフレッシュレート"(保存の処理が書く形)。幅・高さ・リフレッシュレートは正の数。
+-- mode: a keyword, "WIDTHxHEIGHT" or "WIDTHxHEIGHT@RATE" (the form the save writes); all three must be positive.
+function M.valid_mode(mode)
+  if type(mode) ~= "string" then
+    return false
+  end
+  if MODE_WORD_SET[mode] then
+    return true
+  end
+  local width, height, rate = mode:match("^(%d+)x(%d+)@(%d+%.?%d*)$")
+  if width == nil then
+    width, height = mode:match("^(%d+)x(%d+)$")
+  end
+  if width == nil or not fits_int(width) or not fits_int(height) then
+    return false
+  end
+  return tonumber(width) > 0 and tonumber(height) > 0 and (rate == nil or tonumber(rate) > 0)
+end
+
+-- position: 語、または "整数x整数"(負の数を許す)。
+-- position: a keyword, or "INTxINT" (negative numbers allowed).
+function M.valid_position(position)
+  if type(position) ~= "string" then
+    return false
+  end
+  if POSITION_WORD_SET[position] then
+    return true
+  end
+  local x, y = position:match("^(%-?%d+)x(%-?%d+)$")
+  return x ~= nil and fits_int(x) and fits_int(y)
+end
+
+-- scale: "auto"、または SCALE_MIN 以上 SCALE_MAX 以下の数 / scale: "auto", or a number in [SCALE_MIN, SCALE_MAX]
+function M.valid_scale(scale)
+  if scale == "auto" then
+    return true
+  end
+  return type(scale) == "number" and scale >= M.SCALE_MIN and scale <= M.SCALE_MAX
+end
+
 -- 読み込んだ表の形を確かめる。おかしければ nil と理由を返す。
 -- Checks the shape of a loaded table; returns nil and the reason when it is wrong.
 local function validate(profiles)
@@ -392,11 +495,16 @@ local function validate(profiles)
       if type(row.description) ~= "string" or row.description == "" then
         return nil, at .. ": description が無い / description is missing"
       end
-      if type(row.mode) ~= "string" or type(row.position) ~= "string" then
-        return nil, at .. ": mode か position が文字列ではない / mode or position is not a string"
+      if not M.valid_mode(row.mode) then
+        return nil, at .. ": mode は preferred / highrr / highres / maxwidth / 幅x高さ / 幅x高さ@レート のどれか"
+          .. " / mode must be a keyword, WIDTHxHEIGHT or WIDTHxHEIGHT@RATE"
       end
-      if type(row.scale) ~= "number" and type(row.scale) ~= "string" then
-        return nil, at .. ": scale が数でも文字列でもない / scale is neither a number nor a string"
+      if not M.valid_position(row.position) then
+        return nil, at .. ": position は auto などの語か 整数x整数 / position must be an auto keyword or INTxINT"
+      end
+      if not M.valid_scale(row.scale) then
+        return nil, string.format("%s: scale は \"auto\" か %g〜%g の数 / scale must be \"auto\" or a number from %g to %g",
+          at, M.SCALE_MIN, M.SCALE_MAX, M.SCALE_MIN, M.SCALE_MAX)
       end
       if row.transform ~= nil and (math.type(row.transform) ~= "integer" or row.transform < 0 or row.transform > 7) then
         return nil, at .. ": transform は 0〜7 の整数 / transform must be an integer from 0 to 7"
@@ -506,6 +614,15 @@ function M.find(profiles, key)
   return nil
 end
 
+-- hl.monitor は、同じ output の既存のルールを写してから、渡した項目だけを更新する(Hyprland 0.57 の hlMonitor)。
+-- 渡さない項目は前のルールの値が残るので、行のルールと既定に戻すルールには transform を必ず入れる。
+-- transform を省いた行(手で書いた行)では既定の 0 を入れ、前の組の回転が残らないようにする。
+-- disabled は渡さない。内蔵画面の disabled はフタの処理(monitors.lua の sync_internal_panel)が毎回明示する。
+-- hl.monitor copies the existing rule of the same output and only updates the fields passed (hlMonitor in
+-- Hyprland 0.57). Fields left out keep the previous rule's values, so row rules and default rules always pass
+-- transform; a row without transform (written by hand) gets the default 0 so an old rotation cannot linger.
+-- disabled is not passed: the lid handling (sync_internal_panel in monitors.lua) states it every time.
+
 -- 行から hl.monitor に渡すルールを作る / builds the hl.monitor rule for a row
 local function rule_from_row(row)
   return {
@@ -513,7 +630,7 @@ local function rule_from_row(row)
     mode      = row.mode,
     position  = row.position,
     scale     = row.scale,
-    transform = row.transform,
+    transform = row.transform or M.DEFAULT_LAYOUT.transform,
   }
 end
 
@@ -526,13 +643,16 @@ function M.monitor_rules(entry)
   return rules
 end
 
--- output に既定の配置を当てるルール / a rule giving output the default layout
+-- output に既定の配置を当てるルール。transform も入れるので、前の組で回転していたモニターも回転が戻る。
+-- A rule giving output the default layout; transform is included, so a monitor rotated in the previous set is
+-- turned back too.
 function M.default_rule(output)
   return {
-    output   = output,
-    mode     = M.DEFAULT_LAYOUT.mode,
-    position = M.DEFAULT_LAYOUT.position,
-    scale    = M.DEFAULT_LAYOUT.scale,
+    output    = output,
+    mode      = M.DEFAULT_LAYOUT.mode,
+    position  = M.DEFAULT_LAYOUT.position,
+    scale     = M.DEFAULT_LAYOUT.scale,
+    transform = M.DEFAULT_LAYOUT.transform,
   }
 end
 
