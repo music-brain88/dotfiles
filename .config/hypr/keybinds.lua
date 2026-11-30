@@ -114,6 +114,25 @@ for _, dir in ipairs({ "left", "right", "up", "down" }) do
   hl.bind(mainMod .. " + ALT + " .. dir, hl.dsp.workspace.move({ monitor = dir }))
 end
 
+---- モニターの並び (#848) ----
+-- wdisplays でライブの配置を動かし(wdisplays はファイルを書かない)、保存のキーでいまの組の並びをプロファイルに書く。
+-- 保存の処理は monitors.lua にある。require は押した時点で呼ぶので、hyprland.lua が読む順序は変わらない
+-- (monitors.lua は hyprland.lua が先に読み込み済みで、require はその結果を返すだけ)。
+-- Move the live layout with wdisplays (which writes no file), then write the current set's layout to the profile
+-- with the save key. Saving lives in monitors.lua; require runs at key-press time, so the load order in
+-- hyprland.lua is unchanged (hyprland.lua has already loaded monitors.lua, and require just returns it).
+hl.bind(mainMod .. " + CTRL + M", hl.dsp.exec_cmd("wdisplays"))
+hl.bind(mainMod .. " + CTRL + SHIFT + M", function () require("monitors").save_profile() end)
+-- 救出のキー。画面が映らなくなったときに、見えないまま押す。wdisplays を閉じ、全部の出力を有効にして、
+-- 並びを当て直す(処理と順序は monitors.lua の「救出」の節)。ロック画面でも押せるように locked を付ける。
+-- 最後の 1 枚を無効にしたときは monitors.lua が自動で救出するので、このキーは、映っているはずなのに
+-- 真っ暗なとき(映らないモードを選んだ、など)のためにある。
+-- The rescue key, pressed blind when the screen goes dark: closes wdisplays, enables every output and re-applies
+-- the layout (see the rescue section in monitors.lua). locked keeps it usable on the lock screen. Disabling the
+-- last monitor is rescued automatically by monitors.lua, so this key is for a screen that should be on but is
+-- dark (an unsupported mode, say).
+hl.bind(mainMod .. " + CTRL + ALT + M", function () require("monitors").request_rescue() end, { locked = true })
+
 ---- マウス操作 ----
 -- Super+左ドラッグでウィンドウ移動、Super+右ドラッグでリサイズ
 -- Super + left drag moves a window, Super + right drag resizes it
