@@ -1,0 +1,1072 @@
+"""Tests for wtload.py / 再開の突き合わせ wtload.py のテスト
+
+Every case builds, under a temporary directory, a main checkout with linked
+worktrees, a vault with a state file and an atuin history database filled with
+made-up rows, and runs the script with fake herdr, gh, atuin, ssh, git (a
+wrapper that records its arguments and runs the real git on the fixture),
+gpg_cache_check.sh and claude_mail.sh. HOME points at the temporary directory,
+so the real vault, the real history, herdr and GitHub are never touched.
+各ケースは一時ディレクトリの下に、linked worktree を持つ main のチェックアウト・
+状態ファイルを置いた vault・自分で作った架空の行だけの atuin の履歴の DB を作り、
+偽の herdr・gh・atuin・ssh・git(引数を控えてから fixture に本物の git を実行する
+ラッパー)・gpg_cache_check.sh・claude_mail.sh でスクリプトを走らせる。HOME も一時
+ディレクトリに向けるので、実物の vault・履歴・herdr・GitHub には触らない。
+
+Usage / 使い方:
+  python3 -I -B -m unittest discover -s .config/claude/skills/wtload/tests -p '*_test.py'
+"""
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.normpath(os.path.join(HERE, os.pardir))
+SCRIPT = os.path.join(SKILL_DIR, "wtload.py")
+SKILLS = os.path.normpath(os.path.join(SKILL_DIR, os.pardir))
+sys.path.insert(0, SKILL_DIR)
+import wtload  # noqa: E402
+
+REAL_GIT = shutil.which("git")
+NOW = 1795000000          # the fixed "now" (epoch seconds, read in UTC) / 固定の現在時刻
+HOUR = 3600
+DAY = 86400
+AS_OF = NOW - 10 * HOUR   # the state file's as_of / 状態ファイルの as_of
+CURRENT = "session-current"
+
+
+def stamp(epoch):
+  return time.strftime("%Y-%m-%d %H:%M", time.gmtime(epoch))
+
+
+# The table as atuin 18 creates it (columns only; no real rows are copied).
+# atuin 18 が作る表の形(列だけ。実物の行は写さない)。
+SCHEMA = """
+create table history (
+  id text primary key, timestamp integer not null, duration integer not null,
+  exit integer not null, command text not null, cwd text not null,
+  session text not null, hostname text not null, deleted_at integer,
+  author text, intent text, shell text, author_kind integer,
+  unique(timestamp, cwd, command))
+"""
+
+FAKE_HERDR = r'''
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+  f.write("herdr " + " ".join(args) + "\n")
+agents = json.load(open(os.environ["FAKE_HERDR_LIST"])) if os.environ.get("FAKE_HERDR_LIST") else []
+if args[:2] == ["agent", "list"]:
+  if os.environ.get("FAKE_HERDR_FAIL"):
+    print("herdr: server is not running", file=sys.stderr); sys.exit(1)
+  print(json.dumps({"id": "cli:agent:list", "result": {"agents": agents}})); sys.exit(0)
+if args[:2] == ["agent", "get"]:
+  for a in agents:
+    if args[2] in (a.get("pane_id"), a.get("name")):
+      print(json.dumps({"result": {"agent": a}})); sys.exit(0)
+  print(json.dumps({"error": {"code": "agent_not_found"}}), file=sys.stderr); sys.exit(1)
+if args[:2] == ["agent", "rename"]:
+  taken = [x for x in os.environ.get("FAKE_HERDR_TAKEN", "").split(",") if x]
+  if args[3] in taken:
+    print(json.dumps({"error": {"code": "agent_name_taken", "message": "taken"}}), file=sys.stderr)
+    sys.exit(1)
+  sys.exit(0)
+sys.exit(0)
+'''
+
+FAKE_GH = r'''
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+  f.write("gh " + " ".join(args) + "\n")
+if os.environ.get("FAKE_GH_FAIL"):
+  print("HTTP 502: Bad Gateway (https://api.github.com/graphql)", file=sys.stderr); sys.exit(1)
+prs = json.load(open(os.environ["FAKE_GH_PRS"])) if os.environ.get("FAKE_GH_PRS") else []
+if "--head" in args:
+  if os.environ.get("FAKE_GH_HEAD") == "fail":
+    print("HTTP 504: Gateway Timeout", file=sys.stderr); sys.exit(1)
+  if os.environ.get("FAKE_GH_HEAD") == "bad":
+    print("<html>not json</html>"); sys.exit(0)
+  head = args[args.index("--head") + 1]
+  prs = [p for p in prs if p["headRefName"] == head][:1]
+print(json.dumps(prs))
+'''
+
+FAKE_ATUIN = """#!/usr/bin/env bash
+echo "atuin $*" >>"$FAKE_LOG"
+case "${FAKE_ATUIN_SYNC:-ok}" in
+  ok) exit 0 ;;
+  fail) echo "Error: failed to sync: connection refused" >&2; exit 1 ;;
+  hang) exec sleep 30 ;;
+esac
+"""
+
+FAKE_SSH = """#!/usr/bin/env bash
+echo "ssh $*" >>"$FAKE_LOG"
+case "${FAKE_SSH:-ok}" in
+  ok) echo "Hi someone! You've successfully authenticated, but GitHub does not provide shell access." >&2; exit 1 ;;
+  denied) echo "git@github.com: Permission denied (publickey)." >&2; exit 255 ;;
+  refused) echo "sign_and_send_pubkey: signing failed for ED25519 \\"key\\" from agent: agent refused operation" >&2
+           echo "git@github.com: Permission denied (publickey)." >&2; exit 255 ;;
+  hang) exec sleep 30 ;;
+esac
+"""
+
+FAKE_GPG = """#!/usr/bin/env bash
+echo "gpg_cache_check" >>"$FAKE_LOG"
+case "${FAKE_GPG:-ok}" in
+  ok) echo cached=1; exit 0 ;;
+  cold) echo cached=0; echo "gpg: signing failed: No pinentry" >&2; exit 1 ;;
+  timeout) echo "gpg_cache_check.sh: the trial signature did not finish within 10s" >&2; exit 2 ;;
+esac
+"""
+
+FAKE_MAIL = """#!/usr/bin/env bash
+echo "claude_mail $*" >>"$FAKE_LOG"
+[ -z "${FAKE_MAIL_OUT:-}" ] || printf '%s\\n' "$FAKE_MAIL_OUT"
+[ -z "${FAKE_MAIL_ERR:-}" ] || printf '%s\\n' "$FAKE_MAIL_ERR" >&2
+exit 0
+"""
+
+FAKE_GIT = """#!/usr/bin/env bash
+echo "git $*" >>"$FAKE_LOG"
+exec "{real}" "$@"
+"""
+
+
+class Fixture:
+  """A temporary world: repo, worktrees, vault, history and fakes / 一時の世界"""
+
+  def __init__(self, tmp):
+    self.tmp = tmp
+    self.home = os.path.join(tmp, "home")
+    self.main = os.path.join(tmp, "src", "proj")
+    self.vault = os.path.join(tmp, "vault")
+    self.mem = os.path.join(self.vault, "AgentMemory", "proj")
+    self.bin = os.path.join(tmp, "bin")
+    self.db = os.path.join(tmp, "atuin", "history.db")
+    self.log = os.path.join(tmp, "calls.log")
+    self.agents = []
+    self.prs = []
+    self.env = {}
+    for d in (self.home, self.mem, self.bin, os.path.dirname(self.db), os.path.dirname(self.main)):
+      os.makedirs(d, exist_ok=True)
+    self.gitconfig = os.path.join(tmp, "gitconfig")
+    with open(self.gitconfig, "w") as f:
+      f.write("[user]\n  name = Test\n  email = test@example.invalid\n[commit]\n  gpgsign = false\n"
+              "[init]\n  defaultBranch = main\n")
+    self._fakes()
+    self.git("init", "-q", self.main)
+    self.commit(self.main, NOW - 30 * DAY)
+    self.git("-C", self.main, "remote", "add", "origin", "git@github.com:owner/proj.git")
+    con = sqlite3.connect(self.db)
+    con.execute(SCHEMA)
+    con.commit()
+    con.close()
+
+  def _write(self, name, text, python=False):
+    path = os.path.join(self.bin, name)
+    with open(path, "w") as f:
+      f.write((f"#!{sys.executable} -I\n" + text) if python else text)
+    os.chmod(path, 0o755)
+    return path
+
+  def _fakes(self):
+    self._write("herdr", FAKE_HERDR, python=True)
+    self._write("gh", FAKE_GH, python=True)
+    self._write("atuin", FAKE_ATUIN)
+    self._write("ssh", FAKE_SSH)
+    self._write("git", FAKE_GIT.replace("{real}", REAL_GIT))
+    self.gpg = self._write("fake_gpg_cache_check.sh", FAKE_GPG)
+    self.mail = self._write("fake_claude_mail.sh", FAKE_MAIL)
+
+  def git(self, *args, date=None):
+    env = {"PATH": os.environ["PATH"], "HOME": self.home, "GIT_CONFIG_GLOBAL": self.gitconfig,
+           "GIT_CONFIG_NOSYSTEM": "1"}
+    if date:
+      env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = f"@{date} +0000"
+    subprocess.run([REAL_GIT, *args], check=True, env=env, capture_output=True)
+
+  def commit(self, path, date):
+    self.git("-C", path, "commit", "-q", "--allow-empty", "-m", "work", date=date)
+
+  def worktree(self, name, commit_at=None):
+    """Add a linked worktree under the herdr place; returns its path / worktree を足す"""
+    path = os.path.join(self.home, ".herdr", "worktrees", "proj", name)
+    self.git("-C", self.main, "worktree", "add", "-q", "-b", f"feat/{name}", path)
+    if commit_at:
+      self.commit(path, commit_at)
+    return path
+
+  def row(self, at, command, cwd, code=0, session="session-worker", host="here:me"):
+    con = sqlite3.connect(self.db)
+    con.execute("insert into history (id, timestamp, duration, exit, command, cwd, session, hostname)"
+                " values (?, ?, 1, ?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex, int(at * 10**9), code, command, cwd, session, host))
+    con.commit()
+    con.close()
+
+  def commander_session(self, start, end, session="session-old", host="here:me"):
+    """A previous commander session that named itself / 名乗った前の司令塔のセッション"""
+    self.row(start, "bash ~/.claude/skills/wt/commander_rename.sh", self.main, session=session, host=host)
+    self.row(end, "gh pr list --state open", self.main, session=session, host=host)
+
+  def state(self, as_of=AS_OF, workers="", nxt="- PR #1 のマージ可否を判定する", extra="",
+            name="state_commander-proj.md", remaining=""):
+    text = textwrap.dedent(f"""\
+      ---
+      name: state-commander-proj
+      type: agent-memory
+      kind: state
+      session_id: 00000000-0000-0000-0000-000000000000
+      as_of: {stamp(as_of)}
+      ---
+
+      # 司令塔の状態(commander-proj)
+
+      ## 稼働中の worker
+
+      {workers}
+
+      ## 判定の途中
+
+      ## ユーザー待ち
+
+      ## 残っているもの
+
+      ## 次の入口
+
+      {nxt}
+      """) + extra
+    if remaining:
+      text = text.replace("## 残っているもの\n", "## 残っているもの\n\n" + remaining + "\n", 1)
+    with open(os.path.join(self.mem, name), "w") as f:
+      f.write(text)
+
+  def agent(self, name, pane, cwd, status="idle"):
+    self.agents.append({"name": name, "pane_id": pane, "cwd": cwd, "foreground_cwd": cwd,
+                        "agent": "claude", "agent_status": status})
+
+  def pr(self, number, branch, state="OPEN", merge="CLEAN", review=None, created=None, merged=None):
+    iso = lambda e: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e)) if e else None  # noqa: E731
+    self.prs.append({"number": number, "headRefName": branch, "state": state,
+                     "mergeStateStatus": merge, "reviewDecision": review,
+                     "createdAt": iso(created or NOW - 20 * DAY), "mergedAt": iso(merged),
+                     "closedAt": iso(merged)})
+
+  def run(self, *args, cwd=None, **env):
+    agents_file = os.path.join(self.tmp, "agents.json")
+    prs_file = os.path.join(self.tmp, "prs.json")
+    with open(agents_file, "w") as f:
+      json.dump(self.agents, f)
+    with open(prs_file, "w") as f:
+      json.dump(self.prs, f)
+    base = {
+      "PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": self.home, "TZ": "UTC",
+      "LANG": "C.UTF-8", "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
+      "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
+      "GIT_CONFIG_GLOBAL": self.gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
+      "WTCLOSE_VAULT": self.vault, "WTCLOSE_PROJECT": "proj",
+      "ATUIN_DB_PATH": self.db, "ATUIN_SESSION": CURRENT,
+      "WTLOAD_NOW": str(NOW), "WTLOAD_HOST": "here", "WTLOAD_ATUIN": os.path.join(self.bin, "atuin"),
+      "WTLOAD_GPG": self.gpg, "WTLOAD_MAIL": self.mail,
+      "HERDR_PANE_ID": "w1:p1", "FAKE_LOG": self.log,
+      "FAKE_HERDR_LIST": agents_file, "FAKE_GH_PRS": prs_file,
+      "COMMANDER_RENAME_TIMEOUT": "5",
+    }
+    base.update(self.env)
+    base.update(env)
+    base = {k: v for k, v in base.items() if v is not None}
+    proc = subprocess.run([sys.executable, "-I", "-B", SCRIPT, *args], cwd=cwd or self.main,
+                          env=base, capture_output=True, text=True, timeout=120)
+    return proc.returncode, proc.stdout, proc.stderr
+
+  def calls(self):
+    try:
+      with open(self.log) as f:
+        return f.read().splitlines()
+    except FileNotFoundError:
+      return []
+
+
+class Base(unittest.TestCase):
+  def setUp(self):
+    self._tmp = tempfile.TemporaryDirectory()
+    self.fx = Fixture(self._tmp.name)
+    # The commander's own pane already has the base name / 司令塔の pane は既に名前を持つ
+    self.fx.agent("commander-proj", "w1:p1", self.fx.main)
+
+  def tearDown(self):
+    self._tmp.cleanup()
+
+  def run_ok(self, *args, **env):
+    code, out, err = self.fx.run(*args, **env)
+    self.assertEqual(code, 0, f"exit {code}\nstdout:\n{out}\nstderr:\n{err}")
+    return out
+
+  def blocks(self, out):
+    """The branch names of the unit blocks, in order / かたまりのブランチ名を順に"""
+    return [m.group(1) for m in re.finditer(r"^■ (\S+?)(?:\(|\s)", out, re.M)]
+
+  def notes(self, out):
+    return [line for line in out.splitlines() if line.startswith("注意:")]
+
+
+# ---------------------------------------------------------------------------
+# The quiet resume and the silent checks / 静かな再開と、問題が無い確認
+# ---------------------------------------------------------------------------
+class QuietTest(Base):
+  def test_quiet_resume_prints_only_four_things(self):
+    """Nothing happened: name, as_of, one line, the next entry only (the second comment, 5)"""
+    wt = self.fx.worktree("old", commit_at=NOW - 3 * DAY)
+    self.fx.row(NOW - 3 * DAY, "mise run test", wt)
+    self.fx.pr(1, "feat/old", state="MERGED", merged=NOW - 2 * DAY)
+    self.fx.commander_session(AS_OF - HOUR, AS_OF - 60)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertEqual(out.splitlines(), [
+      "名前: commander-proj",
+      f"状態ファイル: as_of {stamp(AS_OF)}",
+      f"留守のあいだの出来事なし(as_of {stamp(AS_OF)} より後)",
+      "## 次の入口(状態ファイルの写し)",
+      "- PR #1 のマージ可否を判定する",
+    ])
+
+  def test_checks_without_problems_print_nothing(self):
+    """Keys, bells, atuin sync and other commanders are silent when fine"""
+    self.fx.state()
+    out = self.run_ok()
+    self.assertEqual(self.notes(out), [])
+    self.assertNotIn("## 連絡", out)
+    calls = self.fx.calls()
+    self.assertIn("atuin sync", calls)
+    self.assertIn("gpg_cache_check", calls)
+    self.assertTrue(any(c.startswith("ssh -T -o BatchMode=yes") and c.endswith("git@github.com") for c in calls))
+    self.assertIn("claude_mail list", calls)
+
+
+# ---------------------------------------------------------------------------
+# Order and categories (2.3, 2.4) / 並び順と動いていない理由の分類
+# ---------------------------------------------------------------------------
+class OrderTest(Base):
+  def test_units_are_ordered_by_whose_turn(self):
+    """2.3: waiting ask, failing verification, commander-turn PR, moved (newest first)"""
+    fx = self.fx
+    moved_old = fx.worktree("moved-old")
+    moved_new = fx.worktree("moved-new")
+    pr = fx.worktree("pr")
+    fail = fx.worktree("fail")
+    ask = fx.worktree("ask")
+    fx.row(AS_OF + HOUR, "git status", moved_old)
+    fx.row(AS_OF + 2 * HOUR, "git status", moved_new)
+    fx.row(AS_OF - DAY, "git status", pr)
+    fx.pr(5, "feat/pr", merge="CLEAN")
+    fx.row(AS_OF - DAY, "cargo test", fail, code=101)
+    fx.row(AS_OF - DAY, 'herdr agent prompt "commander-proj" "【相談】feat/ask: A か B か。推奨は A" || true', ask)
+    fx.state()
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/ask", "feat/fail", "feat/pr", "feat/moved-new", "feat/moved-old"])
+    self.assertIn("— 司令塔の番: 返事を待っている【相談】", out)
+    self.assertIn("【相談】", out)
+    self.assertIn("最後の検証 `cargo test`: 落ちた(exit 101)", out)
+    self.assertIn("— 司令塔の番: マージできる(CLEAN)", out)
+
+  def test_idle_units_are_split_by_reason(self):
+    """2.4: waiting outside, waiting for /wtclean, left alone (named at 14 days, counted below)"""
+    fx = self.fx
+    outside = fx.worktree("outside")
+    clean = fx.worktree("clean")
+    stale = fx.worktree("stale")
+    fresh = fx.worktree("fresh")
+    fx.row(AS_OF - DAY, "git status", outside)
+    fx.pr(7, "feat/outside", merge="UNKNOWN")
+    fx.row(AS_OF - DAY, "git status", clean)
+    fx.pr(8, "feat/clean", state="MERGED", merged=AS_OF - HOUR)
+    fx.row(NOW - 20 * DAY, "git status", stale)
+    fx.row(NOW - 3 * DAY, "git status", fresh)
+    moved = fx.worktree("moved")
+    fx.row(AS_OF + HOUR, "git status", moved)  # so that the resume is not quiet / 静かな再開にしない
+    fx.state()
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/moved", "feat/stale"])
+    self.assertIn("■ feat/stale — 放置", out)
+    self.assertIn("・外を待っている(UNKNOWN。GitHub が状態を計算している): 1 単位", out)
+    self.assertIn("・片付けを待っている(/wtclean): 1 単位", out)
+    self.assertRegex(out, r"・放置: 1 単位\(最古は 3 日前\)")
+    self.assertIn("畳んだ分は --full で全部出る", out)
+
+  def test_merge_during_the_absence_is_an_event(self):
+    """A PR merged after the start of the absence breaks the quiet and is counted"""
+    fx = self.fx
+    wt = fx.worktree("merged")
+    fx.row(AS_OF - DAY, "git status", wt)
+    fx.pr(9, "feat/merged", state="MERGED", merged=AS_OF + HOUR)
+    fx.state()
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("・片付けを待っている(/wtclean): 1 単位(最古は 1 日前、うち 1 単位はas_of より後にマージ)", out)
+
+  def test_waiting_ask_before_the_absence_is_first(self):
+    """2.3 (1): an ask older than the absence without a reply still leads"""
+    fx = self.fx
+    wt = fx.worktree("ask")
+    fx.row(AS_OF - 3 * DAY, 'herdr agent prompt commander-proj "【相談】feat/ask: 古い相談"', wt)
+    fx.state()
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/ask"])
+    self.assertIn("古い相談", out)
+
+  def test_a_later_report_settles_the_ask(self):
+    """2.4: waiting means the last push is the ask; a later report moves on"""
+    fx = self.fx
+    wt = fx.worktree("done")
+    fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/done: A か B か"', wt)
+    fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt commander-proj "【報告】feat/done: 推奨案で進めて PR を出した"', wt)
+    fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/done — 留守のあいだに動いた", out)
+    self.assertIn("返事が履歴に無いまま worker は先へ進んだ: feat/done: A か B か", out)
+    self.assertIn("【報告】as_of より後", out)
+
+
+class QuietConditionTest(Base):
+  """The quiet line is only for a resume with nothing to act on (review #5)"""
+
+  def _dirty(self):
+    wt = self.fx.worktree("dirty")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(3, "feat/dirty", merge="DIRTY")
+    clean = self.fx.worktree("cleanup")
+    self.fx.row(AS_OF - DAY, "git status", clean)
+    self.fx.pr(4, "feat/cleanup", state="MERGED", merged=AS_OF - 2 * HOUR)
+    self.fx.state()
+
+  def test_commander_turn_pr_without_motion_is_named(self):
+    self._dirty()
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/dirty — 司令塔の番: main と衝突している(DIRTY", out)
+    self.assertIn("・片付けを待っている(/wtclean): 1 単位", out)
+
+  def test_full_shows_every_unit_without_motion(self):
+    wt = self.fx.worktree("cleanup")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(4, "feat/cleanup", state="MERGED", merged=AS_OF - 2 * HOUR)
+    self.fx.state()
+    self.assertIn("留守のあいだの出来事なし", self.run_ok())
+    full = self.run_ok("--full")
+    self.assertNotIn("留守のあいだの出来事なし", full)
+    self.assertIn("■ feat/cleanup — 片付けを待っている(/wtclean)", full)
+
+  def test_stale_unit_alone_breaks_the_quiet(self):
+    # A unit left alone for STALE_DAYS or more is named, so the quiet line must
+    # not hide it even when nothing else happened.
+    # STALE_DAYS 以上の放置は名指しになるので、ほかに何も起きていなくても、
+    # 「出来事なし」の 1 行で隠さない。
+    wt = self.fx.worktree("old")
+    self.fx.row(NOW - 20 * DAY, "git status", wt)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/old — 放置", out)
+
+  def test_recent_idle_unit_alone_keeps_the_quiet(self):
+    wt = self.fx.worktree("young")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertNotIn("■", out)
+
+
+class OutsideTest(Base):
+  """Units the state file marks 別のセッションの管轄 are folded into one line"""
+
+  def _outside(self, remaining=None, as_of=AS_OF, moved=True, other=True):
+    fx = self.fx
+    wt = fx.worktree("other")
+    fx.row(AS_OF + HOUR if moved else AS_OF - DAY, "git status", wt)
+    fx.pr(5, "feat/other", merge="DIRTY")
+    if other:
+      mine = fx.worktree("mine")
+      fx.row(AS_OF + 2 * HOUR, "git status", mine)
+    fx.state(as_of=as_of, remaining="- [別のセッションの管轄] PR #5 別のセッションの PR" if remaining is None else remaining)
+    return wt
+
+  def test_a_folded_into_one_line(self):
+    self._outside()
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/mine"])
+    self.assertIn("・別のセッションの管轄: 1 単位", out)
+
+  def test_b_only_outside_units_keep_the_quiet(self):
+    self._outside(other=False)
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertNotIn("■", out)
+
+  def test_c_waiting_ask_is_named_with_a_mark(self):
+    wt = self._outside(other=False)
+    self.fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt commander-proj "【相談】feat/other: どうする"', wt)
+    out = self.run_ok()
+    self.assertIn("■ feat/other — 司令塔の番: 返事を待っている【相談】(別のセッションの管轄)", out)
+
+  def test_d_stale_unit_is_named(self):
+    fx = self.fx
+    wt = fx.worktree("old")
+    fx.row(NOW - 20 * DAY, "git status", wt)
+    mine = fx.worktree("mine")
+    fx.row(AS_OF + 2 * HOUR, "git status", mine)  # a resume that is not quiet / 静かでない再開
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {wt} 持ち主が居ない")
+    out = self.run_ok()
+    self.assertIn("■ feat/old — 放置(別のセッションの管轄)", out)
+    self.assertNotIn("・別のセッションの管轄", out)
+
+  def test_d2_stale_outside_unit_alone_breaks_the_quiet(self):
+    # The safety valve also works in a resume where nothing else happened.
+    # 安全弁は、ほかに何も起きていない再開でも効く。
+    fx = self.fx
+    wt = fx.worktree("old")
+    fx.row(NOW - 20 * DAY, "git status", wt)
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {wt} 持ち主が居ない")
+    out = self.run_ok()
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    self.assertIn("■ feat/old — 放置(別のセッションの管轄)", out)
+
+  def test_e_full_names_them(self):
+    self._outside()
+    out = self.run_ok("--full")
+    self.assertIn("■ feat/other — 司令塔の番: main と衝突している(DIRTY。worker に差し戻すか、利用者に上げる)(別のセッションの管轄)", out)
+    self.assertNotIn("・別のセッションの管轄", out)
+
+  def test_f_old_state_file_marks_are_not_used(self):
+    self._outside(as_of=NOW - 20 * DAY)
+    out = self.run_ok()
+    self.assertIn("■ feat/other — 司令塔の番: main と衝突している", out)
+    self.assertNotIn("別のセッションの管轄", out)
+
+  def test_g_pr_of_another_repository_is_not_used(self):
+    self._outside(remaining="- [別のセッションの管轄] PR other/repo#5 ほかのリポジトリ")
+    self.assertIn("■ feat/other — 司令塔の番", self.run_ok())
+    self.tearDown()
+    self.setUp()
+    self._outside(remaining="- [別のセッションの管轄] PR Owner/Proj#5 このリポジトリ")
+    self.assertIn("・別のセッションの管轄: 1 単位", self.run_ok())
+
+  def test_h_worktree_lines_bind_too(self):
+    fx = self.fx
+    plain = fx.worktree("plain")
+    fx.row(AS_OF + HOUR, "git status", plain)
+    quoted = fx.worktree("quoted")
+    fx.row(AS_OF + HOUR, "git status", quoted)
+    mine = fx.worktree("mine")
+    fx.row(AS_OF + 2 * HOUR, "git status", mine)
+    fx.state(remaining=f"- [別のセッションの管轄] worktree {plain} 補足\n- [別のセッションの管轄] worktree `{quoted}` 補足")
+    out = self.run_ok()
+    self.assertEqual(self.blocks(out), ["feat/mine"])
+    self.assertIn("・別のセッションの管轄: 2 単位", out)
+
+  def test_marks_are_read_like_the_close_gate(self):
+    text = "## 残っているもの\n\n- [別のセッションの管轄] PR #7 x\n- [マージ待ち] PR #8\n* [別のセッションの管轄] PR owner/proj#9\n" \
+           "- [別のセッションの管轄] PR other/x#10\n- [別のセッションの管轄] worktree `/a b/c` y\n"
+    self.assertEqual(wtload.outside_marks(text, "owner/proj"), ({7, 9}, {"/a b/c"}))
+
+
+class PerBranchGhTest(Base):
+  """A failed query for one branch is "unknown", never "no PR" (review #7)"""
+
+  def test_failed_or_bad_branch_query(self):
+    for mode in ("fail", "bad"):
+      with self.subTest(mode=mode):
+        self.tearDown()
+        self.setUp()
+        fx = self.fx
+        for i in range(wtload.PR_LIST_LIMIT):
+          fx.pr(1000 + i, f"feat/other{i}", state="MERGED", merged=NOW - 30 * DAY)
+        wt = fx.worktree("lost")
+        fx.row(NOW - 20 * DAY, "git status", wt)
+        fx.state()
+        out = self.run_ok(FAKE_GH_HEAD=mode)
+        self.assertIn("注意: gh のブランチごとの問い合わせが失敗したので、feat/lost の PR の状態を確かめられなかった", out)
+        self.assertIn("・PR の状態が未確認(gh が失敗した): 1 単位", out)
+        self.assertNotIn("放置", out)
+        self.assertNotIn("留守のあいだの出来事なし", out)
+
+
+class StateFileTest(Base):
+  """One state file per project; a newer suffixed one from the old rule wins (review #4)"""
+
+  def test_newer_suffixed_file_is_read(self):
+    self.fx.state(nxt="- 古いほう")
+    self.fx.state(as_of=AS_OF + HOUR, nxt="- 新しいほう", name="state_commander-proj-2.md")
+    out = self.run_ok()
+    self.assertIn("注意: サフィックス付きの状態ファイル state_commander-proj-2.md を読んだ", out)
+    self.assertIn(f"状態ファイル: as_of {stamp(AS_OF + HOUR)}", out)
+    self.assertIn("- 新しいほう", out)
+    self.assertNotIn("- 古いほう", out)
+
+  def test_older_suffixed_file_is_ignored(self):
+    self.fx.state(nxt="- 新しいほう")
+    self.fx.state(as_of=AS_OF - DAY, nxt="- 古いほう", name="state_commander-proj-2.md")
+    out = self.run_ok()
+    self.assertNotIn("サフィックス付き", out)
+    self.assertIn("- 新しいほう", out)
+    self.assertNotIn("- 古いほう", out)
+
+  def test_only_a_suffixed_file(self):
+    self.fx.state(nxt="- これだけ", name="state_commander-proj-dpp.md")
+    out = self.run_ok()
+    self.assertIn("注意: サフィックス付きの状態ファイル state_commander-proj-dpp.md を読んだ", out)
+    self.assertIn("- これだけ", out)
+
+
+class PrTurnTest(unittest.TestCase):
+  """2.5: mergeStateStatus decides whose turn an open PR is / だれの番か"""
+
+  def test_table(self):
+    for status, mine in [("CLEAN", True), ("BEHIND", True), ("DIRTY", True), ("BLOCKED", True),
+                         ("UNSTABLE", True), ("UNKNOWN", False), ("HAS_HOOKS", True), ("NEW_VALUE", True)]:
+      with self.subTest(status=status):
+        text, turn = wtload.pr_turn({"mergeStateStatus": status})
+        self.assertEqual(turn, mine)
+        self.assertIn(status, text)
+
+  def test_changes_requested_comes_first(self):
+    text, turn = wtload.pr_turn({"mergeStateStatus": "UNKNOWN", "reviewDecision": "CHANGES_REQUESTED"})
+    self.assertTrue(turn)
+    self.assertIn("直しを求められている", text)
+
+
+class LimitTest(Base):
+  def test_eight_units_are_named_and_asks_are_outside_the_limit(self):
+    """2.6: at most 8 named units; units with a waiting ask are always named; --full names all"""
+    fx = self.fx
+    for i in range(9):
+      wt = fx.worktree(f"ask{i}")
+      fx.row(AS_OF + HOUR + i, f'herdr agent prompt commander-proj "【相談】feat/ask{i}: どうする"', wt)
+    for i in range(10):
+      wt = fx.worktree(f"moved{i:02d}")
+      fx.row(AS_OF + 2 * HOUR + i * 60, "git status", wt)
+    fx.state()
+    out = self.run_ok()
+    names = self.blocks(out)
+    self.assertEqual(len([n for n in names if "ask" in n]), 9)
+    self.assertEqual(len([n for n in names if "moved" in n]), 8)
+    self.assertIn("・留守のあいだに動いた(上限 8 を超えた分): 2 単位", out)
+    self.assertIn("畳んだ分は --full で全部出る", out)
+    full = self.run_ok("--full")
+    self.assertEqual(len(self.blocks(full)), 19)
+    self.assertNotIn("畳んだ分", full)
+
+
+# ---------------------------------------------------------------------------
+# The five rules from the prototype (the first comment, 3) / 試作で見つかった 5 つ
+# ---------------------------------------------------------------------------
+class RulesTest(Base):
+  def test_rule1_heredoc_templates_are_not_pushes_or_prs(self):
+    """1: text inside a heredoc is neither a push nor a PR creation nor a verification"""
+    fx = self.fx
+    wt = fx.worktree("brief")
+    body = textwrap.dedent("""\
+      cat > /tmp/body.md <<'EOF'
+      herdr agent prompt "commander-proj" "【相談】feat/brief: 選択肢 A か B か"
+      gh pr create --title "x" --body "y"
+      mise run test
+      EOF""")
+    fx.row(AS_OF + HOUR, body, wt)
+    # The commander writes a brief with the push template in its root (2 forms)
+    # 司令塔がルートで、push の雛形を含む指示書を書く(2 つの形)
+    fx.row(AS_OF + HOUR, "cat > brief.md <<EOF\nherdr agent prompt \"commander-proj\" \"【報告】feat/x: 済\"\nEOF",
+           fx.main)
+    fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/brief — 留守のあいだに動いた", out)
+    self.assertNotIn("【相談】", out)
+    self.assertNotIn("最後の検証", out)
+    self.assertNotRegex(out, r"(?m)^    PR #")
+    pushes, replies, tests = wtload.read_row(body)
+    self.assertEqual((pushes, replies, tests), ([], [], []))
+
+  def test_rule1_first_word_of_each_simple_command(self):
+    rows = {
+      'date; herdr agent prompt commander-proj "【報告】feat/a: 済"': [("【報告】", "feat/a: 済")],
+      'echo "herdr agent prompt commander-proj 【報告】feat/a: 済"': [],
+      'git commit -m "mise run test passed"': [],
+      'herdr agent prompt "commander-proj" "【報告】feat/a: <一行サマリ>(<PR URL>)"': [],
+    }
+    for command, want in rows.items():
+      with self.subTest(command=command):
+        self.assertEqual(wtload.read_row(command)[0], want)
+    self.assertEqual(wtload.read_row("cd sub && mise run lint:shellcheck 2>&1 | tail -3")[2],
+                     ["mise run lint:shellcheck"])
+
+  def test_here_string_is_not_a_heredoc(self):
+    """<<< is consumed whole, so the next line is still read (review #6)"""
+    command = 'cat <<<"value"\nherdr agent prompt commander-proj "【報告】feat/a: 済"'
+    self.assertEqual(wtload.read_row(command)[0], [("【報告】", "feat/a: 済")])
+    self.assertEqual(wtload.read_row("tr a b <<< 'x'; mise run test")[2], ["mise run test"])
+
+  def test_rule2_both_quote_styles(self):
+    for command in ("herdr agent prompt 'commander-proj' '【報告】feat/a: 済'",
+                    'herdr agent prompt "commander-proj" "【報告】feat/a: 済"',
+                    "herdr agent prompt commander-proj '【報告】feat/a: 済' || true"):
+      with self.subTest(command=command):
+        self.assertEqual(wtload.read_row(command)[0], [("【報告】", "feat/a: 済")])
+
+  def test_rule3_body_in_a_variable_is_only_a_push(self):
+    fx = self.fx
+    wt = fx.worktree("opaque")
+    fx.row(AS_OF + HOUR, 'MSG="【報告】feat/opaque: 済"; herdr agent prompt commander-proj "$MSG"', wt)
+    fx.state()
+    out = self.run_ok()
+    self.assertIn("本文は変数経由で、履歴から読めない(worker の pane で読む)", out)
+    self.assertEqual(wtload.read_row('herdr agent prompt commander-proj "$(cat msg.txt)"')[0], [("opaque", "")])
+
+  def _ask(self, worker_line="", reply=None, reply_at=AS_OF + 2 * HOUR):
+    fx = self.fx
+    wt = fx.worktree("ask")
+    fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/ask: A か B か"', wt)
+    if reply:
+      fx.row(reply_at, reply, fx.main, session=CURRENT)
+    fx.state(workers=worker_line.replace("{wt}", wt))
+    return self.run_ok()
+
+  def test_rule4_reply_to_the_unit_worker_answers_the_ask(self):
+    out = self._ask("- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)",
+                    'herdr agent prompt claude-ask "【回答】A で進めて"')
+    self.assertNotIn("返事を待っている", out)
+
+  def test_rule4_reply_to_another_worker_does_not(self):
+    out = self._ask("- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)",
+                    'herdr agent prompt claude-other "【回答】A で進めて"')
+    self.assertIn("返事を待っている【相談】", out)
+
+  def test_rule4_reply_bound_through_herdr(self):
+    self.fx.agent("claude-live", "w3:p3", os.path.join(self.fx.home, ".herdr", "worktrees", "proj", "ask"))
+    out = self._ask(reply='herdr agent prompt claude-live "【回答】A で進めて"')
+    self.assertNotIn("返事を待っている", out)
+    self.assertIn("(worker claude-live: idle)", out)
+
+  def test_rule4_reply_to_a_pane_id_does_not_count(self):
+    """herdr packs pane IDs again, so a reply to an old pane ID is no reply (review #3)"""
+    self.fx.agent("claude-live", "w2:p2", os.path.join(self.fx.home, ".herdr", "worktrees", "proj", "ask"))
+    out = self._ask("- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)",
+                    'herdr agent prompt w2:p2 "【回答】A で進めて"')
+    self.assertIn("返事を待っている【相談】", out)
+
+  def test_rule4_reply_from_another_machine_does_not_count(self):
+    """herdr addresses are per machine (review #1)"""
+    fx = self.fx
+    wt = fx.worktree("ask")
+    fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/ask: A か B か"', wt)
+    fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt claude-ask "【回答】A"', fx.main, session="s-far", host="far:me")
+    fx.state(workers=f"- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)")
+    self.assertIn("返事を待っている【相談】", self.run_ok())
+
+  def test_rule4_failed_or_unfinished_reply_does_not_count(self):
+    """Only a line that ended with 0 is a reply (review #2)"""
+    for code in (1, -1):
+      with self.subTest(code=code):
+        self.tearDown()
+        self.setUp()
+        fx = self.fx
+        wt = fx.worktree("ask")
+        fx.row(AS_OF + HOUR, 'herdr agent prompt commander-proj "【相談】feat/ask: A か B か"', wt)
+        fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt claude-ask "【回答】A" && false', fx.main, code=code)
+        fx.state(workers=f"- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)")
+        self.assertIn("返事を待っている【相談】", self.run_ok())
+
+  def test_rule4_unbound_reply_counts_as_no_reply(self):
+    """A reply that cannot be tied to the unit (pane gone, no state line) is no reply"""
+    out = self._ask(reply='herdr agent prompt claude-ask "【回答】A で進めて"')
+    self.assertIn("返事を待っている【相談】", out)
+
+  def test_rule4_reply_inside_a_heredoc_does_not_count(self):
+    out = self._ask("- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)",
+                    "cat > note.md <<'EOF'\nherdr agent prompt claude-ask \"【回答】A\"\nEOF")
+    self.assertIn("返事を待っている【相談】", out)
+
+  def test_rule5_no_history_uses_the_last_commit(self):
+    fx = self.fx
+    fx.worktree("elsewhere", commit_at=NOW - 20 * DAY)
+    moved = fx.worktree("moved")
+    fx.row(AS_OF + HOUR, "git status", moved)
+    fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/elsewhere — 放置", out)
+    self.assertIn("atuin に記録なし。最後のコミットは", out)
+    self.assertIn("(20.0 日前)", out)
+
+  def test_rule5_unknown_stop_time_is_never_zero_days(self):
+    unit = wtload.Unit("/x", "feat/x")
+    unit.last = None
+    line = wtload.fold_line("放置", [unit], NOW * 10**9, wtload.AFTER_AS_OF)
+    self.assertIn("止まった時期が分からない", line)
+    self.assertNotIn("0 日", line)
+
+
+# ---------------------------------------------------------------------------
+# The start of the absence / 留守のあいだの始まり
+# ---------------------------------------------------------------------------
+class AbsenceTest(Base):
+  def _moved_between(self):
+    """A unit that moved between as_of and the end of the previous session"""
+    wt = self.fx.worktree("between")
+    self.fx.row(AS_OF + HOUR, "git status", wt)
+    return wt
+
+  def test_later_previous_session_end_wins(self):
+    self._moved_between()
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
+
+  def test_as_of_is_used_without_a_previous_session(self):
+    self._moved_between()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("## 作業単位(司令塔が手を打つ順。留守のあいだ = as_of", out)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+    self.assertIn("as_of より後に 1 コマンド", out)
+
+  def test_session_end_label_is_used_in_the_units(self):
+    wt = self.fx.worktree("late")
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.row(AS_OF + 3 * HOUR, 'herdr agent prompt commander-proj "【報告】feat/late: 済"', wt)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("【報告】前のセッションの最後より後", out)
+
+  def test_current_session_is_left_out(self):
+    self._moved_between()
+    self.fx.commander_session(AS_OF + 2 * HOUR, NOW - 60, session=CURRENT)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  def test_without_atuin_session_falls_back_to_as_of(self):
+    self._moved_between()
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.state()
+    out = self.run_ok(ATUIN_SESSION=None)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  def test_previous_session_on_another_machine(self):
+    """2.6: the note stays, and the absence falls back to as_of"""
+    self._moved_between()
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, host="far:me")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("注意: 前のセッションは別の機械で動いていた", out)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+    self.assertNotIn("far", out)
+
+  def test_legacy_rename_marks_a_session(self):
+    self._moved_between()
+    self.fx.row(AS_OF - HOUR, 'herdr agent rename "$HERDR_PANE_ID" "commander-$(basename "$(git rev-parse --show-toplevel)")"',
+                self.fx.main)
+    self.fx.row(AS_OF + 2 * HOUR, "gh pr list", self.fx.main)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
+
+  def test_marker_inside_a_heredoc_does_not_count(self):
+    self._moved_between()
+    self.fx.row(AS_OF + 2 * HOUR, "cat > x.md <<'EOF'\nbash ~/.claude/skills/wt/commander_rename.sh\nEOF",
+                self.fx.main)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  def test_other_live_commander_falls_back_to_as_of(self):
+    self._moved_between()
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.agent("commander-proj-2", "w9:p9", self.fx.main)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("注意: 別の司令塔 commander-proj-2(pane w9:p9) が動いている", out)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  def test_marker_contract_with_the_skill_files(self):
+    """The commands written in wt/SKILL.md and wtload/SKILL.md are the markers (string contract)"""
+    main = "/src/proj"
+    found = {}
+    for rel, script in (("wt/SKILL.md", wtload.RENAME_SCRIPT), ("wtload/SKILL.md", wtload.LOAD_SCRIPT)):
+      with open(os.path.join(SKILLS, rel), encoding="utf-8") as f:
+        text = f.read()
+      for blk in re.findall(r"```(?:bash)?\n(.*?)```", text, re.S):
+        for line in blk.splitlines():
+          if script in line and not line.lstrip().startswith("#"):
+            words = wtload.words_of(line.strip())
+            marks = wtload.commander_marker(words, main, "commander-proj", main)
+            found.setdefault(rel, []).append(marks)
+            skip = "--base" in words or "--no-rename" in words
+            self.assertEqual(marks, not skip, f"{rel}: {line.strip()}")
+    self.assertTrue(any(found.get("wt/SKILL.md", [])), "wt/SKILL.md has no rename command")
+    self.assertTrue(any(found.get("wtload/SKILL.md", [])), "wtload/SKILL.md has no wtload command")
+
+
+# ---------------------------------------------------------------------------
+# Degraded places (wtclose Troubleshooting) / 縮退する場所
+# ---------------------------------------------------------------------------
+class DegradeTest(Base):
+  def test_no_atuin(self):
+    self.fx.state()
+    os.remove(self.fx.db)
+    out = self.run_ok(WTLOAD_ATUIN=os.path.join(self.fx.tmp, "missing", "atuin"))
+    self.assertIn("注意: atuin が無い。留守のあいだの出来事を出さず、現物の突き合わせだけを出す", out)
+    self.assertIn("## 次の入口(状態ファイルの写し)", out)
+
+  def test_sync_fails(self):
+    self.fx.state()
+    out = self.run_ok(FAKE_ATUIN_SYNC="fail")
+    self.assertIn("注意: atuin sync が失敗した(Error: failed to sync: connection refused)", out)
+    self.assertIn("留守のあいだの出来事なし", out)
+
+  def test_sync_hangs(self):
+    self.fx.state()
+    out = self.run_ok(FAKE_ATUIN_SYNC="hang", WTLOAD_SYNC_TIMEOUT="1")
+    self.assertIn("注意: atuin sync が 1 秒で終わらなかった", out)
+
+  def test_no_vault(self):
+    out = self.run_ok(WTCLOSE_VAULT=os.path.join(self.fx.tmp, "no-vault"))
+    self.assertRegex(out, r"状態ファイル: 読めない\(vault\(.*\)が無い\)。留守のあいだの始まりが分からない")
+    self.assertNotIn("## 次の入口", out)
+
+  def test_no_state_file(self):
+    out = self.run_ok()
+    self.assertIn("状態ファイル: 無い(state_commander-proj.md)", out)
+
+  def test_outside_git(self):
+    empty = os.path.join(self.fx.tmp, "empty")
+    os.makedirs(empty)
+    code, out, err = self.fx.run(cwd=empty)
+    self.assertEqual(code, 0, err)
+    self.assertIn("名前: 付け直していない。git リポジトリの外で呼ばれた", out)
+    self.assertIn("状態ファイル: 読んでいない(git リポジトリの外)", out)
+    self.assertIn("作業単位: 出していない(git リポジトリの外)", out)
+
+  def test_outside_herdr(self):
+    self.fx.state()
+    out = self.run_ok(HERDR_PANE_ID=None)
+    self.assertIn("名前: 付け直していない。herdr の外で動いている(HERDR_PANE_ID が無い)", out)
+    self.assertFalse(any(c.startswith("herdr") for c in self.fx.calls()))
+
+  def test_history_schema_changed(self):
+    self.fx.state()
+    os.remove(self.fx.db)
+    con = sqlite3.connect(self.fx.db)
+    con.execute("create table history (id text, timestamp integer, exit integer, command text, cwd text)")
+    con.commit()
+    con.close()
+    out = self.run_ok()
+    self.assertIn("atuin の履歴の DB の形が想定と違う(無い列: deleted_at, hostname, session)", out)
+
+  def test_gh_fails(self):
+    wt = self.fx.worktree("x")
+    self.fx.row(AS_OF + HOUR, "git status", wt)
+    self.fx.state()
+    out = self.run_ok(FAKE_GH_FAIL="1")
+    self.assertIn("注意: gh が失敗したので、PR の状態を確かめられなかった(HTTP 502", out)
+    self.assertIn("PR: 未確認(gh が失敗した)", out)
+
+  def test_stale_state_file(self):
+    self.fx.state(as_of=NOW - 20 * DAY)
+    out = self.run_ok()
+    self.assertIn("注意: 状態ファイルが古い(as_of が 20 日前)。次の入口を信用せず、現物で進める", out)
+
+  def test_keys(self):
+    self.fx.state()
+    cases = {
+      (("FAKE_GPG", "cold"),): "注意: GPG の署名鍵が冷えている",
+      (("FAKE_GPG", "timeout"),): "注意: GPG の署名を確かめられなかった(gpg_cache_check.sh: the trial",
+      (("FAKE_SSH", "denied"),): "注意: ssh の鍵が使えない(git@github.com: Permission denied (publickey).)",
+      (("FAKE_SSH", "refused"),): "注意: ssh の鍵が使えない(sign_and_send_pubkey",
+      (("FAKE_SSH", "hang"), ("WTLOAD_SSH_TIMEOUT", "1")):
+        "注意: ssh の鍵を確かめられなかった(1 秒で git@github.com に届かなかった。鍵のパスフレーズを待っているのかもしれない)。"
+        "利用者に端末で `ssh -T git@github.com` を 1 回打ってもらう",
+    }
+    for env, want in cases.items():
+      with self.subTest(env=env):
+        self.assertIn(want, self.run_ok(**dict(env)))
+
+  def test_https_origin_skips_ssh(self):
+    self.fx.git("-C", self.fx.main, "remote", "set-url", "origin", "https://github.com/owner/proj.git")
+    self.fx.state()
+    self.run_ok()
+    self.assertFalse(any(c.startswith("ssh") for c in self.fx.calls()))
+
+  def test_bells(self):
+    self.fx.state()
+    bell = "mail-commander-proj 20261130-000000-x-1 from=commander-other 文書=/v/doc.md 用件=見て"
+    out = self.run_ok(FAKE_MAIL_OUT=bell)
+    self.assertIn("## 連絡(未読の呼び鈴。扱い方は wtload/SKILL.md の手順 3)", out)
+    self.assertIn(f"- {bell}", out)
+    self.assertLess(out.index("## 連絡"), out.index("## 次の入口"))
+    out = self.run_ok(FAKE_MAIL_ERR="claude_mail.sh: atuin sync failed / 同期に失敗した")
+    self.assertIn("注意: 呼び鈴を確かめられなかった(同期に失敗した)", out)
+
+  def test_herdr_list_fails(self):
+    self.fx.state()
+    out = self.run_ok(FAKE_HERDR_FAIL="1")
+    self.assertIn("注意: herdr の agent の一覧を取れなかった(herdr: server is not running)", out)
+
+
+# ---------------------------------------------------------------------------
+# What the script may change / スクリプトが変えてよいもの
+# ---------------------------------------------------------------------------
+class SideEffectTest(Base):
+  def test_only_the_name_and_atuin_sync_change(self):
+    fx = self.fx
+    fx.agents = []  # the own pane has no name yet / 自分の pane はまだ名前が無い
+    fx.agent(None, "w1:p1", fx.main)
+    fx.agent("commander-proj", "w8:p8", os.path.join(fx.tmp, "elsewhere"))
+    wt = fx.worktree("x")
+    fx.row(AS_OF + HOUR, "git status", wt)
+    fx.state()
+    path = os.path.join(fx.mem, "state_commander-proj.md")
+    with open(path, encoding="utf-8") as f:
+      before = f.read(), os.stat(path).st_mtime_ns
+    out = self.run_ok(FAKE_HERDR_TAKEN="commander-proj")
+    self.assertIn("名前: commander-proj-2", out)
+    with open(path, encoding="utf-8") as f:
+      after = f.read(), os.stat(path).st_mtime_ns
+    self.assertEqual(before, after)
+    calls = fx.calls()
+    self.assertFalse([c for c in calls if c.startswith("git") and " fetch" in c], calls)
+    self.assertFalse([c for c in calls if c.startswith("git") and re.search(r" (push|worktree (add|remove|prune)|branch -[dD]|checkout|reset|commit)", c)])
+    self.assertEqual({c.split()[1] + " " + c.split()[2] for c in calls if c.startswith("gh ")}, {"pr list"})
+    herdr = [c for c in calls if c.startswith("herdr ")]
+    self.assertTrue(all(re.match(r"herdr agent (list|get w1:p1|rename w1:p1 commander-proj(-2)?)$", c) for c in herdr), herdr)
+    self.assertEqual([c for c in calls if c.startswith("atuin")], ["atuin sync"])
+
+  def test_no_rename_skips_the_rename(self):
+    self.fx.agents = []
+    self.fx.agent(None, "w1:p1", self.fx.main)
+    self.fx.state()
+    out = self.run_ok("--no-rename")
+    self.assertIn("名前: 付け直していない(--no-rename)。規則の名前は commander-proj", out)
+    self.assertFalse([c for c in self.fx.calls() if "rename" in c])
+
+  def test_history_is_opened_read_only(self):
+    self.fx.state()
+    os.chmod(self.fx.db, 0o444)
+    self.run_ok()
+    con = sqlite3.connect(self.fx.db)
+    self.assertEqual(con.execute("select count(*) from history").fetchone()[0], 0)
+    con.close()
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -40,7 +40,7 @@ set -Eeuo pipefail
 # 司令塔が書き、検問が読む書式は、この節だけで定める。
 # 値は 2026-10-04 にユーザーが決めた(暫定。#658 参照)。
 # ---------------------------------------------------------------------------
-readonly state_prefix='state_'      # <memory_dir>/state_<commander name>.md
+readonly state_prefix='state_'      # <memory_dir>/state_commander-<project>.md, one per project (#842)
 readonly fm_as_of='as_of'           # frontmatter: "YYYY-MM-DD HH:MM" (local time)
 readonly fm_session='session_id'    # frontmatter: the commander's session ID
 readonly as_of_re='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
@@ -483,8 +483,8 @@ locked_states=()     # the file itself cannot be read / ファイル自体を読
 
 state_template() {
   local s
-  printf -- '---\nname: state-<司令塔の名前>\ndescription: "<司令塔の名前> の状態(%s 時点)"\ntype: agent-memory\nkind: state\n%s: %s\n%s: %s\n---\n' \
-    "$now" "$fm_session" "${session_id:-<セッション ID>}" "$fm_as_of" "$now"
+  printf -- '---\nname: state-commander-%s\ndescription: "commander-%s の状態(%s 時点)"\ntype: agent-memory\nkind: state\n%s: %s\n%s: %s\n---\n' \
+    "$project" "$project" "$now" "$fm_session" "${session_id:-<セッション ID>}" "$fm_as_of" "$now"
   for s in "${state_sections[@]}"; do
     printf '\n## %s\n' "$s"
   done
@@ -553,7 +553,7 @@ check_p1() {
         "自分の状態ファイルなら「chmod u+r ${f}」で読めるようにする"
     done
     fail P1 "このセッション(${fm_session}: ${session_id:-不明})の状態ファイルが ${mem_dir}/ に無い" \
-      "${mem_dir}/${state_prefix}<司令塔の名前>.md を次の雛形で書く(既存の自分のファイルがあれば上書きし、${fm_session} を今のセッションに直す):"$'\n'"$(state_template)"
+      "${mem_dir}/${state_prefix}commander-${project}.md を次の雛形で書く(サフィックス付きの名前の司令塔も同じ 1 枚に書く。既存の自分のファイルがあれば上書きし、${fm_session} を今のセッションに直す):"$'\n'"$(state_template)"
     return
   fi
   for f in "${locked_states[@]}"; do
@@ -581,16 +581,17 @@ check_p2() {
   fi
 }
 
-# P3: the "next entry" section exists and is not empty.
-# P3: 「次の入口」の節があり、空でない。
+# P3: the "next entry" section exists and is not empty. The routine of a
+# resume is not required there: /wtload runs it (#842).
+# P3: 「次の入口」の節があり、空でない。再開の定型はここに求めない(/wtload が行う。#842)。
 check_p3() {
   local src="${own_state:-/dev/null}"
   if ! has_section "$src" "$sec_next"; then
     fail P3 "状態ファイルに「## ${sec_next}」の節が無い" \
-      "「## ${sec_next}」の節を作り、次のセッションの司令塔が最初にすることを書く"
+      "「## ${sec_next}」の節を作り、このセッションに固有の次の一手を書く(再開の定型は次のセッションの /wtload が行うので書かない)"
   elif ! section_body "$src" "$sec_next" | grep -qvE '^[[:space:]]*(<!--.*-->)?[[:space:]]*$'; then
     fail P3 "「## ${sec_next}」の節が空" \
-      "次のセッションの司令塔が最初にすることを、節の中に 1 行以上書く"
+      "このセッションに固有の次の一手を、節の中に 1 行以上書く(再開の定型は次のセッションの /wtload が行うので書かない)"
   fi
 }
 
