@@ -53,6 +53,9 @@ hl.window_rule({
 })
 
 hl.window_rule({ match = { class = "^(nm-connection-editor)$" }, float = true })
+-- モニターの並びを動かす wdisplays(#848)。class は GTK の application id(meson の project 名)
+-- wdisplays, which moves the monitor layout (#848); its class is the GTK application id (the meson project name)
+hl.window_rule({ match = { class = "^(network.cycles.wdisplays)$" }, float = true, center = true })
 hl.window_rule({ match = { class = "^(vlc)$" }, float = true })
 hl.window_rule({ match = { class = "^(org.kde.polkit-kde-authentication-agent-1)$" }, float = true })
 hl.window_rule({ match = { class = "^(file-roller)$" }, float = true })

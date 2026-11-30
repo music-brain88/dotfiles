@@ -412,3 +412,11 @@ fi
 # sudo プロンプトが出るため対話ターミナルで実行すること / run from an interactive terminal (needs a sudo prompt)
 PATH="/usr/bin:$PATH" hyprpm update
 """
+
+[tasks."hypr:monitor-profiles-test"]
+description = "Run the tests of monitor_profiles.lua, the monitor profile logic (plain lua, never touches hl or the real ~/.local/state)"
+# モニターのプロファイルの純粋なロジック(キー・役割の自動割り当て・書き出しと読み込み・役割の決定)を素の lua で試す。
+# Hyprland の中の Lua と同じ 5.5 で走らせる。ファイルを書くテストは mktemp -d の一時ディレクトリだけを使う(#848, #849)。
+# Exercises the pure monitor-profile logic (keys, automatic roles, writing/reading, role resolution) on plain lua,
+# the same 5.5 that Hyprland embeds. Tests that write files only use a temporary directory from mktemp -d (#848, #849).
+run = "lua .config/hypr/tests/monitor_profiles_test.lua"

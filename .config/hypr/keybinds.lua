@@ -114,6 +114,16 @@ for _, dir in ipairs({ "left", "right", "up", "down" }) do
   hl.bind(mainMod .. " + ALT + " .. dir, hl.dsp.workspace.move({ monitor = dir }))
 end
 
+---- モニターの並び (#848) ----
+-- wdisplays でライブの配置を動かし(wdisplays はファイルを書かない)、保存のキーでいまの組の並びをプロファイルに書く。
+-- 保存の処理は monitors.lua にある。require は押した時点で呼ぶので、hyprland.lua が読む順序は変わらない
+-- (monitors.lua は hyprland.lua が先に読み込み済みで、require はその結果を返すだけ)。
+-- Move the live layout with wdisplays (which writes no file), then write the current set's layout to the profile
+-- with the save key. Saving lives in monitors.lua; require runs at key-press time, so the load order in
+-- hyprland.lua is unchanged (hyprland.lua has already loaded monitors.lua, and require just returns it).
+hl.bind(mainMod .. " + CTRL + M", hl.dsp.exec_cmd("wdisplays"))
+hl.bind(mainMod .. " + CTRL + SHIFT + M", function () require("monitors").save_profile() end)
+
 ---- マウス操作 ----
 -- Super+左ドラッグでウィンドウ移動、Super+右ドラッグでリサイズ
 -- Super + left drag moves a window, Super + right drag resizes it

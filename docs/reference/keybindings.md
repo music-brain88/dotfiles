@@ -291,7 +291,7 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 
 ### Monitor Navigation
 
-ワークスペースの住所は、モニターが何枚でも通し番号で言います。モニターは役割を持ち、27 インチが作業台(ws1〜3)、24 インチが詰め所(ws4〜6)、ノート PC の内蔵画面が予備(ws7〜9)です。27 インチをつないでいないときは内蔵画面が作業台になり、ws1 から始まります。つなぐと ws1〜3 は中のウィンドウごと 27 インチへ移り、外すと内蔵画面へ戻ります。各モニターのバーにはそのモニターの番号が常に出ているので、別のモニターへウィンドウを送るときは、送り先のバーに見えている番号を `Super + Shift + 番号` で押します。割り当ては `.config/hypr/monitors.lua` にあります。
+ワークスペースの住所は、モニターが何枚でも通し番号で言います。モニターは役割を持ちます。作業台は ws1〜3 を、詰め所は ws4〜6 を、予備は ws7〜9 を受け持ちます。役割を決めるのは、つないでいるモニターの組ごとに保存したプロファイルの `role` です。保存の処理は、外部モニターの広い順に作業台と詰め所を振ります。ノート PC の内蔵画面は、外部モニターがあれば予備になり、無ければ作業台になります。保存していない組では、ノート PC は内蔵画面が作業台になり、ws1 から始まります。そのため、外部モニターを抜くと ws1〜3 は中のウィンドウごと内蔵画面へ戻ります。各モニターのバーにはそのモニターの番号が常に出ているので、別のモニターへウィンドウを送るときは、送り先のバーに見えている番号を `Super + Shift + 番号` で押します。割り当ては `.config/hypr/monitors.lua` にあり、プロファイルの保存先と `role` の直し方は [hyprland-config.md の「モニターのプロファイル」](./hyprland-config.md#モニターのプロファイル--monitor-profiles) にあります。
 
 下の表は、番号ではなく向きで動かすキーです。向きはモニターの配置に従います。その向きにモニターが無ければ何も起きません。
 
@@ -300,6 +300,13 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | `Super + Ctrl + ←/→/↑/↓` | Focus the monitor in that direction | その向きのモニターにフォーカスを移す |
 | `Super + Ctrl + Shift + ←/→/↑/↓` | Move the active window to the monitor in that direction | アクティブウィンドウをその向きのモニターへ送る |
 | `Super + Alt + ←/→/↑/↓` | Move the current workspace to the monitor in that direction | 今のワークスペースをその向きのモニターへ移す |
+
+モニターの並びは、次の 2 つのキーで変えます。利用者は `Super + Ctrl + M` で wdisplays を開いてモニターを動かし、`Super + Ctrl + Shift + M` でいまの組の並びをプロファイルに保存します。初めてつなぐ組は、1 回保存するまで自動配置になります。
+
+| Keybind | Description | 説明 |
+|---------|-------------|------|
+| `Super + Ctrl + M` | Open wdisplays to move the live monitor layout | wdisplays を開き、いまのモニターの配置を動かす(ファイルは書かない) |
+| `Super + Ctrl + Shift + M` | Save the current set's layout to the monitor profile | いまつないでいる組の並びをプロファイルに保存し、すぐに当て直す |
 
 ### Window Resize Mode
 
@@ -432,7 +439,8 @@ Neovimのキーバインドは量が多いため、別ドキュメントにま�
 | `.tmux.conf` | Tmux 設定 |
 | `.config/hypr/keybinds.lua` | Hyprland キーバインド定義 |
 | `.config/hypr/hyprland.lua` | Hyprland メイン設定(エントリ。ほかのファイルを `require` で読む) |
-| `.config/hypr/monitors.lua` | Hyprland モニターの配置と、フタに合わせた内蔵画面の有効・無効 |
+| `.config/hypr/monitors.lua` | Hyprland モニターの配置 (プロファイルの適用と保存) と、ワークスペースの役割と、フタに合わせた内蔵画面の有効・無効 |
+| `.config/hypr/monitor_profiles.lua` | モニターのプロファイルの純粋なロジック (組のキー、役割の自動割り当て、ファイルの読み書き) |
 | `.config/hypr/plugins.lua` | Hyprland プラグイン(hyprtasking)の設定。俯瞰のジェスチャーもここ |
 | `.config/hypr/machine.lua` | 機械ごとの機能表。動く壁紙などを機械ごとに有効にする([hyprland-config.md](./hyprland-config.md)) |
 
