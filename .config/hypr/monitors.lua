@@ -390,4 +390,32 @@ function M.save_profile()
   notify(monitor_profiles.summary(entry, monitors), "ok")
 end
 
+-------------------------
+---- 救出 / rescue ----
+-------------------------
+-- 画面が映らなくなったときの脱出口。keybinds.lua の救出のキー(Super + Ctrl + Alt + M)から呼ぶ。
+-- つないでいる全部の出力を既定の配置で有効にしてから、プロファイル・フタ・役割をいつもの順で当て直す。
+-- wdisplays で最後の 1 枚を無効にすると、画面が無いので wdisplays では戻せない。wdisplays が当てた値は
+-- モニターのルールより優先され、wdisplays を閉じても、無効にされた出力はルールを当て直すまで戻らない。
+-- そのため救出のキーは、先に wdisplays を閉じてからこの関数を呼ぶ(順序は keybinds.lua のコメント参照)。
+-- 出力名で宣言したルールは次の設定の読み直しまで残るが、後から宣言したルールが勝つので、
+-- この後に当てるプロファイルの行とフタの処理が優先される。
+-- The way out when the screen goes dark; called from the rescue key in keybinds.lua (Super + Ctrl + Alt + M).
+-- Enables every connected output with the default layout, then re-applies the profile, the lid handling and the
+-- roles in the usual order. Disabling the last monitor in wdisplays leaves no screen to undo it on; the values
+-- wdisplays applied outrank the monitor rules, and a disabled output stays disabled after wdisplays closes until
+-- a rule is applied again. So the rescue key closes wdisplays first and then calls this (see keybinds.lua).
+-- The name-addressed rules stay until the next config reload, but later rules win, so the profile rows and the
+-- lid handling applied right after take precedence.
+function M.rescue()
+  for _, rule in ipairs(monitor_profiles.rescue_rules(read_monitors())) do
+    hl.monitor(rule)
+  end
+  apply_profile()
+  sync_internal_panel()
+  sync_workspace_roles()
+  notify("モニターを救出した: 全部の出力を有効にして、並びを当て直した / Monitors rescued: every output enabled and the layout re-applied", "ok")
+end
+
+
 return M

@@ -494,6 +494,26 @@ test("既定に戻すルールは transform を 0 に戻す / the default rule r
     { output = "desc:" .. WIDE, mode = "preferred", position = "auto", scale = "auto", transform = 0 })
 end)
 
+test("救出のルールは、無効な出力も含めて出力名で有効にする / rescue rules enable every output by name, disabled ones included", function ()
+  local monitors = desk()
+  monitors[1].enabled = false
+  local rules = profiles.rescue_rules(monitors)
+  assert_equal(#rules, #monitors, "出力ごとに 1 つ / one rule per output")
+  for index, rule in ipairs(rules) do
+    assert_equal(rule, {
+      output = monitors[index].name, mode = "preferred", position = "auto", scale = "auto", transform = 0,
+      disabled = false,
+    }, "rule " .. index)
+  end
+end)
+
+test("救出のルールは、名前の無い出力を飛ばす / rescue rules skip an output without a name", function ()
+  local monitors = desk()
+  monitors[1].name = ""
+  assert_equal(#profiles.rescue_rules(monitors), #monitors - 1)
+  assert_equal(#profiles.rescue_rules({}), 0)
+end)
+
 test("transform を省いた行は transform 0 で当てる / a row without transform is applied with transform 0", function ()
   local profiles_table = saved(desk())
   local key = profiles.key(desk())

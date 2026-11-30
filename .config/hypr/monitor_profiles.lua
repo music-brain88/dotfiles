@@ -665,6 +665,24 @@ function M.default_rule(output)
   }
 end
 
+-- 救出のときに当てるルールの一覧。つないでいる全部の出力(無効なものを含む)を、出力名で指して既定の配置で有効にする。
+-- 出力名で指すのは、description が空の出力や、プロファイルに行が無い出力にも届かせるためである。
+-- disabled = false を明示する。hl.monitor は同じ output の既存のルールを写してから更新するので、省くと前の値が残る。
+-- The rules applied on rescue: every connected output (disabled ones included), addressed by name, enabled with
+-- the default layout. Names reach outputs with an empty description or without a profile row. disabled = false is
+-- explicit because hl.monitor copies the same output's existing rule first, so an omitted field keeps its old value.
+function M.rescue_rules(monitors)
+  local rules = {}
+  for _, monitor in ipairs(monitors) do
+    if type(monitor.name) == "string" and monitor.name ~= "" then
+      local rule = M.default_rule(monitor.name)
+      rule.disabled = false
+      rules[#rules + 1] = rule
+    end
+  end
+  return rules
+end
+
 -- 内蔵画面に当てるルール。内蔵画面が無ければ nil。
 -- entry(いま当てているエントリ)に内蔵画面の行があればその行のルール、無ければ出力名に既定の配置を当てるルール。
 -- 同じ output の文字列で宣言し直すとルールが置き換わるので、フタを開けたときに配置と scale が行のとおりに戻る。

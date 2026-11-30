@@ -301,12 +301,13 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | `Super + Ctrl + Shift + ←/→/↑/↓` | Move the active window to the monitor in that direction | アクティブウィンドウをその向きのモニターへ送る |
 | `Super + Alt + ←/→/↑/↓` | Move the current workspace to the monitor in that direction | 今のワークスペースをその向きのモニターへ移す |
 
-モニターの並びは、次の 2 つのキーで変えます。利用者は `Super + Ctrl + M` で wdisplays を開いてモニターを動かし、`Super + Ctrl + Shift + M` でいまの組の並びをプロファイルに保存します。初めてつなぐ組は、1 回保存するまで自動配置になります。
+モニターの並びは、次の 3 つのキーで扱います。利用者は `Super + Ctrl + M` で wdisplays を開いてモニターを動かし、`Super + Ctrl + Shift + M` でいまの組の並びをプロファイルに保存します。画面が映らなくなったときは、`Super + Ctrl + Alt + M` で全部の出力を有効に戻します。初めてつなぐ組は、1 回保存するまで自動配置になります。
 
 | Keybind | Description | 説明 |
 |---------|-------------|------|
 | `Super + Ctrl + M` | Open wdisplays to move the live monitor layout | wdisplays を開き、いまのモニターの配置を動かす(ファイルは書かない) |
 | `Super + Ctrl + Shift + M` | Save the current set's layout to the monitor profile | いまつないでいる組の並びをプロファイルに保存し、すぐに当て直す |
+| `Super + Ctrl + Alt + M` | Rescue: close wdisplays, enable every output and re-apply the layout | 救出: wdisplays を閉じ、全部の出力を有効にして並びを当て直す(画面が映らないときに見えないまま押す) |
 
 ### Window Resize Mode
 
