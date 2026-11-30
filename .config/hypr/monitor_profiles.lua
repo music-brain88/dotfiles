@@ -665,6 +665,31 @@ function M.default_rule(output)
   }
 end
 
+-- 本物の出力か。名前が無いものと、Hyprland がモニターが 1 枚も無いときに置く予備の出力(FALLBACK)は数えない。
+-- Whether this is a real output: unnamed ones and FALLBACK, the placeholder Hyprland keeps when no monitor is
+-- left, do not count.
+M.FALLBACK_NAME = "FALLBACK"
+function M.is_real_output(monitor)
+  return type(monitor.name) == "string" and monitor.name ~= "" and monitor.name ~= M.FALLBACK_NAME
+end
+
+-- 画面が真っ暗か: 本物の出力がつながっているのに、有効なものが 1 枚も無い。
+-- 出力が 1 つもつながっていないとき(全部抜いた)は真っ暗とは数えない。有効にできる相手が無いからである。
+-- Whether the screen is dark: real outputs are connected, yet none is enabled. No connected output at all
+-- (everything unplugged) does not count, as there is nothing to enable.
+function M.is_dark(monitors)
+  local connected = 0
+  for _, monitor in ipairs(monitors) do
+    if M.is_real_output(monitor) then
+      if monitor.enabled then
+        return false
+      end
+      connected = connected + 1
+    end
+  end
+  return connected > 0
+end
+
 -- 救出のときに当てるルールの一覧。つないでいる全部の出力(無効なものを含む)を、出力名で指して既定の配置で有効にする。
 -- 出力名で指すのは、description が空の出力や、プロファイルに行が無い出力にも届かせるためである。
 -- disabled = false を明示する。hl.monitor は同じ output の既存のルールを写してから更新するので、省くと前の値が残る。
@@ -674,7 +699,7 @@ end
 function M.rescue_rules(monitors)
   local rules = {}
   for _, monitor in ipairs(monitors) do
-    if type(monitor.name) == "string" and monitor.name ~= "" then
+    if M.is_real_output(monitor) then
       local rule = M.default_rule(monitor.name)
       rule.disabled = false
       rules[#rules + 1] = rule

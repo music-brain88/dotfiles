@@ -123,16 +123,15 @@ end
 -- hyprland.lua is unchanged (hyprland.lua has already loaded monitors.lua, and require just returns it).
 hl.bind(mainMod .. " + CTRL + M", hl.dsp.exec_cmd("wdisplays"))
 hl.bind(mainMod .. " + CTRL + SHIFT + M", function () require("monitors").save_profile() end)
--- 救出のキー。画面が映らなくなったとき(wdisplays で最後の 1 枚を無効にした、など)に、見えないまま押す。
--- wdisplays を閉じ(wdisplays が当てた値はルールより優先されるため)、閉じ終わるのを少し待ってから、
--- monitors.lua の救出の処理を呼ぶ。順序をシェルの 1 行で固定するので、タイマーには頼らない。
--- ロック画面でも押せるように locked を付ける。
--- The rescue key, pressed blind when the screen goes dark (e.g. the last monitor was disabled in wdisplays).
--- It closes wdisplays (whose values outrank the rules), waits a moment for it to exit, then calls the rescue in
--- monitors.lua. One shell line fixes the order, so no timer is involved. locked keeps it usable on the lock screen.
-hl.bind(mainMod .. " + CTRL + ALT + M",
-  hl.dsp.exec_cmd([[pkill -x wdisplays; sleep 0.5; hyprctl eval 'require("monitors").rescue()']]),
-  { locked = true })
+-- 救出のキー。画面が映らなくなったときに、見えないまま押す。wdisplays を閉じ、全部の出力を有効にして、
+-- 並びを当て直す(処理と順序は monitors.lua の「救出」の節)。ロック画面でも押せるように locked を付ける。
+-- 最後の 1 枚を無効にしたときは monitors.lua が自動で救出するので、このキーは、映っているはずなのに
+-- 真っ暗なとき(映らないモードを選んだ、など)のためにある。
+-- The rescue key, pressed blind when the screen goes dark: closes wdisplays, enables every output and re-applies
+-- the layout (see the rescue section in monitors.lua). locked keeps it usable on the lock screen. Disabling the
+-- last monitor is rescued automatically by monitors.lua, so this key is for a screen that should be on but is
+-- dark (an unsupported mode, say).
+hl.bind(mainMod .. " + CTRL + ALT + M", function () require("monitors").request_rescue() end, { locked = true })
 
 ---- マウス操作 ----
 -- Super+左ドラッグでウィンドウ移動、Super+右ドラッグでリサイズ

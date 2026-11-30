@@ -510,8 +510,26 @@ end)
 test("救出のルールは、名前の無い出力を飛ばす / rescue rules skip an output without a name", function ()
   local monitors = desk()
   monitors[1].name = ""
-  assert_equal(#profiles.rescue_rules(monitors), #monitors - 1)
+  monitors[2].name = "FALLBACK"
+  assert_equal(#profiles.rescue_rules(monitors), #monitors - 2)
   assert_equal(#profiles.rescue_rules({}), 0)
+end)
+
+test("つながっているのに 1 枚も有効でなければ真っ暗 / connected outputs with none enabled are dark", function ()
+  local monitors = desk()
+  assert_equal(profiles.is_dark(monitors), false, "全部有効 / all enabled")
+  for _, m in ipairs(monitors) do m.enabled = false end
+  assert_equal(profiles.is_dark(monitors), true, "全部無効 / all disabled")
+  monitors[#monitors].enabled = true
+  assert_equal(profiles.is_dark(monitors), false, "1 枚でも有効 / one enabled")
+end)
+
+test("出力が 1 つも無いときと、予備の出力だけのときは真っ暗と数えない / no output, or only the fallback, is not dark", function ()
+  assert_equal(profiles.is_dark({}), false)
+  local fallback = monitor("FALLBACK", "", 1920, 1080, 0, 0, 1)
+  assert_equal(profiles.is_dark({ fallback }), false, "予備だけ / fallback only")
+  local real = monitor("DP-9", "Example Corp EX-2700 #SERIAL9", 2560, 1440, 0, 0, 1, { enabled = false })
+  assert_equal(profiles.is_dark({ fallback, real }), true, "予備が有効でも、本物が無効なら真っ暗 / dark despite an enabled fallback")
 end)
 
 test("transform を省いた行は transform 0 で当てる / a row without transform is applied with transform 0", function ()

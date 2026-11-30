@@ -336,6 +336,9 @@ hl.on("monitor.removed", function (monitor)
   apply_profile(removed)
   sync_internal_panel(nil, removed)
   sync_workspace_roles()
+  -- 出力がつながったまま 1 枚も映らなくなったら、自動で救出する(下の「救出」の節)。
+  -- If outputs stay connected but none is shown any more, rescue automatically (see the rescue section below).
+  M.schedule_dark_check()
 end)
 
 -- 設定を読み直すと上の既定のルールで内蔵画面が有効に戻るので、フタが閉じていればここで無効にし直す。
@@ -397,16 +400,56 @@ end
 -- つないでいる全部の出力を既定の配置で有効にしてから、プロファイル・フタ・役割をいつもの順で当て直す。
 -- wdisplays で最後の 1 枚を無効にすると、画面が無いので wdisplays では戻せない。wdisplays が当てた値は
 -- モニターのルールより優先され、wdisplays を閉じても、無効にされた出力はルールを当て直すまで戻らない。
--- そのため救出のキーは、先に wdisplays を閉じてからこの関数を呼ぶ(順序は keybinds.lua のコメント参照)。
+-- そのため救出は、先に wdisplays を閉じてからこの関数を呼ぶ(下の RESCUE_COMMAND)。
 -- 出力名で宣言したルールは次の設定の読み直しまで残るが、後から宣言したルールが勝つので、
 -- この後に当てるプロファイルの行とフタの処理が優先される。
 -- The way out when the screen goes dark; called from the rescue key in keybinds.lua (Super + Ctrl + Alt + M).
 -- Enables every connected output with the default layout, then re-applies the profile, the lid handling and the
 -- roles in the usual order. Disabling the last monitor in wdisplays leaves no screen to undo it on; the values
 -- wdisplays applied outrank the monitor rules, and a disabled output stays disabled after wdisplays closes until
--- a rule is applied again. So the rescue key closes wdisplays first and then calls this (see keybinds.lua).
+-- a rule is applied again. So a rescue closes wdisplays first and then calls this (RESCUE_COMMAND below).
 -- The name-addressed rules stay until the next config reload, but later rules win, so the profile rows and the
 -- lid handling applied right after take precedence.
+-- 救出を、wdisplays を閉じてから呼ぶシェルの 1 行。順序をシェルで固定するので、タイマーには頼らない。
+-- wdisplays が当てた値はモニターのルールより優先されるので、先に閉じ、閉じ終わるのを少し待つ。
+-- The shell line that closes wdisplays and then calls the rescue. The shell fixes the order, so no timer is
+-- involved. wdisplays' values outrank the monitor rules, so it is closed first and given a moment to exit.
+local RESCUE_COMMAND = [[pkill -x wdisplays; sleep 0.5; hyprctl eval 'require("monitors").rescue()']]
+
+-- 出力が消えた少し後に、真っ暗かを数え直すシェルの 1 行。monitor.removed の時点では、
+-- 抜かれたのか無効にされたのかを見分けられないので、一覧が落ち着くのを待ってから数える。
+-- The shell line that re-counts a moment after an output went away. At monitor.removed an unplugged output and
+-- a disabled one look the same, so the count waits for the list to settle.
+local DARK_CHECK_COMMAND = [[sleep 0.5; hyprctl eval 'require("monitors").rescue_if_dark()']]
+
+local function run(command)
+  local ok, reason = pcall(function () hl.dispatch(hl.dsp.exec_cmd(command)) end)
+  if not ok then
+    notify("救出のコマンドを実行できない / Cannot run the rescue command: " .. tostring(reason), "error", 15000)
+  end
+end
+
+-- 救出を頼む。keybinds.lua の救出のキーと、下の rescue_if_dark から呼ぶ。
+-- Requests a rescue; called from the rescue key in keybinds.lua and from rescue_if_dark below.
+-- monitor.removed のたびに、少し後の数え直しを仕掛ける / schedules the re-count after every monitor.removed
+function M.schedule_dark_check()
+  run(DARK_CHECK_COMMAND)
+end
+
+function M.request_rescue()
+  run(RESCUE_COMMAND)
+end
+
+-- 真っ暗(出力がつながっているのに、有効なものが 1 枚も無い)なら救出を頼む。最後の 1 枚は無効にできない、
+-- という形になる。外部モニターを全部抜いたノート PC では、フタの処理が内蔵画面を有効に戻すので、真っ暗にはならない。
+-- Requests a rescue when the screen is dark (outputs connected, none enabled): in effect the last monitor cannot
+-- be disabled. A laptop whose externals were all unplugged is not dark, since the lid handling re-enables the panel.
+function M.rescue_if_dark()
+  if monitor_profiles.is_dark(read_monitors()) then
+    M.request_rescue()
+  end
+end
+
 function M.rescue()
   for _, rule in ipairs(monitor_profiles.rescue_rules(read_monitors())) do
     hl.monitor(rule)
