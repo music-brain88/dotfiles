@@ -101,8 +101,21 @@ if "--head" in args:
 print(json.dumps(prs))
 '''
 
+# atuin info prints the shape of atuin 18.24.8: the config is quoted, the database is not.
+# atuin info は atuin 18.24.8 の形で出す(設定は二重引用符で囲み、DB は囲まない)。
 FAKE_ATUIN = """#!/usr/bin/env bash
 echo "atuin $*" >>"$FAKE_LOG"
+if [ "${1:-}" = info ]; then
+  db="${FAKE_ATUIN_INFO_DB:-$HOME/.atuin/data/history.db}"
+  case "${FAKE_ATUIN_INFO:-ok}" in
+    ok) printf 'Config files:\\nclient config: "%s"\\nclient db path: %s\\n\\nEnv Vars:\\nATUIN_HOME = None\\n' \\
+          "$HOME/.config/atuin/config.toml" "$db"; exit 0 ;;
+    quoted) printf 'client db path: "%s"\\n' "$db"; exit 0 ;;
+    noline) printf 'Config files:\\n'; exit 0 ;;
+    fail) echo "Error: could not load client settings" >&2; exit 1 ;;
+    hang) exec sleep 30 ;;
+  esac
+fi
 case "${FAKE_ATUIN_SYNC:-ok}" in
   ok) exit 0 ;;
   fail) echo "Error: failed to sync: connection refused" >&2; exit 1 ;;
@@ -1025,6 +1038,147 @@ class DegradeTest(Base):
 
 # ---------------------------------------------------------------------------
 # What the script may change / スクリプトが変えてよいもの
+# ---------------------------------------------------------------------------
+# Where history.db is (#851) / 履歴の DB の置き場
+# ---------------------------------------------------------------------------
+class DbPlaceTest(Base):
+  """ATUIN_DB_PATH -> db_path -> atuin info -> the known defaults
+
+  ATUIN_DB_PATH → db_path → atuin info → 既知の既定 の順に求める。
+  """
+
+  NEW = os.path.join(".atuin", "data", "history.db")           # atuin 18.24
+  OLD = os.path.join(".local", "share", "atuin", "history.db")  # older atuin / 古い atuin
+
+  def setUp(self):
+    super().setUp()
+    self.fx.state()
+
+  def move_db(self, *parts):
+    """Move the fixture's database under HOME / fixture の DB を HOME の下に動かす"""
+    path = os.path.join(self.fx.home, *parts)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.replace(self.fx.db, path)
+    return path
+
+  def broken_db(self, *parts):
+    """A database whose table lacks the columns / 列が足りない DB(選ばれたら注意が出る)"""
+    path = os.path.join(self.fx.home, *parts)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("create table history (id text)")
+    con.commit()
+    con.close()
+
+  def assert_read(self, out):
+    self.assertFalse([n for n in self.notes(out) if "履歴の DB" in n], out)
+    self.assertIn("留守のあいだの出来事なし", out)
+
+  def atuin_calls(self):
+    return [c for c in self.fx.calls() if c.startswith("atuin")]
+
+  def test_info_answer_is_used(self):
+    """No ATUIN_DB_PATH, no db_path: the "client db path" line of atuin info wins"""
+    path = os.path.join(self.fx.tmp, "elsewhere", "history.db")
+    os.makedirs(os.path.dirname(path))
+    os.replace(self.fx.db, path)
+    self.broken_db(self.NEW)  # a default is not used when atuin info answers / 既定は使わない
+    for mode in ("ok", "quoted"):
+      with self.subTest(mode=mode):
+        out = self.run_ok("--no-rename", ATUIN_DB_PATH=None, FAKE_ATUIN_INFO=mode,
+                          FAKE_ATUIN_INFO_DB=path)
+        self.assert_read(out)
+    calls = self.atuin_calls()
+    self.assertEqual(calls[:2], ["atuin sync", "atuin info"], calls)
+
+  def test_info_is_not_run_when_the_place_is_set(self):
+    """ATUIN_DB_PATH or db_path decides it without running atuin info"""
+    out = self.run_ok("--no-rename")
+    self.assert_read(out)
+    path = self.move_db("db", "history.db")
+    config = os.path.join(self.fx.home, ".config", "atuin")
+    os.makedirs(config)
+    with open(os.path.join(config, "config.toml"), "w") as f:
+      f.write(f'db_path = "{path}"\n')
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None)
+    self.assert_read(out)
+    self.assertEqual(self.atuin_calls(), ["atuin sync", "atuin sync"])
+
+  def test_info_answer_without_the_file(self):
+    """atuin info is believed: the defaults are not tried / atuin info の答えを信じる"""
+    self.move_db(self.NEW)
+    path = os.path.join(self.fx.home, "gone", "history.db")
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None, FAKE_ATUIN_INFO_DB=path)
+    self.assertIn("注意: atuin の履歴の DB を見つけられない(探した置き場: ~/gone/history.db。"
+                  "atuin info の答え)。留守のあいだの出来事を出さず", out)
+
+  def test_info_fails_or_hangs_then_the_defaults(self):
+    """atuin info fails, times out or has no line: the known defaults in order"""
+    self.move_db(self.NEW)
+    self.broken_db(self.OLD)  # the new default comes before the old one / 新しい既定が先
+    for env in ({"FAKE_ATUIN_INFO": "fail"}, {"FAKE_ATUIN_INFO": "noline"},
+                {"FAKE_ATUIN_INFO": "hang", "WTLOAD_INFO_TIMEOUT": "1"}):
+      with self.subTest(**env):
+        self.assert_read(self.run_ok("--no-rename", ATUIN_DB_PATH=None, **env))
+
+  def test_old_default_place(self):
+    """$XDG_DATA_HOME/atuin, where older atuin kept it / 古い atuin の置き場"""
+    self.move_db(self.OLD)
+    self.assert_read(self.run_ok("--no-rename", ATUIN_DB_PATH=None, FAKE_ATUIN_INFO="fail"))
+
+  def test_atuin_home(self):
+    """$ATUIN_HOME/data comes first among the defaults / ATUIN_HOME が既定の先頭"""
+    home = os.path.join(self.fx.tmp, "atuin-home")
+    path = os.path.join(home, "data", "history.db")
+    os.makedirs(os.path.dirname(path))
+    os.replace(self.fx.db, path)
+    self.broken_db(self.NEW)
+    self.assert_read(self.run_ok("--no-rename", ATUIN_DB_PATH=None, ATUIN_HOME=home,
+                                 FAKE_ATUIN_INFO="fail"))
+
+  def test_nowhere(self):
+    """The note names every place, with ~ for the home / 探した置き場を ~ で縮めて出す"""
+    os.remove(self.fx.db)
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None, FAKE_ATUIN_INFO="fail")
+    self.assertIn("注意: atuin の履歴の DB を見つけられない(探した置き場: "
+                  "~/.atuin/data/history.db・~/.local/share/atuin/history.db。"
+                  "atuin info が失敗した(Error: could not load client settings)ので、"
+                  "既知の既定を探した)。留守のあいだの出来事を出さず、現物の突き合わせだけを出す", out)
+    self.assertNotIn(self.fx.home, out)
+
+  def test_set_place_without_the_file(self):
+    """A missing ATUIN_DB_PATH is named with its source / ATUIN_DB_PATH の置き場が無い"""
+    os.remove(self.fx.db)
+    out = self.run_ok("--no-rename")
+    self.assertIn(f"注意: atuin の履歴の DB を見つけられない(探した置き場: {self.fx.db}。"
+                  "ATUIN_DB_PATH の値)", out)
+    self.assertNotIn("atuin info", self.atuin_calls())
+
+  def test_no_atuin_does_not_run_info(self):
+    """Without atuin the old note stays and atuin info is not run / atuin が無いときは呼ばない"""
+    os.remove(self.fx.db)
+    out = self.run_ok("--no-rename", ATUIN_DB_PATH=None,
+                      WTLOAD_ATUIN=os.path.join(self.fx.tmp, "missing", "atuin"))
+    self.assertIn("注意: atuin が無い。留守のあいだの出来事を出さず、現物の突き合わせだけを出す", out)
+    self.assertEqual(self.atuin_calls(), [])
+
+  def test_info_db_path_unit(self):
+    """Parsing of atuin info: both quote styles, ANSI colours / 引用符と色の有無を受ける"""
+    fake = os.path.join(self.fx.bin, "atuin")
+    env = {"FAKE_LOG": self.fx.log, "HOME": self.fx.home, "FAKE_ATUIN_INFO_DB": "~/x/history.db"}
+    old = dict(os.environ)
+    try:
+      os.environ.update(env)
+      for mode in ("ok", "quoted"):
+        os.environ["FAKE_ATUIN_INFO"] = mode
+        self.assertEqual(wtload.info_db_path(fake), (os.path.join(self.fx.home, "x", "history.db"), None))
+    finally:
+      os.environ.clear()
+      os.environ.update(old)
+    self.assertEqual(wtload.INFO_DB_LINE.match(
+      wtload.ANSI.sub("", "\x1b[1mclient db path\x1b[0m: /a/b.db")).group(1), "/a/b.db")
+
+
 # ---------------------------------------------------------------------------
 class SideEffectTest(Base):
   def test_only_the_name_and_atuin_sync_change(self):
