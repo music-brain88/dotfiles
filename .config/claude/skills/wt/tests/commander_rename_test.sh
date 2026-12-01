@@ -178,5 +178,132 @@ run_case "--base needs no herdr" 0 "commander-proj" "" --base
 reset_env
 COMMANDER_RENAME_HERDR="$root/missing-herdr" run_case "no herdr command" 2 "" "herdr is not found"
 
+# ---------------------------------------------------------------------------
+# Names herdr accepts (#857) / herdr が受け付ける名前(#857)
+# herdr takes only names that start with a lowercase letter, consist of
+# lowercase letters, digits, '-' and '_', and are 1 to 32 characters long.
+# herdr が受け付ける名前は、先頭が英小文字で、英小文字・数字・「-」・「_」だけ
+# から成る 1〜32 文字である。
+# ---------------------------------------------------------------------------
+# repo_named <directory name>: make a git repository of that name and print its path
+# その名前の git リポジトリを作り、パスを出す
+repo_named() {
+  mkdir -p "$root/named/$1"
+  git -C "$root/named/$1" init -q
+  printf '%s\n' "$root/named/$1"
+}
+
+# The pattern of the names herdr accepts / herdr が受け付ける名前の形
+herdr_ok() {
+  [[ "$1" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]
+}
+
+# base_case <directory name> <expected base>
+base_case() {
+  reset_env
+  CASE_DIR="$(repo_named "$1")"
+  run_case "base of '$1'" 0 "$2" "" --base
+  report "base of '$1' is a name herdr accepts" "$(herdr_ok "$2" && echo 1 || echo 0)" "base: $2"
+}
+
+base_case 'My-Repo' 'commander-my-repo'
+base_case 'foo.nvim' 'commander-foo-nvim'
+base_case '.github' 'commander-github'
+base_case 'snake_case_1' 'commander-snake_case_1'
+base_case 'a b' 'commander-a-b'
+base_case '日本語' 'commander-repo'
+# 19 characters is the longest <repo> that is kept as it is.
+# 19 文字が、そのまま使う <repo> のいちばん長い長さである。
+base_case 'abcdefghij-12345678' 'commander-abcdefghij-12345678'
+
+# A longer name is cut and gets 4 hex digits of the checksum of the original
+# name. Two long names that share their head get different bases.
+# それより長い名前は切って、元の名前のチェックサムの 16 進 4 桁を付ける。頭が同じ
+# 長い名前の 2 つは、別の base になる。
+long_base() {
+  (cd "$(repo_named "$1")" && "$BASH" "$rename" --base)
+}
+long_a="$(long_base 'terraform-aws-modules-foo')"
+long_b="$(long_base 'terraform-aws-modules-bar')"
+long_upper="$(long_base 'Terraform-AWS-Modules-Foo')"
+report "a long name is cut to head + checksum" \
+  "$([[ "$long_a" =~ ^commander-terraform-aws-[0-9a-f]{4}$ ]] && echo 1 || echo 0)" "base: $long_a"
+report "long names that share their head differ" "$([ "$long_a" != "$long_b" ] && echo 1 || echo 0)" \
+  "a: $long_a" "b: $long_b"
+report "the checksum is of the original name" "$([ "$long_a" != "$long_upper" ] && echo 1 || echo 0)" \
+  "lower: $long_a" "upper: $long_upper"
+report "the same long name gives the same base" \
+  "$([ "$long_a" = "$(long_base 'terraform-aws-modules-foo')" ] && echo 1 || echo 0)" "base: $long_a"
+for name in "$long_a" "$long_b" "$long_a-20"; do
+  report "a long base leaves room for -20 ($name)" "$(herdr_ok "$name" && echo 1 || echo 0)" "length: ${#name}"
+done
+
+reset_env
+CASE_DIR="$(repo_named 'My-Repo')"
+run_case "a repository with upper-case letters is named" 0 "commander-my-repo" ""
+report "the rename uses the lower-case name" \
+  "$([ "$(renames)" = 'agent rename w1:p1 commander-my-repo' ] && echo 1 || echo 0)" "renames: $(renames | tr '\n' '|')"
+
+# A name given by hand before #857 is kept. / #857 より前に手で付けた名前はそのまま使う。
+reset_env
+CASE_DIR="$(repo_named 'My-Repo')"
+export FAKE_CURRENT='commander-my-repo'
+run_case "keeps a lower-case name given by hand" 0 "commander-my-repo" ""
+
+# A name of 20 to 22 lower-case characters gave a base herdr accepted before
+# #857. A pane that still has it keeps it; a pane without a name gets the cut one.
+# 英小文字 20〜22 文字の名前は、#857 より前に herdr が受け付ける base になっていた。
+# その名前をまだ持つ pane はそのまま使い、名前の無い pane には切った名前を付ける。
+for old_repo in 'abcdefghij-123456789' 'abcdefghij-12345678901'; do
+  reset_env
+  CASE_DIR="$(repo_named "$old_repo")"
+  export FAKE_CURRENT="commander-$old_repo"
+  run_case "keeps the uncut name of before #857 (${#old_repo} characters)" 0 "commander-$old_repo" ""
+  report "no rename when the uncut name is kept (${#old_repo} characters)" "$([ -z "$(renames)" ] && echo 1 || echo 0)" \
+    "renames: $(renames | tr '\n' '|')"
+done
+
+# commander-<20 characters>-2 is 32 characters long, so it was accepted too.
+# commander-<20 文字>-2 は 32 文字で、これも受け付けられていた。
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-123456789')"
+export FAKE_CURRENT='commander-abcdefghij-123456789-2'
+run_case "keeps the uncut name with a number" 0 "commander-abcdefghij-123456789-2" ""
+
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-12345678901')"
+new_name="$(cd "$CASE_DIR" && "$BASH" "$rename")"
+report "a pane without a name gets the cut name" \
+  "$([[ "$new_name" =~ ^commander-abcdefghij-123-[0-9a-f]{4}$ ]] && echo 1 || echo 0)" "name: $new_name"
+
+# The uncut name of 23 characters or more was never a name herdr accepted.
+# 23 文字以上の切る前の名前は、herdr が受け付けたことのない名前である。
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-123456789012')"
+export FAKE_CURRENT='commander-abcdefghij-123456789012'
+new_name="$(cd "$CASE_DIR" && "$BASH" "$rename")"
+report "an uncut name over 32 characters is not kept" \
+  "$([[ "$new_name" =~ ^commander-abcdefghij-123-[0-9a-f]{4}$ ]] && echo 1 || echo 0)" "name: $new_name"
+
+reset_env
+run_case "--suffix rejects upper-case letters" 64 "" "--suffix must be lowercase" --suffix Dpp
+
+reset_env
+run_case "--suffix rejects a dot" 64 "" "--suffix must be lowercase" --suffix a.b
+
+# commander-proj-<14 characters>-20 is 32 characters long; one more does not fit.
+# commander-proj-<14 文字>-20 が 32 文字で、1 文字増やすと収まらない。
+reset_env
+run_case "--suffix of the longest length fits" 0 "commander-proj-abcdefghijklmn" "" --suffix abcdefghijklmn
+report "the longest --suffix leaves room for -20" "$(herdr_ok 'commander-proj-abcdefghijklmn-20' && echo 1 || echo 0)" ""
+
+reset_env
+run_case "--suffix too long is refused" 64 "" "at most 14 characters" --suffix abcdefghijklmno
+report "no rename when --suffix is too long" "$([ -z "$(renames)" ] && echo 1 || echo 0)" "renames: $(renames | tr '\n' '|')"
+
+reset_env
+CASE_DIR="$(repo_named 'terraform-aws-modules-foo')"
+run_case "--suffix has no room after a long base" 64 "" "leaves no room" --suffix x
+
 echo "passed: $pass, failed: $failed"
 [ "$failed" -eq 0 ]
