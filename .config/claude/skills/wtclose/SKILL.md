@@ -146,7 +146,7 @@ bash ${CLAUDE_SKILL_DIR}/close_gate.sh --check --session ${CLAUDE_SESSION_ID}
 
 ## 状態ファイルの書式
 
-置き場は記憶のディレクトリ(`--where` の `memory_dir`)で、名前は `state_commander-<project>.md` である。`<project>` は `close_gate.sh --where project` が出す名前である。司令塔が `/wt` の手順 3 でサフィックス付きの名前(例: `commander-<repo名>-2`)を名乗っていても、同じ 1 枚に書く(#842 の 2 つ目のコメントの 1)。同じプロジェクトで別の司令塔が同時に動いていると上書きしうることは、`/wtload` が「別の司令塔が動いている」の注意で知らせる。検問は、ファイル名ではなく frontmatter の `session_id` で自分の状態ファイルを見分ける。これまでの決まりで書かれたサフィックス付きの状態ファイル(`state_commander-<project>-2.md` など)は、`/wtload` が `as_of` の新しいほうだけを読み、14 日を過ぎると検問が「古い状態ファイル」として出す。
+置き場は記憶のディレクトリ(`--where` の `memory_dir`)で、名前は `state_commander-<project>.md` である。`<project>` は `close_gate.sh --where project` が出す名前である。司令塔は、状態ファイルの名前を `<project>` の綴りのまま書く。司令塔の herdr の名前は、`commander_rename.sh` がリポジトリの名前を小文字に直したり縮めたりして作るので、`<project>` と綴りが違うことがある(例: `<project>` が `My-Repo` のとき、司令塔の名前は `commander-my-repo` で、状態ファイルは `state_commander-My-Repo.md` である)。司令塔の名前に合わせて書いた状態ファイルは、検問も `/wtload` も見つけない(#857)。司令塔が `/wt` の手順 3 でサフィックス付きの名前(例: `commander-<repo名>-2`)を名乗っていても、同じ 1 枚に書く(#842 の 2 つ目のコメントの 1)。同じプロジェクトで別の司令塔が同時に動いていると上書きしうることは、`/wtload` が「別の司令塔が動いている」の注意で知らせる。検問は、ファイル名ではなく frontmatter の `session_id` で自分の状態ファイルを見分ける。これまでの決まりで書かれたサフィックス付きの状態ファイル(`state_commander-<project>-2.md` など)は、`/wtload` が `as_of` の新しいほうだけを読み、14 日を過ぎると検問が「古い状態ファイル」として出す。
 
 ```markdown
 ---

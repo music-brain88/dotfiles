@@ -58,6 +58,9 @@ bash ~/.claude/skills/wt/commander_rename.sh
 - **MUST**: 名前の付け直しは、このスクリプトで行う。司令塔は `herdr agent rename` を手で打たない。規則を変えるときは、スクリプトとこの説明を一緒に直す(`/wtload` は、このスクリプトの実行を前の司令塔のセッションの目印にも使う。コマンドの字面は `wtload` のテストが守る)
 - **MUST**: `$HERDR_PANE_ID` は herdr が各ペインのシェルに注入する環境変数で、司令塔自身の pane を自己識別する(実機確認済み)
 - **MUST**: スクリプトは、名前の元を `commander-<repo名>`(`git rev-parse --show-toplevel` の basename)にする。複数リポジトリで司令塔が並行稼働しても衝突しない
+- **MUST**: スクリプトは、`<repo名>` を herdr が受け付ける形に直してから使う(#857)。herdr が受け付ける名前は、先頭が英小文字で、英小文字・数字・`-`・`_` だけから成る 1〜32 文字である。スクリプトは英大文字を小文字にし、herdr が断るほかの字を `-` に置き換え、両端の `-` を落とす(例: `My-Repo` → `commander-my-repo`、`foo.nvim` → `commander-foo-nvim`)。この文書の `commander-<repo名>` は、どれもこの直した後の名前を指す
+- **MUST**: `<repo名>` は 19 文字までである(`commander-<repo名>-20` が 32 文字に収まる長さ)。直した後の名前がそれより長いとき、スクリプトは 14 文字で切り、`-` と、元の basename のチェックサムの 16 進 4 桁を付ける(例: `terraform-aws-modules-foo` → `commander-terraform-aws-` + 4 桁)。頭が同じ長い名前のリポジトリ同士が、同じ名前にならないためである。司令塔は名前を自分で組み立てず、スクリプトの出力(名前の元だけが要るときは `--base`)を使う
+- **MUST**: `--suffix <語>` の語に使える字は、英小文字・数字・`_`・`-` だけである。`commander-<repo名>-<語>-20` が 32 文字に収まらない語は、スクリプトが終了コード 64 で断り、付けられる文字数を stderr に出す
 - **MUST**: 司令塔は、`/wt` を始めるたびにスクリプトを呼ぶ。スクリプトは、自分の pane が既に `commander-<repo名>` か `commander-<repo名>-` で始まる名前を持っていれば、付け直さずにその名前を出す。前のセッションの worker が、その名前あてに push を送ってくることがあるためである。同じセッションで `/wtload` と `/wt` の両方が呼んでも、名前は変わらない
 - **MUST**: 自分の pane がまだ名前を持っていなければ、スクリプトは `commander-<repo名>`、`commander-<repo名>-2`、`-3`…の順に `herdr agent rename "$HERDR_PANE_ID" <名前>` を試し、`agent_name_taken` で断られなかった最初の名前を採る。rename は herdr デーモン再起動・セッション終了を跨いで pane に名前が残るため、過去セッションの pane が同名を保持していることがある(実例3件: #427)。`agent_name_taken` 以外の失敗では、スクリプトは次の候補を試さずに終了コード 1 で止まる
 - **MAY**: 同一リポジトリで複数司令塔が同時稼働している場合、どの司令塔か人間が識別しやすいように、タスク由来の意味サフィックスを `--suffix <語>` で付けてよい(例: `--suffix dpp` で `commander-dotfiles-dpp`。取られていれば `commander-dotfiles-dpp-2`…)。要件はユニークであることのみ
