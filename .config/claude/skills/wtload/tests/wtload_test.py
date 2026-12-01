@@ -940,6 +940,20 @@ class AbsenceTest(Base):
     self.assertIn("留守のあいだ = 前のセッションの最後", out)
     self.assertIn("前のセッションの最後より後に 1 コマンド", out)
 
+  def test_block_with_a_row_that_does_not_say_uses_its_last_marker(self):
+    """Old and new rows mixed: a typed row the cut missed may start another repository's work"""
+    self._moved_between()
+    self._own(AS_OF - HOUR, "claude", by="user")
+    self._own(AS_OF + HOUR // 2, self.RENAME, by=None)
+    self._own(AS_OF + HOUR + 60, "claude", by=None, cwd="/src/other")
+    self._own(AS_OF + 2 * HOUR, "cargo build", by=None, cwd="/src/other")
+    self._own(AS_OF + 3 * HOUR, "claude", by="user")
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
   def test_own_session_without_a_running_row_is_left_out(self):
     self._moved_between()
     self._own(AS_OF - HOUR, self.RENAME)

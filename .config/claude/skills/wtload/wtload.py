@@ -951,6 +951,10 @@ def earlier_in_session(history, current, base, main_root):
     (a Claude Code of another repository) is never taken.
   - When no row says who ran it (an older atuin), the time of the last marker
     is used: the commander was surely there then.
+  - When the block that is taken holds a row that does not say who ran it (old
+    and new rows mixed), that row may be a typed row the cut missed, and the
+    rows after it may be another repository's. The time of the last marker in
+    the block is used then, too.
   ATUIN_SESSION はシェルのもので、司令塔のものではない。同じシェルから起動し直した
   Claude Code は、同じ ATUIN_SESSION を持つ(#859)。その中のセッションは、利用者が
   手で打った行で見分ける。Claude Code が動いているあいだはシェルを Claude Code が
@@ -963,6 +967,9 @@ def earlier_in_session(history, current, base, main_root):
     かたまり(別のリポジトリの Claude Code)は採らない。
   - だれが実行したかがどの行からも分からないとき(古い atuin)は、最後の目印の時刻を
     使う。その時刻には、司令塔が確かに居た。
+  - 採るかたまりに、だれが実行したかが分からない行が混ざっているとき(古い行と新しい
+    行の混在)は、その行が区切りそこねた手打ちの行で、その後ろが別のリポジトリの行で
+    ありうる。このときも、かたまりの中の最後の目印の時刻を使う。
   """
   rows = history.session_rows(current)
   if not rows:
@@ -988,9 +995,11 @@ def earlier_in_session(history, current, base, main_root):
     if any(marked(r) for r in block):
       break
     block = []
-  if any(marked(r) for r in block):
-    return block[0][0], block[0][4]
-  return None
+  last_marker = next((r for r in block if marked(r)), None)
+  if last_marker is None:
+    return None
+  end = last_marker if any(r[5] is None for r in block) else block[0]
+  return end[0], end[4]
 
 
 def previous_session(history, base, main_root):
