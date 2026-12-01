@@ -220,11 +220,15 @@ class Fixture:
       self.commit(path, commit_at)
     return path
 
-  def row(self, at, command, cwd, code=0, session="session-worker", host="here:me"):
+  def row(self, at, command, cwd, code=0, session="session-worker", host="here:me", duration=1, by=None):
+    """by: "user" for a typed row, "agent" for an agent's row, None for a row that does not say
+    by は、手打ちの行が "user"、エージェントの行が "agent"、分からない行が None。
+    """
+    author, kind = {"user": ("me", None), "agent": ("claude-code", 2), None: (None, None)}[by]
     con = sqlite3.connect(self.db)
-    con.execute("insert into history (id, timestamp, duration, exit, command, cwd, session, hostname)"
-                " values (?, ?, 1, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, int(at * 10**9), code, command, cwd, session, host))
+    con.execute("insert into history (id, timestamp, duration, exit, command, cwd, session, hostname,"
+                " author, author_kind) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex, int(at * 10**9), duration, code, command, cwd, session, host, author, kind))
     con.commit()
     con.close()
 
@@ -867,6 +871,95 @@ class AbsenceTest(Base):
     self.fx.state()
     out = self.run_ok()
     self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  # The own atuin session (#859): ATUIN_SESSION belongs to the shell, so the
+  # previous commander session may sit in it. / 自分の atuin の session の中の前のセッション。
+  LOAD = "python3 -I ~/.claude/skills/wtload/wtload.py"
+  RENAME = "bash ~/.claude/skills/wt/commander_rename.sh"
+
+  def _own(self, at, command, by="agent", cwd=None, **kw):
+    self.fx.row(at, command, cwd or self.fx.main, session=CURRENT, by=by, **kw)
+
+  def _running(self, by="agent"):
+    self._own(NOW - 1, self.LOAD, by=by, duration=-1, code=-1)
+
+  def test_block_before_a_typed_row_is_the_previous_session(self):
+    self._moved_between()
+    self._own(AS_OF - HOUR, self.RENAME)
+    self._own(AS_OF + 2 * HOUR, "gh pr list")
+    self._own(AS_OF + 3 * HOUR, "claude", by="user")
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
+    self.assertNotIn("別の機械", out)
+
+  def test_block_without_a_marker_is_not_taken(self):
+    """A Claude Code of another repository in the same shell is not the commander"""
+    self._moved_between()
+    self._own(AS_OF - HOUR, self.RENAME)
+    self._own(AS_OF + HOUR // 2, "gh pr list")
+    self._own(AS_OF + HOUR + 60, "claude", by="user", cwd="/src/other")
+    self._own(AS_OF + 2 * HOUR, "cargo build", cwd="/src/other")
+    self._own(AS_OF + 3 * HOUR, "claude", by="user")
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+
+  def test_own_block_is_left_out(self):
+    """No typed row before the run: the rows are the own session"""
+    self._moved_between()
+    self._own(AS_OF - HOUR, "claude", by="user")
+    self._own(AS_OF + 2 * HOUR, self.RENAME)
+    self._own(AS_OF + 3 * HOUR, "gh pr list")
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+    self.assertIn("as_of より後に 1 コマンド", out)
+
+  def test_agent_rows_without_a_typed_row_are_the_own_session(self):
+    self._moved_between()
+    self._own(AS_OF + 2 * HOUR, self.RENAME)
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("as_of より後に 1 コマンド", out)
+
+  def test_rows_that_do_not_say_who_ran_them_use_the_last_marker(self):
+    """An older atuin: the time of the last marker, not the last row"""
+    wt = self._moved_between()
+    self.fx.row(AS_OF + 2 * HOUR + 60, "git status", wt)
+    self._own(AS_OF + 2 * HOUR, self.RENAME, by=None)
+    self._own(AS_OF + 3 * HOUR, "gh pr list", by=None)
+    self._running(by=None)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("前のセッションの最後より後に 1 コマンド", out)
+
+  def test_own_session_without_a_running_row_is_left_out(self):
+    self._moved_between()
+    self._own(AS_OF - HOUR, self.RENAME)
+    self._own(AS_OF + 2 * HOUR, "gh pr list")
+    self._own(AS_OF + 3 * HOUR, "claude", by="user")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("as_of より後に 1 コマンド", out)
+
+  def test_later_of_the_own_block_and_another_session_wins(self):
+    self._moved_between()
+    self.fx.commander_session(AS_OF - 3 * HOUR, AS_OF - 2 * HOUR, host="far:me")
+    self._own(AS_OF - HOUR, self.RENAME)
+    self._own(AS_OF + 2 * HOUR, "gh pr list")
+    self._own(AS_OF + 3 * HOUR, "claude", by="user")
+    self._running()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
+    self.assertNotIn("別の機械", out)
 
   def test_without_atuin_session_falls_back_to_as_of(self):
     self._moved_between()
