@@ -250,6 +250,41 @@ CASE_DIR="$(repo_named 'My-Repo')"
 export FAKE_CURRENT='commander-my-repo'
 run_case "keeps a lower-case name given by hand" 0 "commander-my-repo" ""
 
+# A name of 20 to 22 lower-case characters gave a base herdr accepted before
+# #857. A pane that still has it keeps it; a pane without a name gets the cut one.
+# 英小文字 20〜22 文字の名前は、#857 より前に herdr が受け付ける base になっていた。
+# その名前をまだ持つ pane はそのまま使い、名前の無い pane には切った名前を付ける。
+for old_repo in 'abcdefghij-123456789' 'abcdefghij-12345678901'; do
+  reset_env
+  CASE_DIR="$(repo_named "$old_repo")"
+  export FAKE_CURRENT="commander-$old_repo"
+  run_case "keeps the uncut name of before #857 (${#old_repo} characters)" 0 "commander-$old_repo" ""
+  report "no rename when the uncut name is kept (${#old_repo} characters)" "$([ -z "$(renames)" ] && echo 1 || echo 0)" \
+    "renames: $(renames | tr '\n' '|')"
+done
+
+# commander-<20 characters>-2 is 32 characters long, so it was accepted too.
+# commander-<20 文字>-2 は 32 文字で、これも受け付けられていた。
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-123456789')"
+export FAKE_CURRENT='commander-abcdefghij-123456789-2'
+run_case "keeps the uncut name with a number" 0 "commander-abcdefghij-123456789-2" ""
+
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-12345678901')"
+new_name="$(cd "$CASE_DIR" && "$BASH" "$rename")"
+report "a pane without a name gets the cut name" \
+  "$([[ "$new_name" =~ ^commander-abcdefghij-123-[0-9a-f]{4}$ ]] && echo 1 || echo 0)" "name: $new_name"
+
+# The uncut name of 23 characters or more was never a name herdr accepted.
+# 23 文字以上の切る前の名前は、herdr が受け付けたことのない名前である。
+reset_env
+CASE_DIR="$(repo_named 'abcdefghij-123456789012')"
+export FAKE_CURRENT='commander-abcdefghij-123456789012'
+new_name="$(cd "$CASE_DIR" && "$BASH" "$rename")"
+report "an uncut name over 32 characters is not kept" \
+  "$([[ "$new_name" =~ ^commander-abcdefghij-123-[0-9a-f]{4}$ ]] && echo 1 || echo 0)" "name: $new_name"
+
 reset_env
 run_case "--suffix rejects upper-case letters" 64 "" "--suffix must be lowercase" --suffix Dpp
 

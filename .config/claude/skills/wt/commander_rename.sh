@@ -35,6 +35,12 @@
 #      自分の pane が既に base か「base-」で始まる名前を持っていれば、付け直さず
 #      にその名前を使う。前のセッションの worker が、その名前あてに push を送って
 #      くることがあるため。
+#      The same holds for the name before rule b: commander-<repo> with the
+#      uncut <repo> of 20 to 22 characters was a name herdr accepted before
+#      #857, and a pane may still have it.
+#      規則 b で切る前の名前も、同じ扱いにする。切っていない 20〜22 文字の <repo>
+#      を使った commander-<repo> は、#857 より前に herdr が受け付けていた名前で、
+#      pane がまだその名前を持っていることがある。
 #   2. Otherwise try base, base-2, base-3, ... in order, and take the first one
 #      that herdr does not refuse with agent_name_taken.
 #      そうでなければ base・base-2・base-3…の順に試し、herdr が agent_name_taken
@@ -98,7 +104,7 @@ while [ "$#" -gt 0 ]; do
       suffix="$2"
       shift
       ;;
-    -h | --help) sed -n '2,77p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,83p' "$0"; exit 0 ;;
     *) die 64 "unknown argument: $1" ;;
   esac
   shift
@@ -122,14 +128,23 @@ readonly prefix='commander-'
 readonly repo_max=$((name_max - number_room - ${#prefix}))
 readonly hash_len=4
 
-# Turn a directory name into the <repo> part of the base (rule a and b).
-# ディレクトリ名を、base の <repo> の部分に直す(規則の a と b)。
-repo_slug() {
-  local raw="$1" slug sum
-  slug="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9_-' '-')"
+# Turn a directory name into characters herdr accepts (rule a).
+# ディレクトリ名を、herdr が受け付ける字に直す(規則の a)。
+repo_clean() {
+  local slug
+  slug="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9_-' '-')"
   while [ "${slug#-}" != "$slug" ]; do slug="${slug#-}"; done
   while [ "${slug%-}" != "$slug" ]; do slug="${slug%-}"; done
   [ -n "$slug" ] || slug='repo'
+  printf '%s' "$slug"
+}
+
+# Cut a cleaned name that is too long (rule b). $1 is the original directory
+# name, the source of the checksum; $2 is the cleaned name.
+# 長すぎる名前を切る(規則の b)。$1 は元のディレクトリ名(チェックサムの元)で、
+# $2 は字を直した後の名前。
+repo_short() {
+  local raw="$1" slug="$2" sum
   if [ "${#slug}" -gt "$repo_max" ]; then
     sum="$(printf '%s' "$raw" | cksum)"
     sum="$(printf '%08x' "${sum%% *}")"
@@ -140,7 +155,16 @@ repo_slug() {
   printf '%s' "$slug"
 }
 
-base="$prefix$(repo_slug "$(basename "$top")")"
+repo_raw="$(basename "$top")"
+repo_cleaned="$(repo_clean "$repo_raw")"
+base="$prefix$(repo_short "$repo_raw" "$repo_cleaned")"
+
+# The name before rule b, when it differs from base and herdr accepts it.
+# 規則 b で切る前の名前。base と違い、herdr が受け付ける長さのときだけ持つ。
+uncut=''
+if [ "$prefix$repo_cleaned" != "$base" ] && [ "$((${#prefix} + ${#repo_cleaned}))" -le "$name_max" ]; then
+  uncut="$prefix$repo_cleaned"
+fi
 
 if [ "$mode" = 'base' ]; then
   printf '%s\n' "$base"
@@ -186,6 +210,10 @@ fi
 current="$(current_name)"
 if [ -n "$current" ]; then
   if [ -z "$suffix" ] && { [ "$current" = "$base" ] || [ "${current#"$base"-}" != "$current" ]; }; then
+    printf '%s\n' "$current"
+    exit 0
+  fi
+  if [ -z "$suffix" ] && [ -n "$uncut" ] && { [ "$current" = "$uncut" ] || [ "${current#"$uncut"-}" != "$current" ]; }; then
     printf '%s\n' "$current"
     exit 0
   fi
