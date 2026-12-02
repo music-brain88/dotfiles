@@ -125,13 +125,17 @@ db="$(atuin info | sed -n 's/^client db path: //p')"
 ls -l "$key" "$db"   # 鍵と history.db の両方が表示されることを確かめる
 ```
 
-両方が表示されたら、利用者は同じ bash の中で、鍵と `records.db` を退避してから login します。
+両方が表示されたら、利用者は同じ bash の中で、鍵と `records.db` を退避してから login します。`key` か `db` が空のときは、`mkdir` と `mv` は走らずにエラーを出して止まり、カレントディレクトリや `/` に退避先を作りません。そのときは、利用者は login に進まずに `exit` します。
 
 ```bash
-data="$(dirname "$db")"
-bak="$data/backup-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$bak"
-mv "$key" "$data"/records.db* "$bak"/
+if [ -n "$key" ] && [ -n "$db" ]; then
+  data="$(dirname "$db")"
+  bak="$data/backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bak"
+  mv "$key" "$data"/records.db* "$bak"/
+else
+  echo "atuin info に key path か client db path の行がありません。退避を止めました" >&2
+fi
 atuin login -u <username>   # prompt にパスワードと 1 台目の鍵を入力する
 atuin status
 exit                        # fish に戻る
