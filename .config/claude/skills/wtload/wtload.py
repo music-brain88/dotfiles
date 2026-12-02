@@ -606,8 +606,9 @@ class History:
 
   SELECT = "select timestamp, exit, command, cwd, hostname from history where deleted_at is null"
 
-  def __init__(self, con):
+  def __init__(self, con, columns=()):
     self.con = con
+    self.columns = set(columns)
 
   @classmethod
   def open(cls, atuin_cmd):
@@ -628,7 +629,7 @@ class History:
     if missing:
       return None, (f"atuin の履歴の DB の形が想定と違う(無い列: {', '.join(missing)})。"
                     "atuin の版が変わったかもしれない")
-    return cls(con), None
+    return cls(con, columns), None
 
   def under(self, path, needle=None):
     """Rows whose cwd is path or below it, oldest first / cwd が path かその下の行(古い順)
@@ -651,6 +652,30 @@ class History:
     return self.con.execute(
       "select session, timestamp, command, cwd from history where deleted_at is null"
       f" and session != ? and ({like})", (exclude_session, *MARKER_NEEDLES)).fetchall()
+
+  def session_rows(self, session):
+    """Rows of one session, oldest first, or None when they cannot be read
+
+    1 つのセッションの行(古い順)。(timestamp, duration, command, cwd, hostname, typed)。
+    typed is 1 for a row the user typed, 0 for a row an agent ran, and None when
+    the table does not say. atuin 18.24 fills author with the login name for
+    a typed row (author_kind is null), and with the agent's name for an
+    agent's row (author_kind is set). duration is -1 while a command runs.
+    The columns are optional (#859): without duration nothing is returned.
+    typed は、利用者が手で打った行が 1、エージェントが実行した行が 0、表から分からない
+    行が None。atuin 18.24 は、手打ちの行の author にログイン名を入れ(author_kind は
+    空)、エージェントの行の author にエージェントの名前を入れる(author_kind が入る)。
+    duration は、コマンドが動いているあいだ -1 である。これらの列は無くてもよい(#859)。
+    duration が無ければ何も返さない。
+    """
+    if "duration" not in self.columns:
+      return None
+    typed = "null"
+    if {"author", "author_kind"} <= self.columns:
+      typed = "case when author is null then null when author_kind is null then 1 else 0 end"
+    return self.con.execute(
+      f"select timestamp, duration, command, cwd, hostname, {typed} from history"
+      " where deleted_at is null and session = ? order by timestamp", (session,)).fetchall()
 
   def session_end(self, session):
     """(timestamp, hostname) of the last row of a session / セッションの最後の行"""
@@ -887,29 +912,116 @@ def commander_marker(words, cwd, base, main_root):
   return False
 
 
+def marks_commander(command, cwd, base, main_root):
+  """A history row holds a commander marker / 履歴の行が司令塔の目印を含むか"""
+  if not any(needle in command for needle in MARKER_NEEDLES):
+    return False
+  for seg in split_segments(command):
+    words = words_of(seg)
+    if words and commander_marker(words, cwd, base, main_root):
+      return True
+  return False
+
+
+def runs_load_script(command):
+  """A history row runs wtload.py (with any option) / 履歴の行が wtload.py を実行するか"""
+  if LOAD_SCRIPT not in command:
+    return False
+  for seg in split_segments(command):
+    words = words_of(seg)
+    if words and os.path.basename(script_word(words)[0] or "") == LOAD_SCRIPT:
+      return True
+  return False
+
+
+def earlier_in_session(history, current, base, main_root):
+  """(end ns, host) of the previous commander session inside the own atuin session, or None
+
+  今の ATUIN_SESSION の中に居た、前の司令塔のセッションの (最後の行の時刻, ホスト)。
+  ATUIN_SESSION belongs to the shell, not to the commander: a Claude Code
+  started again from the same shell keeps it (#859). Inside it the sessions
+  are told apart by the rows the user typed. While Claude Code runs it owns
+  the shell, so a typed row stands between two agent sessions.
+  - The run of wtload.py that reads this is the last row that is still running
+    (duration -1). Only the rows before it are read. Without it, nothing.
+  - The rows are cut into blocks at the typed rows. The block the own run is in
+    (after the last typed row) is the own session and is left out. Of the
+    blocks before it, the last one that holds a marker of this project is the
+    previous session, and its last row is the end. A block without a marker
+    (a Claude Code of another repository) is never taken.
+  - When no row says who ran it (an older atuin), the time of the last marker
+    is used: the commander was surely there then.
+  - When the block that is taken holds a row that does not say who ran it (old
+    and new rows mixed), that row may be a typed row the cut missed, and the
+    rows after it may be another repository's. The time of the last marker in
+    the block is used then, too.
+  ATUIN_SESSION はシェルのもので、司令塔のものではない。同じシェルから起動し直した
+  Claude Code は、同じ ATUIN_SESSION を持つ(#859)。その中のセッションは、利用者が
+  手で打った行で見分ける。Claude Code が動いているあいだはシェルを Claude Code が
+  占有するので、手打ちの行は 2 つのエージェントのセッションのあいだに入る。
+  - これを読んでいる wtload.py の実行は、まだ動いている最後の行(duration が -1)で
+    ある。それより前の行だけを読む。その行が無ければ、何も返さない。
+  - 行を手打ちの行で区切る。自分の実行が入っているかたまり(最後の手打ちの行より後)は
+    自分のセッションなので外す。それより前のかたまりのうち、このプロジェクトの目印を
+    含む最後のかたまりが前のセッションで、その最後の行が終わりである。目印の無い
+    かたまり(別のリポジトリの Claude Code)は採らない。
+  - だれが実行したかがどの行からも分からないとき(古い atuin)は、最後の目印の時刻を
+    使う。その時刻には、司令塔が確かに居た。
+  - 採るかたまりに、だれが実行したかが分からない行が混ざっているとき(古い行と新しい
+    行の混在)は、その行が区切りそこねた手打ちの行で、その後ろが別のリポジトリの行で
+    ありうる。このときも、かたまりの中の最後の目印の時刻を使う。
+  """
+  rows = history.session_rows(current)
+  if not rows:
+    return None
+  running = [i for i, row in enumerate(rows) if row[1] == -1 and runs_load_script(row[2])]
+  if not running:
+    return None
+  before = rows[:running[-1]]
+
+  def marked(row):
+    return marks_commander(row[2], row[3], base, main_root)
+
+  if all(row[5] is None for row in before):
+    return next(((row[0], row[4]) for row in reversed(before) if marked(row)), None)
+  cuts = [i for i, row in enumerate(before) if row[5] == 1]
+  if not cuts:
+    return None
+  block = []  # newest first / 新しい順
+  for row in reversed(before[:cuts[-1]]):
+    if row[5] != 1:
+      block.append(row)
+      continue
+    if any(marked(r) for r in block):
+      break
+    block = []
+  last_marker = next((r for r in block if marked(r)), None)
+  if last_marker is None:
+    return None
+  end = last_marker if any(r[5] is None for r in block) else block[0]
+  return end[0], end[4]
+
+
 def previous_session(history, base, main_root):
   """(end ns, host) of the previous commander session of this project, or None
 
   前の司令塔のセッションの (最後のコマンドの時刻, ホスト)。見つからなければ None。
-  The session that runs now is left out by its atuin session ID (ATUIN_SESSION,
-  which atuin's shell integration exports). Without it the own session cannot
-  be told apart, so nothing is returned.
-  今動いているセッションは、atuin の session の ID(atuin のシェル連携が export する
-  ATUIN_SESSION)で外す。これが無いと自分のセッションを見分けられないので、何も返さない。
+  The other atuin sessions are found by their markers. The own atuin session
+  (ATUIN_SESSION, which atuin's shell integration exports) is read by
+  earlier_in_session. The later of the two is returned. Without ATUIN_SESSION
+  the own session cannot be told apart, so nothing is returned.
+  ほかの atuin の session は、目印で見つける。自分の atuin の session(atuin のシェル
+  連携が export する ATUIN_SESSION)は、earlier_in_session で読む。2 つのうち遅いほうを
+  返す。ATUIN_SESSION が無いと自分のセッションを見分けられないので、何も返さない。
   """
   current = os.environ.get("ATUIN_SESSION")
   if not current:
     return None
   sessions = set()
   for session, _ts, command, cwd in history.marker_rows(current):
-    if session in sessions:
-      continue
-    for seg in split_segments(command):
-      words = words_of(seg)
-      if words and commander_marker(words, cwd, base, main_root):
-        sessions.add(session)
-        break
-  best = None
+    if session not in sessions and marks_commander(command, cwd, base, main_root):
+      sessions.add(session)
+  best = earlier_in_session(history, current, base, main_root)
   for session in sessions:
     end = history.session_end(session)
     if end and (best is None or end[0] > best[0]):
