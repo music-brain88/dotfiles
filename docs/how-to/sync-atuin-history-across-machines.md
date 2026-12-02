@@ -61,10 +61,10 @@ atuin の同期は end-to-end 暗号化です。履歴はローカルで暗号�
 
 ### 1. 鍵が無いことを確かめる
 
-2 台目で、利用者は `atuin info` の `key path` の行から鍵の置き場を求め、そこに鍵が無いことを確かめます。`atuin info` は、DB が無い端末では空の DB を作りますが、鍵のファイルは作りません(atuin 18.24.8 で確かめました)。次のコマンドは bash の書き方です。
+2 台目で、利用者は `atuin info` の `key path` の行から鍵の置き場を求め、そこに鍵が無いことを確かめます。`atuin info` は、DB が無い端末では空の DB を作りますが、鍵のファイルは作りません(atuin 18.24.8 で確かめました)。`atuin info` は、版によってパスを二重引用符で囲むので、`tr -d '"'` で引用符を外します。次のコマンドは bash の書き方です。
 
 ```bash
-key="$(atuin info | sed -n 's/^key path: //p')"
+key="$(atuin info | sed -n 's/^key path: //p' | tr -d '"')"
 ls -l "${key:?atuin info に key path の行がありません}"   # 鍵のパスについて No such file or directory が出れば正常
 ```
 
@@ -116,30 +116,32 @@ atuin key   # 1 台目の単語列と見比べる
 
 退避と login は、fish の記録フックが動かないシェルの中で続けて行います。switch 済みの端末では、鍵を退避した後に fish でコマンドを 1 つ打つだけで、フックが同期を試みて別の鍵をもう一度作ってしまうからです。次のコマンドは、フックの無い bash に入ってから、`exit` するまで同じ bash の中で打ちます。
 
-利用者は、まず `atuin info` の `key path` と `client db path` の行から、鍵と履歴の DB の置き場を求めます。`records.db` は、履歴の DB(`history.db`)と同じディレクトリにあります。`ls` が鍵と `history.db` の両方を表示しなかったときは、利用者は退避に進まずに `exit` します。
+利用者は、まず `atuin info` の `key path` と `client db path` の行から、鍵と履歴の DB の置き場を求めます。`records.db` は、既定では履歴の DB(`history.db`)と同じディレクトリにあります。`ls` が鍵と `history.db` と `records.db` の 3 つを表示しなかったときは、利用者は退避に進まずに `exit` します。
 
 ```bash
 bash --noprofile --norc
-key="$(atuin info | sed -n 's/^key path: //p')"
-db="$(atuin info | sed -n 's/^client db path: //p')"
-ls -l "$key" "$db"   # 鍵と history.db の両方が表示されることを確かめる
+key="$(atuin info | sed -n 's/^key path: //p' | tr -d '"')"
+db="$(atuin info | sed -n 's/^client db path: //p' | tr -d '"')"
+ls -l "$key" "$db" "$(dirname "$db")"/records.db   # 3 つとも表示されることを確かめる
 ```
 
-両方が表示されたら、利用者は同じ bash の中で、鍵と `records.db` を退避してから login します。`key` か `db` が空のときは、`mkdir` と `mv` は走らずにエラーを出して止まり、カレントディレクトリや `/` に退避先を作りません。そのときは、利用者は login に進まずに `exit` します。
+3 つとも表示されたら、利用者は同じ bash の中で、鍵と `records.db` を退避してから login します。鍵か `records.db` が見つからないとき、または `db` が空のときは、`mkdir` と `mv` と `atuin login` は走らずにエラーを出して止まり、カレントディレクトリや `/` に退避先を作りません。退避の `mkdir` か `mv` が失敗したときも、`atuin login` は走りません。止まったときは、利用者は `exit` します。
 
 ```bash
-if [ -n "$key" ] && [ -n "$db" ]; then
+if [ -e "$key" ] && [ -n "$db" ] && [ -e "$(dirname "$db")/records.db" ]; then
   data="$(dirname "$db")"
   bak="$data/backup-$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "$bak"
-  mv "$key" "$data"/records.db* "$bak"/
+  mkdir -p "$bak" &&
+    mv "$key" "$data"/records.db* "$bak"/ &&
+    atuin login -u <username>   # prompt にパスワードと 1 台目の鍵を入力する
 else
-  echo "atuin info に key path か client db path の行がありません。退避を止めました" >&2
+  echo "鍵か records.db が見つかりません。退避と login を止めました" >&2
 fi
-atuin login -u <username>   # prompt にパスワードと 1 台目の鍵を入力する
 atuin status
 exit                        # fish に戻る
 ```
+
+設定の `record_store_path` で `records.db` を `history.db` と別の場所に置いている端末では、最初の `ls` が `records.db` を表示せず、次の塊は退避と login を止めます。その場合、利用者は鍵と、`record_store_path` が示す `records.db*` を手で退避してから login します。
 
 退避先は試行ごとに別のディレクトリになるので、同じ日にやり直しても前の退避を上書きしません。退避した分の履歴を捨ててよいかどうかは、その時点の件数を見て利用者が決めます。残したい履歴があれば、退避したディレクトリを消さずに残してください。
 
