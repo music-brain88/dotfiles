@@ -232,10 +232,20 @@ class Fixture:
     con.commit()
     con.close()
 
-  def commander_session(self, start, end, session="session-old", host="here:me"):
-    """A previous commander session that named itself / 名乗った前の司令塔のセッション"""
-    self.row(start, "bash ~/.claude/skills/wt/commander_rename.sh", self.main, session=session, host=host)
-    self.row(end, "gh pr list --state open", self.main, session=session, host=host)
+  def commander_session(self, start, end, session="session-old", host="here:me", by=None):
+    """A previous commander session that named itself / 名乗った前の司令塔のセッション
+
+    by is the author of both rows, as in row(). / by は 2 つの行の打ち手(row() と同じ)。
+    """
+    self.row(start, "bash ~/.claude/skills/wt/commander_rename.sh", self.main, session=session, host=host, by=by)
+    self.row(end, "gh pr list --state open", self.main, session=session, host=host, by=by)
+
+  def drop_column(self, name):
+    """Drop a column of the history table, as an atuin without it / 履歴の表の列を落とす"""
+    con = sqlite3.connect(self.db)
+    con.execute(f"alter table history drop column {name}")
+    con.commit()
+    con.close()
 
   def state(self, as_of=AS_OF, workers="", nxt="- PR #1 のマージ可否を判定する", extra="",
             name="state_commander-proj.md", remaining=""):
@@ -843,7 +853,7 @@ class AbsenceTest(Base):
 
   def test_later_previous_session_end_wins(self):
     self._moved_between()
-    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, by="agent")
     self.fx.state()
     out = self.run_ok()
     self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
@@ -858,7 +868,7 @@ class AbsenceTest(Base):
 
   def test_session_end_label_is_used_in_the_units(self):
     wt = self.fx.worktree("late")
-    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, by="agent")
     self.fx.row(AS_OF + 3 * HOUR, 'herdr agent prompt commander-proj "【報告】feat/late: 済"', wt)
     self.fx.state()
     out = self.run_ok()
@@ -965,7 +975,7 @@ class AbsenceTest(Base):
 
   def test_later_of_the_own_block_and_another_session_wins(self):
     self._moved_between()
-    self.fx.commander_session(AS_OF - 3 * HOUR, AS_OF - 2 * HOUR, host="far:me")
+    self.fx.commander_session(AS_OF - 3 * HOUR, AS_OF - 2 * HOUR, host="far:me", by="agent")
     self._own(AS_OF - HOUR, self.RENAME)
     self._own(AS_OF + 2 * HOUR, "gh pr list")
     self._own(AS_OF + 3 * HOUR, "claude", by="user")
@@ -975,9 +985,95 @@ class AbsenceTest(Base):
     self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
     self.assertNotIn("別の機械", out)
 
+  # Another atuin session (#861): its shell lives on after the commander ended,
+  # so its last row is not the end. / ほかの atuin の session の読み方。
+  OLD = "session-old"
+  REPORT = 'herdr agent prompt commander-proj "【報告】feat/late: 済"'
+
+  def _other(self, at, command, by="agent", cwd=None, **kw):
+    self.fx.row(at, command, cwd or self.fx.main, session=self.OLD, by=by, **kw)
+
+  def _report_after_the_commander_ended(self):
+    """Issue #861 steps 1-3: the commander ran, ended, and a worker reported after it
+
+    The new commander runs in another shell (step 5). / 再現手順の 1〜3 と 5。
+    """
+    wt = self.fx.worktree("late")
+    self._other(AS_OF - 2 * HOUR, "claude", by="user")
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + HOUR, session=self.OLD, by="agent")
+    self.fx.row(AS_OF + 2 * HOUR, self.REPORT, wt)
+    self._own(NOW - 60, "claude", by="user")
+    self._running()
+
+  def assert_report_is_an_event(self, out):
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("【報告】前のセッションの最後より後", out)
+    self.assertNotIn("留守のあいだの出来事なし", out)
+
+  def test_typed_rows_after_the_commander_ended_are_not_its_end(self):
+    """Issue #861 step 4: the user types on in the shell of the commander that ended"""
+    self._report_after_the_commander_ended()
+    self._other(AS_OF + 3 * HOUR, "git status", by="user")
+    self.fx.state()
+    out = self.run_ok()
+    self.assert_report_is_an_event(out)
+
+  def test_another_repository_after_the_commander_is_not_its_end(self):
+    """A Claude Code of another repository, run later in the same shell, is not the commander"""
+    self._report_after_the_commander_ended()
+    self._other(AS_OF + HOUR + 60, "claude", by="user", cwd="/src/other")
+    self._other(AS_OF + 3 * HOUR, "cargo build", cwd="/src/other")
+    self.fx.state()
+    out = self.run_ok()
+    self.assert_report_is_an_event(out)
+
+  def test_other_session_that_does_not_say_uses_its_last_marker(self):
+    """An older atuin in another session: the time of the last marker, not the last row"""
+    wt = self._moved_between()
+    self.fx.row(AS_OF + 2 * HOUR + 60, "git status", wt)
+    self.fx.commander_session(AS_OF + 2 * HOUR, AS_OF + 3 * HOUR)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("前のセッションの最後より後に 1 コマンド", out)
+
+  def test_other_block_with_a_row_that_does_not_say_uses_its_last_marker(self):
+    """Old and new rows mixed in another session: the last marker of the block"""
+    wt = self._moved_between()
+    self.fx.row(AS_OF + 2 * HOUR + 60, "git status", wt)
+    self._other(AS_OF - HOUR, "claude", by="user")
+    self._other(AS_OF + 2 * HOUR, self.RENAME)
+    self._other(AS_OF + 3 * HOUR, "gh pr list", by=None)
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("前のセッションの最後より後に 1 コマンド", out)
+
+  def test_typed_marker_does_not_mark_a_block(self):
+    """A typed row is only a cut: the commander does not hold the shell while the user types"""
+    self._moved_between()
+    self._other(AS_OF + 2 * HOUR, 'herdr agent rename "$HERDR_PANE_ID" commander-proj', by="user")
+    self._other(AS_OF + 3 * HOUR, "gh pr list")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("■ feat/between — 留守のあいだに動いた", out)
+    self.assertIn("as_of より後に 1 コマンド", out)
+
+  def test_other_session_without_the_duration_column_uses_its_last_marker(self):
+    """No duration column: the rows are not read, and the last marker is the end"""
+    wt = self._moved_between()
+    self.fx.row(AS_OF + 2 * HOUR + 60, "git status", wt)
+    self._other(AS_OF - HOUR, "claude", by="user")
+    self.fx.commander_session(AS_OF + 2 * HOUR, AS_OF + 3 * HOUR, session=self.OLD, by="agent")
+    self.fx.drop_column("duration")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだ = 前のセッションの最後", out)
+    self.assertIn("前のセッションの最後より後に 1 コマンド", out)
+
   def test_without_atuin_session_falls_back_to_as_of(self):
     self._moved_between()
-    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, by="agent")
     self.fx.state()
     out = self.run_ok(ATUIN_SESSION=None)
     self.assertIn("■ feat/between — 留守のあいだに動いた", out)
@@ -985,7 +1081,7 @@ class AbsenceTest(Base):
   def test_previous_session_on_another_machine(self):
     """2.6: the note stays, and the absence falls back to as_of"""
     self._moved_between()
-    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, host="far:me")
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, host="far:me", by="agent")
     self.fx.state()
     out = self.run_ok()
     self.assertIn("注意: 前のセッションは別の機械で動いていた", out)
@@ -995,8 +1091,8 @@ class AbsenceTest(Base):
   def test_legacy_rename_marks_a_session(self):
     self._moved_between()
     self.fx.row(AS_OF - HOUR, 'herdr agent rename "$HERDR_PANE_ID" "commander-$(basename "$(git rev-parse --show-toplevel)")"',
-                self.fx.main)
-    self.fx.row(AS_OF + 2 * HOUR, "gh pr list", self.fx.main)
+                self.fx.main, session="session-old", by="agent")
+    self.fx.row(AS_OF + 2 * HOUR, "gh pr list", self.fx.main, session="session-old", by="agent")
     self.fx.state()
     out = self.run_ok()
     self.assertIn("留守のあいだの出来事なし(前のセッションの最後", out)
@@ -1011,7 +1107,7 @@ class AbsenceTest(Base):
 
   def test_other_live_commander_falls_back_to_as_of(self):
     self._moved_between()
-    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR)
+    self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, by="agent")
     self.fx.agent("commander-proj-2", "w9:p9", self.fx.main)
     self.fx.state()
     out = self.run_ok()

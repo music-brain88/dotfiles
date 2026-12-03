@@ -114,11 +114,13 @@ HISTORY_COLUMNS = {"timestamp", "exit", "command", "cwd", "hostname", "session",
 # check that the commands written in wt/SKILL.md and wtload/SKILL.md match).
 # The rename that /wtload runs happens inside wtload.py and is not recorded,
 # so the call of wtload.py itself is a marker too. Sessions before #842 are
-# found by the "herdr agent rename <pane> commander-..." they ran by hand.
+# found by the literal "herdr agent rename <pane> commander-..." that the
+# commander ran in the old /wt step 3 (an agent row, not a typed one).
 # 履歴の中の司令塔のセッションの目印(字面の契約。wt/SKILL.md と wtload/SKILL.md に
 # 書いたコマンドが一致することをテストで守る)。/wtload の名前の付け直しは
 # wtload.py の中で走って記録に残らないので、wtload.py の呼び出しも目印にする。
-# #842 より前のセッションは、手で打った「herdr agent rename <pane> commander-...」で拾う。
+# #842 より前のセッションは、古い /wt の手順 3 で司令塔が実行した字面の
+# 「herdr agent rename <pane> commander-...」で拾う(手打ちの行ではなく、エージェントの行)。
 RENAME_SCRIPT = "commander_rename.sh"
 LOAD_SCRIPT = "wtload.py"
 MARKER_NEEDLES = (RENAME_SCRIPT, LOAD_SCRIPT, "herdr agent rename")
@@ -671,10 +673,13 @@ class History:
     return sorted(set(rows))
 
   def marker_rows(self, exclude_session):
-    """Rows that may name a commander, outside one session / 司令塔の目印になりうる行"""
+    """Rows that may name a commander, outside one session / 司令塔の目印になりうる行
+
+    (session, timestamp, command, cwd, hostname)。
+    """
     like = " or ".join("instr(command, ?) > 0" for _ in MARKER_NEEDLES)
     return self.con.execute(
-      "select session, timestamp, command, cwd from history where deleted_at is null"
+      "select session, timestamp, command, cwd, hostname from history where deleted_at is null"
       f" and session != ? and ({like})", (exclude_session, *MARKER_NEEDLES)).fetchall()
 
   def session_rows(self, session):
@@ -700,12 +705,6 @@ class History:
     return self.con.execute(
       f"select timestamp, duration, command, cwd, hostname, {typed} from history"
       " where deleted_at is null and session = ? order by timestamp", (session,)).fetchall()
-
-  def session_end(self, session):
-    """(timestamp, hostname) of the last row of a session / セッションの最後の行"""
-    return self.con.execute(
-      "select timestamp, hostname from history where deleted_at is null and session = ?"
-      " order by timestamp desc limit 1", (session,)).fetchone()
 
 
 # ---------------------------------------------------------------------------
@@ -958,61 +957,66 @@ def runs_load_script(command):
   return False
 
 
-def earlier_in_session(history, current, base, main_root):
-  """(end ns, host) of the previous commander session inside the own atuin session, or None
+def marked_block_end(rows, base, main_root, leave_last):
+  """(end ns, host) of the last block of rows that holds a marker, or None
 
-  今の ATUIN_SESSION の中に居た、前の司令塔のセッションの (最後の行の時刻, ホスト)。
-  ATUIN_SESSION belongs to the shell, not to the commander: a Claude Code
-  started again from the same shell keeps it (#859). Inside it the sessions
-  are told apart by the rows the user typed. While Claude Code runs it owns
-  the shell, so a typed row stands between two agent sessions.
-  - The run of wtload.py that reads this is the last row that is still running
-    (duration -1). Only the rows before it are read. Without it, nothing.
-  - The rows are cut into blocks at the typed rows. The block the own run is in
-    (after the last typed row) is the own session and is left out. Of the
-    blocks before it, the last one that holds a marker of this project is the
-    previous session, and its last row is the end. A block without a marker
-    (a Claude Code of another repository) is never taken.
+  行を手打ちの行で区切ったかたまりのうち、このプロジェクトの目印を含む最後のかたまりの
+  (終わりの時刻, ホスト)。見つからなければ None。
+  rows are session_rows() rows of one atuin session, oldest first. The own
+  atuin session (earlier_in_session) and the others (previous_session) are
+  read by this one rule (#861). ATUIN_SESSION belongs to the shell, not to the
+  commander: one shell holds every Claude Code started from it, and the user's
+  own commands after it ended. While Claude Code runs it owns the shell, so a
+  row the user typed stands between two agent sessions.
+  - The rows are cut into blocks at the typed rows. A typed row is only a cut
+    and belongs to no block, even when it holds a marker: the commander does
+    not hold the shell while the user types (the real markers are agent rows).
+  - With leave_last, the block after the last typed row is left out (the own
+    session, which holds the own run). Without it (another atuin session holds
+    no own run), that block is a candidate too.
+  - Of the candidate blocks, the last one that holds a marker of this project
+    is the commander session, and its last row is the end. A block without a
+    marker (a Claude Code of another repository, or one that never named
+    itself the commander) is never taken.
   - When no row says who ran it (an older atuin), the time of the last marker
     is used: the commander was surely there then.
   - When the block that is taken holds a row that does not say who ran it (old
     and new rows mixed), that row may be a typed row the cut missed, and the
     rows after it may be another repository's. The time of the last marker in
     the block is used then, too.
-  ATUIN_SESSION はシェルのもので、司令塔のものではない。同じシェルから起動し直した
-  Claude Code は、同じ ATUIN_SESSION を持つ(#859)。その中のセッションは、利用者が
-  手で打った行で見分ける。Claude Code が動いているあいだはシェルを Claude Code が
-  占有するので、手打ちの行は 2 つのエージェントのセッションのあいだに入る。
-  - これを読んでいる wtload.py の実行は、まだ動いている最後の行(duration が -1)で
-    ある。それより前の行だけを読む。その行が無ければ、何も返さない。
-  - 行を手打ちの行で区切る。自分の実行が入っているかたまり(最後の手打ちの行より後)は
-    自分のセッションなので外す。それより前のかたまりのうち、このプロジェクトの目印を
-    含む最後のかたまりが前のセッションで、その最後の行が終わりである。目印の無い
-    かたまり(別のリポジトリの Claude Code)は採らない。
+  rows は 1 つの atuin の session の session_rows() の行(古い順)。自分の atuin の
+  session(earlier_in_session)とほかの session(previous_session)を、この 1 つの
+  決まりで読む(#861)。ATUIN_SESSION はシェルのもので、司令塔のものではない。1 つの
+  シェルは、そこから起動した全部の Claude Code と、それを終えた後の利用者のコマンドを
+  持つ。Claude Code が動いているあいだはシェルを Claude Code が占有するので、手打ちの
+  行は 2 つのエージェントのセッションのあいだに入る。
+  - 行を手打ちの行で区切る。手打ちの行は区切りであって、目印を含んでいてもどの
+    かたまりにも入らない。利用者が手で打っているあいだ、司令塔はシェルに居ない(実物の
+    目印はエージェントの行である)。
+  - leave_last のときは、最後の手打ちの行より後のかたまり(自分の実行が入っている
+    自分のセッション)を外す。leave_last でないとき(ほかの atuin の session には自分の
+    実行が無い)は、そのかたまりも候補にする。
+  - 候補のかたまりのうち、このプロジェクトの目印を含む最後のかたまりが司令塔の
+    セッションで、その最後の行が終わりである。目印の無いかたまり(別のリポジトリの
+    Claude Code や、司令塔を名乗らなかった Claude Code)は採らない。
   - だれが実行したかがどの行からも分からないとき(古い atuin)は、最後の目印の時刻を
     使う。その時刻には、司令塔が確かに居た。
   - 採るかたまりに、だれが実行したかが分からない行が混ざっているとき(古い行と新しい
     行の混在)は、その行が区切りそこねた手打ちの行で、その後ろが別のリポジトリの行で
     ありうる。このときも、かたまりの中の最後の目印の時刻を使う。
   """
-  rows = history.session_rows(current)
-  if not rows:
-    return None
-  running = [i for i, row in enumerate(rows) if row[1] == -1 and runs_load_script(row[2])]
-  if not running:
-    return None
-  before = rows[:running[-1]]
-
   def marked(row):
     return marks_commander(row[2], row[3], base, main_root)
 
-  if all(row[5] is None for row in before):
-    return next(((row[0], row[4]) for row in reversed(before) if marked(row)), None)
-  cuts = [i for i, row in enumerate(before) if row[5] == 1]
-  if not cuts:
-    return None
+  if all(row[5] is None for row in rows):
+    return next(((row[0], row[4]) for row in reversed(rows) if marked(row)), None)
+  if leave_last:
+    cuts = [i for i, row in enumerate(rows) if row[5] == 1]
+    if not cuts:
+      return None
+    rows = rows[:cuts[-1]]
   block = []  # newest first / 新しい順
-  for row in reversed(before[:cuts[-1]]):
+  for row in reversed(rows):
     if row[5] != 1:
       block.append(row)
       continue
@@ -1026,28 +1030,64 @@ def earlier_in_session(history, current, base, main_root):
   return end[0], end[4]
 
 
+def earlier_in_session(history, current, base, main_root):
+  """(end ns, host) of the previous commander session inside the own atuin session, or None
+
+  今の ATUIN_SESSION の中に居た、前の司令塔のセッションの (最後の行の時刻, ホスト)。
+  A Claude Code started again from the same shell keeps ATUIN_SESSION (#859).
+  The run of wtload.py that reads this is the last row that is still running
+  (duration -1). Only the rows before it are read, by marked_block_end with
+  the own block left out. Without that row (or without the duration column),
+  nothing is returned: the rows before the own run cannot be told apart.
+  同じシェルから起動し直した Claude Code は、同じ ATUIN_SESSION を持つ(#859)。
+  これを読んでいる wtload.py の実行は、まだ動いている最後の行(duration が -1)で
+  ある。それより前の行だけを、自分のかたまりを外して marked_block_end で読む。その行が
+  無ければ(duration の列が無いときを含む)、今の実行より前の行を見分けられないので、
+  何も返さない。
+  """
+  rows = history.session_rows(current)
+  if not rows:
+    return None
+  running = [i for i, row in enumerate(rows) if row[1] == -1 and runs_load_script(row[2])]
+  if not running:
+    return None
+  return marked_block_end(rows[:running[-1]], base, main_root, leave_last=True)
+
+
 def previous_session(history, base, main_root):
   """(end ns, host) of the previous commander session of this project, or None
 
   前の司令塔のセッションの (最後のコマンドの時刻, ホスト)。見つからなければ None。
-  The other atuin sessions are found by their markers. The own atuin session
-  (ATUIN_SESSION, which atuin's shell integration exports) is read by
-  earlier_in_session. The later of the two is returned. Without ATUIN_SESSION
-  the own session cannot be told apart, so nothing is returned.
-  ほかの atuin の session は、目印で見つける。自分の atuin の session(atuin のシェル
-  連携が export する ATUIN_SESSION)は、earlier_in_session で読む。2 つのうち遅いほうを
-  返す。ATUIN_SESSION が無いと自分のセッションを見分けられないので、何も返さない。
+  The other atuin sessions are found by their markers, and each is read whole
+  by marked_block_end: it holds no own run, so its last block is a candidate
+  too (#861). The last row of such a session is not used: the user may type on
+  in that shell after the commander ended, or run another repository's Claude
+  Code there. Without the duration column session_rows gives nothing, and the
+  time of the last marker of the session is used (the side that shows more).
+  The own atuin session (ATUIN_SESSION, which atuin's shell integration
+  exports) is read by earlier_in_session. The latest of them is returned.
+  Without ATUIN_SESSION the own session cannot be told apart, so nothing is
+  returned.
+  ほかの atuin の session は目印で見つけ、それぞれの全部の行を marked_block_end で
+  読む。ほかの session には自分の実行が無いので、最後のかたまりも候補にする(#861)。
+  その session の最後の行は使わない。司令塔を終えた後も、利用者はそのシェルで手打ちを
+  続けたり、別のリポジトリの Claude Code を動かしたりしうる。duration の列が無いと
+  session_rows は何も返さないので、その session の最後の目印の時刻を使う(出しすぎる
+  側)。自分の atuin の session(atuin のシェル連携が export する ATUIN_SESSION)は、
+  earlier_in_session で読む。それらのうち最も遅いものを返す。ATUIN_SESSION が無いと
+  自分のセッションを見分けられないので、何も返さない。
   """
   current = os.environ.get("ATUIN_SESSION")
   if not current:
     return None
-  sessions = set()
-  for session, _ts, command, cwd in history.marker_rows(current):
-    if session not in sessions and marks_commander(command, cwd, base, main_root):
-      sessions.add(session)
+  last_marks = {}  # session -> (ns, host) of its last marker / その session の最後の目印
+  for session, ts, command, cwd, host in history.marker_rows(current):
+    if (session not in last_marks or ts > last_marks[session][0]) and marks_commander(command, cwd, base, main_root):
+      last_marks[session] = (ts, host)
   best = earlier_in_session(history, current, base, main_root)
-  for session in sessions:
-    end = history.session_end(session)
+  for session, mark in last_marks.items():
+    rows = history.session_rows(session)
+    end = mark if rows is None else marked_block_end(rows, base, main_root, leave_last=False)
     if end and (best is None or end[0] > best[0]):
       best = end
   return best
