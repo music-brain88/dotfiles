@@ -672,38 +672,55 @@ class History:
         self.SELECT + " and (cwd = ? or (cwd >= ? and cwd < ?))" + extra, (p, p + "/", p + "0", *args)).fetchall()
     return sorted(set(rows))
 
+  def typed_sql(self):
+    """The SQL of typed: 1 typed, 0 an agent's, null when the table does not say
+
+    typed の SQL の式。利用者が手で打った行が 1、エージェントが実行した行が 0、表から
+    分からない行が null。
+    atuin 18.24 fills author with the login name for a typed row (author_kind
+    is null), and with the agent's name for an agent's row (author_kind is
+    set). The columns are optional (#859): without them every row is null.
+    atuin 18.24 は、手打ちの行の author にログイン名を入れ(author_kind は空)、
+    エージェントの行の author にエージェントの名前を入れる(author_kind が入る)。
+    これらの列は無くてもよい(#859)。無ければ、全部の行が null になる。
+    """
+    if {"author", "author_kind"} <= self.columns:
+      return "case when author is null then null when author_kind is null then 1 else 0 end"
+    return "null"
+
   def marker_rows(self, exclude_session):
     """Rows that may name a commander, outside one session / 司令塔の目印になりうる行
 
     (session, timestamp, command, cwd, hostname)。
+    A row known to be typed is left out: a typed row never marks a commander
+    session (marked_block_end), and previous_session takes the last of these
+    rows when the session's rows cannot be read. A row that does not say who
+    ran it stays (the side that shows more).
+    手打ちと分かる行は外す。手打ちの行は司令塔のセッションの目印にならず
+    (marked_block_end)、previous_session は、session の行を読めないときにこれらの
+    行の最後を採るためである。だれが実行したかが分からない行は残す(出しすぎる側)。
     """
     like = " or ".join("instr(command, ?) > 0" for _ in MARKER_NEEDLES)
     return self.con.execute(
       "select session, timestamp, command, cwd, hostname from history where deleted_at is null"
-      f" and session != ? and ({like})", (exclude_session, *MARKER_NEEDLES)).fetchall()
+      f" and session != ? and ({like}) and ({self.typed_sql()}) is not 1",
+      (exclude_session, *MARKER_NEEDLES)).fetchall()
 
   def session_rows(self, session):
     """Rows of one session, oldest first, or None when they cannot be read
 
     1 つのセッションの行(古い順)。(timestamp, duration, command, cwd, hostname, typed)。
     typed is 1 for a row the user typed, 0 for a row an agent ran, and None when
-    the table does not say. atuin 18.24 fills author with the login name for
-    a typed row (author_kind is null), and with the agent's name for an
-    agent's row (author_kind is set). duration is -1 while a command runs.
-    The columns are optional (#859): without duration nothing is returned.
+    the table does not say (typed_sql). duration is -1 while a command runs.
+    The column is optional (#859): without duration nothing is returned.
     typed は、利用者が手で打った行が 1、エージェントが実行した行が 0、表から分からない
-    行が None。atuin 18.24 は、手打ちの行の author にログイン名を入れ(author_kind は
-    空)、エージェントの行の author にエージェントの名前を入れる(author_kind が入る)。
-    duration は、コマンドが動いているあいだ -1 である。これらの列は無くてもよい(#859)。
-    duration が無ければ何も返さない。
+    行が None(typed_sql)。duration は、コマンドが動いているあいだ -1 である。この列は
+    無くてもよい(#859)。duration が無ければ何も返さない。
     """
     if "duration" not in self.columns:
       return None
-    typed = "null"
-    if {"author", "author_kind"} <= self.columns:
-      typed = "case when author is null then null when author_kind is null then 1 else 0 end"
     return self.con.execute(
-      f"select timestamp, duration, command, cwd, hostname, {typed} from history"
+      f"select timestamp, duration, command, cwd, hostname, {self.typed_sql()} from history"
       " where deleted_at is null and session = ? order by timestamp", (session,)).fetchall()
 
 
@@ -1064,6 +1081,8 @@ def previous_session(history, base, main_root):
   in that shell after the commander ended, or run another repository's Claude
   Code there. Without the duration column session_rows gives nothing, and the
   time of the last marker of the session is used (the side that shows more).
+  marker_rows leaves out the rows known to be typed, so a typed marker is not
+  used there either.
   The own atuin session (ATUIN_SESSION, which atuin's shell integration
   exports) is read by earlier_in_session. The latest of them is returned.
   Without ATUIN_SESSION the own session cannot be told apart, so nothing is
@@ -1073,7 +1092,8 @@ def previous_session(history, base, main_root):
   その session の最後の行は使わない。司令塔を終えた後も、利用者はそのシェルで手打ちを
   続けたり、別のリポジトリの Claude Code を動かしたりしうる。duration の列が無いと
   session_rows は何も返さないので、その session の最後の目印の時刻を使う(出しすぎる
-  側)。自分の atuin の session(atuin のシェル連携が export する ATUIN_SESSION)は、
+  側)。marker_rows は手打ちと分かる行を外すので、ここでも手打ちの目印は使わない。
+  自分の atuin の session(atuin のシェル連携が export する ATUIN_SESSION)は、
   earlier_in_session で読む。それらのうち最も遅いものを返す。ATUIN_SESSION が無いと
   自分のセッションを見分けられないので、何も返さない。
   """

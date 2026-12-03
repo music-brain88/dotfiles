@@ -1071,6 +1071,18 @@ class AbsenceTest(Base):
     self.assertIn("留守のあいだ = 前のセッションの最後", out)
     self.assertIn("前のセッションの最後より後に 1 コマンド", out)
 
+  def test_typed_marker_without_the_duration_column_is_not_the_end(self):
+    """No duration column: a marker known to be typed is not the last marker either (PR #872 review)"""
+    wt = self.fx.worktree("late")
+    self._other(AS_OF + HOUR, self.RENAME)
+    self.fx.row(AS_OF + 2 * HOUR, self.REPORT, wt)
+    self._other(AS_OF + 3 * HOUR, 'herdr agent rename "$HERDR_PANE_ID" commander-proj', by="user")
+    self.fx.drop_column("duration")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn(f"留守のあいだ = 前のセッションの最後 {time.strftime('%m-%d %H:%M', time.gmtime(AS_OF + HOUR))}", out)
+    self.assert_report_is_an_event(out)
+
   def test_without_atuin_session_falls_back_to_as_of(self):
     self._moved_between()
     self.fx.commander_session(AS_OF - HOUR, AS_OF + 2 * HOUR, by="agent")
