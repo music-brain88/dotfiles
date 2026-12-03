@@ -13,7 +13,7 @@
 use crate::github::{fetch_reviews, GitHub};
 use crate::herdr::{show_notification, Herdr};
 use crate::keyring::{Keyring, KeyringState};
-use crate::report::{collect_rows, Row};
+use crate::report::{collect_rows, window_drift, Role, Row};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -27,7 +27,6 @@ use std::thread;
 use std::time::Duration;
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 30;
-pub const DEFAULT_THRESHOLDS: [u32; 3] = [50, 60, 80];
 pub const DEFAULT_REVIEWS_INTERVAL_SECS: u64 = 300;
 
 const AGENTS_FILE: &str = "agents.json";
@@ -44,11 +43,29 @@ const PRIVATE_MODE: u32 = 0o600;
 /// pane id は場所しか示さないので、session_id で記録の持ち主を見分ける。
 /// A pane's level and the session it was announced for. The level is the highest notified threshold
 /// not above the current pct. A pane id only names a place, so session_id tells whose record it is.
+///
+/// window_drift は、窓のずれ(Issue #868)をこの記録の間に知らせたか。段とは別の印にするのは、
+/// 前の版が書いた記録(司令塔や worker の 50 など)が残っていても、ずれの通知を取りこぼさないため。
+/// 鍵が無い記録は false として読み、false の間は書き出さないので、前の版もこのファイルを読める。
+/// 段に届かないまま窓のずれだけを知らせた記録は、threshold を NO_LEVEL(0)にする。null にしないのは、
+/// 前の版が threshold を整数としてしか読めないから。どの段も 0 より上なので、後で段を跨ぐと知らせる。
+/// window_drift tells whether a window drift (Issue #868) was announced under this record. It is
+/// separate from the level so that a record left by an earlier version (a 50 for a commander or a
+/// worker) never swallows the drift notice. A missing key reads as false and false is not written,
+/// so earlier versions can still read the file. A record that announced only a drift, below every
+/// threshold, has threshold NO_LEVEL (0): not null, since earlier versions read it as an integer
+/// only. Every threshold is above 0, so crossing one later still notifies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notified {
   pub threshold: u32,
   pub session_id: Option<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub window_drift: bool,
 }
+
+/// 段を持たない記録の threshold。窓のずれだけを知らせた記録が使う。
+/// The threshold of a record without a level, used by a record that announced only a drift.
+pub const NO_LEVEL: u32 = 0;
 
 pub type NotifyState = BTreeMap<String, Notified>;
 
@@ -72,10 +89,29 @@ impl WatchState {
   }
 }
 
+/// 通知の閾値の決め方。引数なしの起動は役割ごとの既定を使い、`--thresholds` を明示した起動は、
+/// 明示した値を全部の agent に使う(Issue #867)。
+/// How notice thresholds are chosen. Without arguments each role gets its default; an explicit
+/// `--thresholds` applies the given values to every agent (Issue #867).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Thresholds {
+  ByRole,
+  Fixed(Vec<u32>),
+}
+
+impl Thresholds {
+  fn for_role(&self, role: Role) -> &[u32] {
+    match self {
+      Self::ByRole => role.thresholds(),
+      Self::Fixed(values) => values,
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchOptions {
   pub interval: Duration,
-  pub thresholds: Vec<u32>,
+  pub thresholds: Thresholds,
   pub reviews_interval: Duration,
 }
 
@@ -107,7 +143,7 @@ pub fn parse_thresholds(text: &str) -> Result<Vec<u32>, String> {
   Ok(thresholds)
 }
 
-fn notice(row: &Row, pct: u32) -> Notice {
+fn notice(row: &Row, pct: u32, announce_drift: bool) -> Notice {
   let label = row.name.as_deref().unwrap_or(&row.pane_id);
   let place = row
     .cwd
@@ -118,10 +154,22 @@ fn notice(row: &Row, pct: u32) -> Notice {
       |name| name.to_string_lossy().into_owned(),
     );
   let status = row.agent_status.as_deref().unwrap_or("?");
+  // 窓のずれは、ふつうの段の通知と見分けが付くように題に書く
+  // A window drift goes into the title so it reads apart from an ordinary level notice
+  let title = if announce_drift {
+    format!("{label} context {pct}%: 窓が 400k でない")
+  } else {
+    format!("{label} context {pct}%")
+  };
+  let body = if announce_drift {
+    format!("{place} / {status} / --autocompact 400k が外れている")
+  } else {
+    format!("{place} / {status}")
+  };
   Notice {
     pane_id: row.pane_id.clone(),
-    title: format!("{label} context {pct}%"),
-    body: format!("{place} / {status}"),
+    title,
+    body,
   }
 }
 
@@ -136,7 +184,25 @@ fn notice(row: &Row, pct: u32) -> Notice {
 /// pane で別の session が 62% から始まっても、新しい session の閾値を知らせるため。
 /// A pane whose session_id changed is judged as if it had no record, so a new session starting at
 /// 62% in a pane notified at 80% by an earlier session still gets its own notice.
-pub fn plan(prev: &NotifyState, rows: &[Row], thresholds: &[u32]) -> (NotifyState, Vec<Notice>) {
+///
+/// 閾値は agent の役割(report::Role)ごとに選ぶ。記録の段は数で比べるので、前の版が書いた閾値
+/// (司令塔の 50 など)が残っていても、上に跨いでいない段を知らせず、跨いだ段を取りこぼさない。
+/// worker の窓のずれは、段に届いていなくても判定し、記録が続く間に 1 回だけ知らせる。分母が 1M より
+/// 大きいモデルや `--thresholds` を明示した起動では、境界が最小の閾値より下に来るため。記録は、段にも
+/// 境界にも届かなくなった周期に消え、その後もう一度境界を超えると、再び知らせる。窓のずれの題は、
+/// ずれを初めて知らせる通知だけに付け、その後に段を跨いだ通知はふつうの題にする。
+/// Thresholds are picked per role (report::Role). Levels compare as numbers, so a threshold left by
+/// an earlier version (a commander's 50) neither announces an uncrossed level nor hides a crossed
+/// one. A worker's window drift is judged even below every threshold, since a denominator above 1M
+/// or an explicit `--thresholds` can put the bound under the lowest one, and it is announced once
+/// while the record lasts. The record goes once the pct is below both every threshold and the
+/// bound; passing the bound again then announces again. Only the first drift notice carries the
+/// drift title; later level crossings get the ordinary one.
+pub fn plan(
+  prev: &NotifyState,
+  rows: &[Row],
+  thresholds: &Thresholds,
+) -> (NotifyState, Vec<Notice>) {
   let mut next = NotifyState::new();
   let mut notices = Vec::new();
   for row in rows {
@@ -160,18 +226,30 @@ pub fn plan(prev: &NotifyState, rows: &[Row], thresholds: &[u32]) -> (NotifyStat
       }
       continue;
     };
-    let Some(level) = thresholds.iter().copied().filter(|t| *t <= pct).max() else {
+    let role = Role::of(row.name.as_deref());
+    let level = thresholds
+      .for_role(role)
+      .iter()
+      .copied()
+      .filter(|t| *t <= pct)
+      .max();
+    let drift = window_drift(role, pct, row.context_window_size);
+    if level.is_none() && !drift {
       continue;
-    };
+    }
+    let drift_announced = last.is_some_and(|record| record.window_drift);
     next.insert(
       row.pane_id.clone(),
       Notified {
-        threshold: level,
+        threshold: level.unwrap_or(NO_LEVEL),
         session_id: row.session_id.clone(),
+        window_drift: drift || drift_announced,
       },
     );
-    if last.is_none_or(|record| level > record.threshold) {
-      notices.push(notice(row, pct));
+    let crossed = level.is_some_and(|level| last.is_none_or(|record| level > record.threshold));
+    let first_drift = drift && !drift_announced;
+    if crossed || first_drift {
+      notices.push(notice(row, pct, first_drift));
     }
   }
   (next, notices)
@@ -269,7 +347,7 @@ fn save_state(ctx_dir: &Path, state: &NotifyState) -> Result<(), String> {
 fn advance(
   herdr: &dyn Herdr,
   ctx_dir: &Path,
-  thresholds: &[u32],
+  thresholds: &Thresholds,
   prev: &NotifyState,
   now: DateTime<Utc>,
 ) -> Option<NotifyState> {
@@ -317,7 +395,7 @@ fn persist(ctx_dir: &Path, state: &mut WatchState) {
 pub fn tick(
   herdr: &dyn Herdr,
   ctx_dir: &Path,
-  thresholds: &[u32],
+  thresholds: &Thresholds,
   state: &mut WatchState,
   now: DateTime<Utc>,
 ) {
@@ -453,7 +531,9 @@ mod tests {
     NOTIFY_SHOWN_JSON, SEARCH_EMPTY_JSON, SEARCH_JSON,
   };
 
-  const THRESHOLDS: [u32; 3] = [50, 60, 80];
+  fn fixed() -> Thresholds {
+    Thresholds::Fixed(vec![50, 60, 80])
+  }
 
   fn row(pct: Option<u32>) -> Row {
     row_in("session-a", pct)
@@ -484,7 +564,7 @@ mod tests {
     sequence
       .iter()
       .map(|pct| {
-        let (next, notices) = plan(&state, &[row(*pct)], &THRESHOLDS);
+        let (next, notices) = plan(&state, &[row(*pct)], &fixed());
         state = next;
         notices.len()
       })
@@ -526,8 +606,8 @@ mod tests {
 
   #[test]
   fn dropping_below_every_threshold_clears_the_record() {
-    let (state, _) = plan(&NotifyState::new(), &[row(Some(62))], &THRESHOLDS);
-    let (state, notices) = plan(&state, &[row(Some(10))], &THRESHOLDS);
+    let (state, _) = plan(&NotifyState::new(), &[row(Some(62))], &fixed());
+    let (state, notices) = plan(&state, &[row(Some(10))], &fixed());
     assert!(state.is_empty());
     assert!(notices.is_empty());
     assert_eq!(counts(&[Some(62), Some(10), Some(52)]), [1, 0, 1]);
@@ -535,12 +615,12 @@ mod tests {
 
   #[test]
   fn a_vanished_agent_loses_its_record() {
-    let (state, _) = plan(&NotifyState::new(), &[row(Some(62))], &THRESHOLDS);
-    let (state, notices) = plan(&state, &[], &THRESHOLDS);
+    let (state, _) = plan(&NotifyState::new(), &[row(Some(62))], &fixed());
+    let (state, notices) = plan(&state, &[], &fixed());
     assert!(state.is_empty());
     assert!(notices.is_empty());
 
-    let (_, notices) = plan(&state, &[row(Some(62))], &THRESHOLDS);
+    let (_, notices) = plan(&state, &[row(Some(62))], &fixed());
     assert_eq!(notices.len(), 1);
   }
 
@@ -554,9 +634,9 @@ mod tests {
     let (state, _) = plan(
       &NotifyState::new(),
       &[row_in("session-a", Some(85))],
-      &THRESHOLDS,
+      &fixed(),
     );
-    let (state, notices) = plan(&state, &[row_in("session-b", Some(62))], &THRESHOLDS);
+    let (state, notices) = plan(&state, &[row_in("session-b", Some(62))], &fixed());
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].title, "worker-a context 62%");
     assert_eq!(
@@ -564,6 +644,7 @@ mod tests {
       Some(&Notified {
         threshold: 60,
         session_id: Some("session-b".to_string()),
+        window_drift: false,
       })
     );
   }
@@ -573,9 +654,9 @@ mod tests {
     let (state, _) = plan(
       &NotifyState::new(),
       &[row_in("session-a", Some(85))],
-      &THRESHOLDS,
+      &fixed(),
     );
-    let (state, notices) = plan(&state, &[row_in("session-b", None)], &THRESHOLDS);
+    let (state, notices) = plan(&state, &[row_in("session-b", None)], &fixed());
     assert!(state.is_empty());
     assert!(notices.is_empty());
   }
@@ -585,12 +666,12 @@ mod tests {
     let (state, _) = plan(
       &NotifyState::new(),
       &[row_in("session-a", Some(62))],
-      &THRESHOLDS,
+      &fixed(),
     );
     let mut mismatched = row_in("session-b", Some(85));
     mismatched.session_match = Some(false);
 
-    let (next, notices) = plan(&state, &[mismatched], &THRESHOLDS);
+    let (next, notices) = plan(&state, &[mismatched], &fixed());
 
     assert_eq!(next, state);
     assert!(notices.is_empty());
@@ -598,7 +679,7 @@ mod tests {
 
   #[test]
   fn the_notice_uses_the_name_and_the_cwd_basename() {
-    let (_, notices) = plan(&NotifyState::new(), &[row(Some(62))], &THRESHOLDS);
+    let (_, notices) = plan(&NotifyState::new(), &[row(Some(62))], &fixed());
     assert_eq!(notices[0].title, "worker-a context 62%");
     assert_eq!(notices[0].body, "dotfiles / working");
   }
@@ -607,7 +688,7 @@ mod tests {
   fn the_notice_falls_back_to_the_pane_id() {
     let mut unnamed = row(Some(62));
     unnamed.name = None;
-    let (_, notices) = plan(&NotifyState::new(), &[unnamed], &THRESHOLDS);
+    let (_, notices) = plan(&NotifyState::new(), &[unnamed], &fixed());
     assert_eq!(notices[0].title, "w1:p1 context 62%");
   }
 
@@ -616,6 +697,236 @@ mod tests {
     assert_eq!(parse_thresholds("80, 50,60,50").unwrap(), [50, 60, 80]);
     assert!(parse_thresholds("50,x").is_err());
     assert!(parse_thresholds("").is_err());
+  }
+
+  fn named(name: &str, pct: Option<u32>) -> Row {
+    Row {
+      name: Some(name.to_string()),
+      context_window_size: Some(1_000_000),
+      ..row(pct)
+    }
+  }
+
+  /// 役割ごとの既定の閾値で、名前の付いた agent の pct の列を流し、周期ごとの通知の件数を返す。
+  /// Feeds a named agent's pct values with the per-role defaults and returns notices per cycle.
+  fn counts_by_role(name: &str, sequence: &[u32]) -> Vec<usize> {
+    let mut state = NotifyState::new();
+    sequence
+      .iter()
+      .map(|pct| {
+        let (next, notices) = plan(&state, &[named(name, Some(*pct))], &Thresholds::ByRole);
+        state = next;
+        notices.len()
+      })
+      .collect()
+  }
+
+  #[test]
+  fn by_role_a_worker_is_notified_once_when_crossing_thirty() {
+    assert_eq!(
+      counts_by_role("claude-gauge", &[29, 30, 33, 36, 37]),
+      [0, 1, 0, 0, 0]
+    );
+  }
+
+  #[test]
+  fn by_role_a_commander_is_not_notified_at_thirty_or_fifty() {
+    assert_eq!(
+      counts_by_role("commander-dotfiles", &[30, 50, 59, 60, 70, 80]),
+      [0, 0, 0, 1, 0, 1]
+    );
+  }
+
+  #[test]
+  fn explicit_thresholds_apply_to_every_role() {
+    let mut state = NotifyState::new();
+    let mut seen = Vec::new();
+    for (name, pct) in [("commander-dotfiles", 50), ("claude-gauge", 30)] {
+      let (next, notices) = plan(&state, &[named(name, Some(pct))], &fixed());
+      state = next;
+      seen.push(notices.len());
+    }
+    assert_eq!(seen, [1, 0]);
+  }
+
+  fn record(threshold: u32) -> NotifyState {
+    NotifyState::from([(
+      "w1:p1".to_string(),
+      Notified {
+        threshold,
+        session_id: Some("session-a".to_string()),
+        window_drift: false,
+      },
+    )])
+  }
+
+  #[test]
+  fn a_commander_record_of_fifty_from_the_old_defaults_neither_misfires_nor_misses() {
+    let commander = |pct| named("commander-dotfiles", Some(pct));
+    let (state, notices) = plan(&record(50), &[commander(55)], &Thresholds::ByRole);
+    assert!(notices.is_empty());
+    assert!(state.is_empty());
+    let (_, notices) = plan(&state, &[commander(60)], &Thresholds::ByRole);
+    assert_eq!(notices.len(), 1);
+
+    // 前の版が 50 を知らせた後に 60 を跨いだ司令塔は、60 を 1 回知らせる
+    // A commander past 60 with only the old 50 announced gets the 60 notice once
+    let (_, notices) = plan(&record(50), &[commander(62)], &Thresholds::ByRole);
+    assert_eq!(notices.len(), 1);
+    let (_, notices) = plan(&record(60), &[commander(62)], &Thresholds::ByRole);
+    assert!(notices.is_empty());
+  }
+
+  #[test]
+  fn an_old_record_above_thirty_does_not_repeat_the_worker_notice() {
+    let (state, notices) = plan(
+      &record(50),
+      &[named("claude-gauge", Some(32))],
+      &Thresholds::ByRole,
+    );
+    assert!(notices.is_empty());
+    assert_eq!(state["w1:p1"].threshold, 30);
+  }
+
+  #[test]
+  fn a_worker_past_400k_is_told_once_that_its_window_is_not_400k() {
+    let mut state = NotifyState::new();
+    let mut titles = Vec::new();
+    for pct in [35, 39, 40, 45, 38, 42] {
+      let (next, notices) = plan(
+        &state,
+        &[named("claude-gauge", Some(pct))],
+        &Thresholds::ByRole,
+      );
+      state = next;
+      titles.push(notices.into_iter().map(|n| n.title).collect::<Vec<_>>());
+    }
+    assert_eq!(titles[0], ["claude-gauge context 35%"]);
+    assert!(titles[1].is_empty());
+    assert_eq!(titles[2], ["claude-gauge context 40%: 窓が 400k でない"]);
+    assert!(titles[3..].iter().all(Vec::is_empty), "{titles:?}");
+  }
+
+  #[test]
+  fn the_drift_notice_comes_back_after_the_record_is_cleared() {
+    assert_eq!(counts_by_role("claude-gauge", &[45, 10, 45]), [1, 0, 1]);
+  }
+
+  #[test]
+  fn a_record_from_the_old_version_does_not_swallow_the_drift_notice() {
+    let old: NotifyState =
+      serde_json::from_str(r#"{"w1:p1":{"threshold":50,"session_id":"session-a"}}"#).unwrap();
+    let (state, notices) = plan(
+      &old,
+      &[named("claude-gauge", Some(55))],
+      &Thresholds::ByRole,
+    );
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+      notices[0].title,
+      "claude-gauge context 55%: 窓が 400k でない"
+    );
+    assert_eq!(
+      notices[0].body,
+      "dotfiles / working / --autocompact 400k が外れている"
+    );
+    assert!(state["w1:p1"].window_drift);
+  }
+
+  #[test]
+  fn a_commander_or_an_unknown_window_gets_no_drift_notice() {
+    let (_, notices) = plan(
+      &NotifyState::new(),
+      &[named("commander-dotfiles", Some(85))],
+      &Thresholds::ByRole,
+    );
+    assert_eq!(notices[0].title, "commander-dotfiles context 85%");
+    let (state, notices) = plan(&NotifyState::new(), &[row(Some(45))], &Thresholds::ByRole);
+    assert_eq!(notices[0].title, "worker-a context 45%");
+    assert!(!state["w1:p1"].window_drift);
+  }
+
+  #[test]
+  fn a_record_without_drift_is_written_in_the_old_shape() {
+    let text = serde_json::to_string(&record(30)).unwrap();
+    assert_eq!(
+      text,
+      r#"{"w1:p1":{"threshold":30,"session_id":"session-a"}}"#
+    );
+  }
+
+  /// pct の列を流して、周期ごとの通知の題を返す。
+  /// Feeds pct values and returns the notice titles per cycle.
+  fn titles(
+    rows: impl Fn(u32) -> Row,
+    sequence: &[u32],
+    thresholds: &Thresholds,
+  ) -> Vec<Vec<String>> {
+    let mut state = NotifyState::new();
+    sequence
+      .iter()
+      .map(|pct| {
+        let (next, notices) = plan(&state, &[rows(*pct)], thresholds);
+        state = next;
+        notices.into_iter().map(|n| n.title).collect()
+      })
+      .collect()
+  }
+
+  fn in_window(window: u64) -> impl Fn(u32) -> Row {
+    move |pct| Row {
+      context_window_size: Some(window),
+      ..named("claude-gauge", Some(pct))
+    }
+  }
+
+  #[test]
+  fn a_worker_on_a_2m_window_hears_about_the_drift_below_thirty() {
+    let seen = titles(
+      in_window(2_000_000),
+      &[19, 21, 25, 30, 33],
+      &Thresholds::ByRole,
+    );
+    let none: [String; 0] = [];
+    assert_eq!(seen[0], none);
+    assert_eq!(seen[1], ["claude-gauge context 21%: 窓が 400k でない"]);
+    assert_eq!(seen[2], none);
+    assert_eq!(seen[3], ["claude-gauge context 30%"]);
+    assert_eq!(seen[4], none);
+  }
+
+  #[test]
+  fn a_drift_only_record_has_no_level_and_goes_below_the_bound() {
+    let window = in_window(2_000_000);
+    let (state, _) = plan(&NotifyState::new(), &[window(21)], &Thresholds::ByRole);
+    assert_eq!(
+      state["w1:p1"],
+      Notified {
+        threshold: NO_LEVEL,
+        session_id: Some("session-a".to_string()),
+        window_drift: true,
+      }
+    );
+    let (state, notices) = plan(&state, &[window(19)], &Thresholds::ByRole);
+    assert!(state.is_empty());
+    assert!(notices.is_empty());
+  }
+
+  #[test]
+  fn explicit_thresholds_still_hear_about_the_drift_at_forty() {
+    let seen = titles(in_window(1_000_000), &[39, 40, 45], &fixed());
+    let none: [String; 0] = [];
+    assert_eq!(seen[0], none);
+    assert_eq!(seen[1], ["claude-gauge context 40%: 窓が 400k でない"]);
+    assert_eq!(seen[2], none);
+  }
+
+  #[test]
+  fn only_the_first_drift_notice_carries_the_drift_title() {
+    let seen = titles(in_window(1_000_000), &[50, 60, 80], &fixed());
+    assert_eq!(seen[0], ["claude-gauge context 50%: 窓が 400k でない"]);
+    assert_eq!(seen[1], ["claude-gauge context 60%"]);
+    assert_eq!(seen[2], ["claude-gauge context 80%"]);
   }
 
   fn write_sidecar_file(ctx_dir: &Path, file: &str, pct: u32) {
@@ -655,8 +966,8 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     let notified = herdr.notified.borrow();
     assert_eq!(notified.len(), 1);
@@ -677,7 +988,7 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert!(herdr.notified.borrow().is_empty());
     assert!(state.current.is_empty());
@@ -694,7 +1005,7 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert_eq!(herdr.notified.borrow().len(), 1);
   }
@@ -706,7 +1017,7 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert_eq!(herdr.notified.borrow().len(), 1);
     let text = fs::read_to_string(dir.join(AGENTS_FILE)).unwrap();
@@ -721,7 +1032,7 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert!(herdr.notified.borrow().is_empty());
     assert!(state.current.is_empty());
@@ -733,11 +1044,11 @@ mod tests {
     write_pane(&dir, 62);
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     let mut restarted = WatchState::load(&dir);
     assert_eq!(restarted.current, state.current);
-    tick(&herdr, &dir, &THRESHOLDS, &mut restarted, now());
+    tick(&herdr, &dir, &fixed(), &mut restarted, now());
     assert_eq!(herdr.notified.borrow().len(), 1);
   }
 
@@ -750,12 +1061,12 @@ mod tests {
     let herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
     assert_eq!(level(&state), Some(60));
     assert!(state.saved.is_empty());
 
     fs::remove_dir(dir.join(STATE_FILE)).unwrap();
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert_eq!(state.saved, state.current);
     assert_eq!(load_state(&dir), state.current);
@@ -769,11 +1080,11 @@ mod tests {
     fs::create_dir(dir.join(STATE_FILE)).unwrap();
     let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     let mut state = WatchState::default();
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     fs::remove_dir(dir.join(STATE_FILE)).unwrap();
     herdr.list = Err("no herdr server is running".to_string());
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert_eq!(load_state(&dir), state.current);
   }
@@ -786,11 +1097,11 @@ mod tests {
     herdr.notify_result = Err("no server".to_string());
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
     assert!(state.current.is_empty());
 
     herdr.notify_result = Ok(NOTIFY_SHOWN_JSON.to_string());
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
     assert_eq!(level(&state), Some(60));
   }
 
@@ -802,11 +1113,11 @@ mod tests {
     herdr.notify_result = Ok(NOTIFY_NOT_SHOWN_JSON.to_string());
     let mut state = WatchState::default();
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
     assert!(state.current.is_empty());
 
     herdr.notify_result = Ok(NOTIFY_SHOWN_JSON.to_string());
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
     assert_eq!(level(&state), Some(60));
     assert_eq!(herdr.notified.borrow().len(), 2);
   }
@@ -819,6 +1130,7 @@ mod tests {
     let record = Notified {
       threshold: 60,
       session_id: None,
+      window_drift: false,
     };
     let current = NotifyState::from([("w3C:p1W".to_string(), record)]);
     let mut state = WatchState {
@@ -826,7 +1138,7 @@ mod tests {
       current,
     };
 
-    tick(&herdr, &dir, &THRESHOLDS, &mut state, now());
+    tick(&herdr, &dir, &fixed(), &mut state, now());
 
     assert_eq!(level(&state), Some(60));
     assert!(!dir.join(AGENTS_FILE).exists());

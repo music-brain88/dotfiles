@@ -73,8 +73,12 @@ herdr は、server を止めて起動し直したときに、Claude Code の pan
 
 この配線には、次の制約があります。
 
-- **起動フラグは復元されません。** herdr が組み立てる再開コマンドは `claude --resume <id>` だけです。`/wt` の作業者のように `--permission-mode` などのフラグを付けて起動した pane は、再開した後にそのフラグを失います。
+- **起動フラグは復元されません。** herdr が組み立てる再開コマンドは `claude --resume <id>` だけです。`/wt` の作業者のように `--permission-mode` などのフラグを付けて起動した pane は、再開した後にそのフラグを失います。herdr 0.9.5 の状態ファイル(`~/.config/herdr/session.json`)は、pane ごとに session ID を持ちますが、起動の引数を持ちません。`herdr agent start` で起動した pane も同じです。
+- **復元した worker の自動の要約の窓は、400k から 1M に変わります。** `/wt` の worker は `--autocompact 400k` で窓を 400k にしていますが、復元でこのフラグを失うと、窓はユーザー設定の最上位の `autoCompactWindow`(1M)になります。再開したセッションは、元のセッションの窓を引き継ぎません。2026-12-03 に Claude Code 2.1.335 で、`claude -p --autocompact 400k --debug-file <A>` で作ったセッションを、フラグなしの `claude -p --resume <id> --debug-file <B>` で再開し、debug ログの `effectiveWindow` が 380000 から 980000 に変わることを確かめました(Issue #868)。この実測は `-p` のセッションで行いました。対話のセッションで同じ結果になるかと、herdr が実際に復元した pane の起動の引数は、確かめていません。司令塔の窓は設定の既定で 1M なので、復元しても変わりません。
+- **窓が変わった worker には、`herdr-ctx` が気づきます。** worker の context が 400k トークン(分母が 1M なら 40%)を超えると、`herdr-ctx self` の助言と `herdr-ctx watch` の通知が、窓が 400k でないことを 1 行で知らせます(`tools/herdr-ctx/README.md` の「### self」)。ずれてから context が 400k を超えるまでは気づけません。
 - **`herdr integration status` は、フックを呼ぶエントリを見ません。** status はスクリプトの存在と版だけを見て `claude: current (vN)` と表示するので、エントリが無くても正常に見えます。エントリの有無は、上の検査で確かめます。
+
+再開のコマンドにフラグを足して、ずれ自体を防ぐ案(Issue #868 の案 C)は、Issue #868 の PR では採りませんでした。herdr 0.9.5 には、pane の再開のコマンドを報告する口(`herdr pane report-agent-session <pane> --source <ID> --agent <LABEL> ... -- <RESUME_ARG>...`)があります。この口を使うには、worker の pane だけに `--autocompact 400k` 付きの再開のコマンドを報告する自前のフックが要ります。herdr が配る `herdr-agent-state.sh` は、herdr の版が上がるたびに作り直されるので、手を入れられません。また、この口の効き方は確かめられていません。司令塔が後続の Issue で、隔離した herdr の server で確かめてから判断します。herdr が起動の引数を復元するようになったとき、または上の口の効き方を確かめられたときに、案 C を見直します。
 
 herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entries` が見つけます。スクリプトは flake の更新で自動的に新しい版になりますが、エントリは手書きなので、herdr が matcher などを変えるとずれます。ずれていれば `checks.herdr-claude-hook-entries` が生成物と手書きの差分を表示して落ちるので、表示に合わせて `.config/claude/settings.json` を直します。CI の `check` ジョブは `nix flake check --no-build` なのでこの検査を実行しませんが、`verify-docker` ジョブがコンテナの中でこの検査をビルドして実行します。そのため、週次の `flake.lock` の自動更新 PR で herdr の版が上がったときも、ずれていれば CI が落ちます。手元で `mise run nix:check` を実行すると、PR を出す前に同じ検査を走らせられます。herdr がスクリプトの形を変えて `python3` の置き換えが当たらなくなったときは、`substituteInPlace --replace-fail` が `pkgs.herdr-claude-hook` のビルドを落とします。このビルドの失敗は、CI の `verify-docker` ジョブでも起きます。
 

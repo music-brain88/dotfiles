@@ -304,8 +304,13 @@ worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔�
 
 司令塔の閾値 60%(手順9)は変えない。司令塔の窓は設定で 1M なので、要約は約 96.7% まで走らない。
 
+`herdr-ctx watch` は、引数なしの起動では、`self` と同じ上限の定数から役割ごとの通知の閾値を作る。worker は 30%、司令塔は 60% と 80% で 1 回ずつ通知を受ける(#867)。`watch` の通知は herdr の画面に出る通知で、pane への入力ではないので、司令塔の会話には届かない。司令塔が worker の使用率を確かめる手段は、今までどおり手順5(1) の `herdr-ctx list` である。
+
+起動のフラグ `--autocompact 400k` を失った worker の窓は、設定の既定の 1M になる。2026-12-03 に、`--autocompact 400k` で作ったセッションをフラグなしの `claude -p --resume <id>` で再開すると、debug ログの `effectiveWindow` が 380000 から 980000 に変わることを確かめた(#868)。再開したセッションは、元のセッションの窓を引き継がない。herdr が pane を `claude --resume <id>` で復元した worker は、この状態になる(`docs/reference/nix-modules.md` の「Claude Code の pane の復元」)。窓 1M の worker では、30% の根拠(要約が約 36.7% で走る)が当てはまらない。`herdr-ctx` は、worker の context が 400k トークン(分母が 1M なら 40%)を超えたら、窓が 400k でないと判断して、`self` の助言と `watch` の通知で 1 行知らせる(`tools/herdr-ctx/README.md` の「### self」)。worker はこの助言を受けたら、司令塔へ知らせる。
+
 **Constraints:**
-- **MUST**: 閾値を変えるときは、この節・手順5(1)・手順8・作業指示プロンプトのテンプレートの `## 制約`・`tools/herdr-ctx/src/report.rs` の `WORKER_LIMIT` と助言文・`tools/herdr-ctx/README.md` を同じ PR でそろえる。手順書と hook の助言が違う数字を言うと、worker と司令塔がどちらに従うかで迷う(#808)
+- **MUST**: 閾値を変えるときは、この節・手順5(1)・手順8・作業指示プロンプトのテンプレートの `## 制約`・`tools/herdr-ctx/src/report.rs` の `WORKER_LIMIT` と助言文・`tools/herdr-ctx/README.md`(「### self」と「### watch」の表)を同じ PR でそろえる。`herdr-ctx watch` の既定の通知の閾値は `WORKER_LIMIT` と `COMMANDER_LIMIT` から作るので、定数を直せば `watch` も同じ値に変わる。手順書と hook の助言と `watch` の通知が違う数字を言うと、worker と司令塔がどちらに従うかで迷う(#808・#867)
+- **MUST**: worker の自動の要約の窓(手順4の `--autocompact 400k`)を変えるときは、`tools/herdr-ctx/src/report.rs` の窓のずれの境界 `WORKER_WINDOW_TOKENS` と README の「### self」を同じ PR でそろえる。境界が窓より小さいと、正しく起動した worker にも窓のずれを知らせる(#868)
 
 #### 同一ファイルの並列編集(区画分け)
 
