@@ -47,10 +47,14 @@ const PRIVATE_MODE: u32 = 0o600;
 /// window_drift は、窓のずれ(Issue #868)をこの記録の間に知らせたか。段とは別の印にするのは、
 /// 前の版が書いた記録(司令塔や worker の 50 など)が残っていても、ずれの通知を取りこぼさないため。
 /// 鍵が無い記録は false として読み、false の間は書き出さないので、前の版もこのファイルを読める。
+/// 段に届かないまま窓のずれだけを知らせた記録は、threshold を NO_LEVEL(0)にする。null にしないのは、
+/// 前の版が threshold を整数としてしか読めないから。どの段も 0 より上なので、後で段を跨ぐと知らせる。
 /// window_drift tells whether a window drift (Issue #868) was announced under this record. It is
 /// separate from the level so that a record left by an earlier version (a 50 for a commander or a
 /// worker) never swallows the drift notice. A missing key reads as false and false is not written,
-/// so earlier versions can still read the file.
+/// so earlier versions can still read the file. A record that announced only a drift, below every
+/// threshold, has threshold NO_LEVEL (0): not null, since earlier versions read it as an integer
+/// only. Every threshold is above 0, so crossing one later still notifies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notified {
   pub threshold: u32,
@@ -58,6 +62,10 @@ pub struct Notified {
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub window_drift: bool,
 }
+
+/// 段を持たない記録の threshold。窓のずれだけを知らせた記録が使う。
+/// The threshold of a record without a level, used by a record that announced only a drift.
+pub const NO_LEVEL: u32 = 0;
 
 pub type NotifyState = BTreeMap<String, Notified>;
 
@@ -135,7 +143,7 @@ pub fn parse_thresholds(text: &str) -> Result<Vec<u32>, String> {
   Ok(thresholds)
 }
 
-fn notice(row: &Row, pct: u32, drift: bool) -> Notice {
+fn notice(row: &Row, pct: u32, announce_drift: bool) -> Notice {
   let label = row.name.as_deref().unwrap_or(&row.pane_id);
   let place = row
     .cwd
@@ -148,12 +156,12 @@ fn notice(row: &Row, pct: u32, drift: bool) -> Notice {
   let status = row.agent_status.as_deref().unwrap_or("?");
   // 窓のずれは、ふつうの段の通知と見分けが付くように題に書く
   // A window drift goes into the title so it reads apart from an ordinary level notice
-  let title = if drift {
+  let title = if announce_drift {
     format!("{label} context {pct}%: 窓が 400k でない")
   } else {
     format!("{label} context {pct}%")
   };
-  let body = if drift {
+  let body = if announce_drift {
     format!("{place} / {status} / --autocompact 400k が外れている")
   } else {
     format!("{place} / {status}")
@@ -179,11 +187,17 @@ fn notice(row: &Row, pct: u32, drift: bool) -> Notice {
 ///
 /// 閾値は agent の役割(report::Role)ごとに選ぶ。記録の段は数で比べるので、前の版が書いた閾値
 /// (司令塔の 50 など)が残っていても、上に跨いでいない段を知らせず、跨いだ段を取りこぼさない。
-/// worker の窓のずれは、段を持つ記録の間に 1 回だけ知らせる。段に届いていない agent は判定しない。
+/// worker の窓のずれは、段に届いていなくても判定し、記録が続く間に 1 回だけ知らせる。分母が 1M より
+/// 大きいモデルや `--thresholds` を明示した起動では、境界が最小の閾値より下に来るため。記録は、段にも
+/// 境界にも届かなくなった周期に消え、その後もう一度境界を超えると、再び知らせる。窓のずれの題は、
+/// ずれを初めて知らせる通知だけに付け、その後に段を跨いだ通知はふつうの題にする。
 /// Thresholds are picked per role (report::Role). Levels compare as numbers, so a threshold left by
 /// an earlier version (a commander's 50) neither announces an uncrossed level nor hides a crossed
-/// one. A worker's window drift is announced once per record that has a level; an agent below
-/// every threshold is not judged.
+/// one. A worker's window drift is judged even below every threshold, since a denominator above 1M
+/// or an explicit `--thresholds` can put the bound under the lowest one, and it is announced once
+/// while the record lasts. The record goes once the pct is below both every threshold and the
+/// bound; passing the bound again then announces again. Only the first drift notice carries the
+/// drift title; later level crossings get the ordinary one.
 pub fn plan(
   prev: &NotifyState,
   rows: &[Row],
@@ -213,28 +227,29 @@ pub fn plan(
       continue;
     };
     let role = Role::of(row.name.as_deref());
-    let Some(level) = thresholds
+    let level = thresholds
       .for_role(role)
       .iter()
       .copied()
       .filter(|t| *t <= pct)
-      .max()
-    else {
-      continue;
-    };
+      .max();
     let drift = window_drift(role, pct, row.context_window_size);
+    if level.is_none() && !drift {
+      continue;
+    }
     let drift_announced = last.is_some_and(|record| record.window_drift);
     next.insert(
       row.pane_id.clone(),
       Notified {
-        threshold: level,
+        threshold: level.unwrap_or(NO_LEVEL),
         session_id: row.session_id.clone(),
         window_drift: drift || drift_announced,
       },
     );
-    let crossed = last.is_none_or(|record| level > record.threshold);
-    if crossed || (drift && !drift_announced) {
-      notices.push(notice(row, pct, drift));
+    let crossed = level.is_some_and(|level| last.is_none_or(|record| level > record.threshold));
+    let first_drift = drift && !drift_announced;
+    if crossed || first_drift {
+      notices.push(notice(row, pct, first_drift));
     }
   }
   (next, notices)
@@ -838,6 +853,80 @@ mod tests {
       text,
       r#"{"w1:p1":{"threshold":30,"session_id":"session-a"}}"#
     );
+  }
+
+  /// pct の列を流して、周期ごとの通知の題を返す。
+  /// Feeds pct values and returns the notice titles per cycle.
+  fn titles(
+    rows: impl Fn(u32) -> Row,
+    sequence: &[u32],
+    thresholds: &Thresholds,
+  ) -> Vec<Vec<String>> {
+    let mut state = NotifyState::new();
+    sequence
+      .iter()
+      .map(|pct| {
+        let (next, notices) = plan(&state, &[rows(*pct)], thresholds);
+        state = next;
+        notices.into_iter().map(|n| n.title).collect()
+      })
+      .collect()
+  }
+
+  fn in_window(window: u64) -> impl Fn(u32) -> Row {
+    move |pct| Row {
+      context_window_size: Some(window),
+      ..named("claude-gauge", Some(pct))
+    }
+  }
+
+  #[test]
+  fn a_worker_on_a_2m_window_hears_about_the_drift_below_thirty() {
+    let seen = titles(
+      in_window(2_000_000),
+      &[19, 21, 25, 30, 33],
+      &Thresholds::ByRole,
+    );
+    let none: [String; 0] = [];
+    assert_eq!(seen[0], none);
+    assert_eq!(seen[1], ["claude-gauge context 21%: 窓が 400k でない"]);
+    assert_eq!(seen[2], none);
+    assert_eq!(seen[3], ["claude-gauge context 30%"]);
+    assert_eq!(seen[4], none);
+  }
+
+  #[test]
+  fn a_drift_only_record_has_no_level_and_goes_below_the_bound() {
+    let window = in_window(2_000_000);
+    let (state, _) = plan(&NotifyState::new(), &[window(21)], &Thresholds::ByRole);
+    assert_eq!(
+      state["w1:p1"],
+      Notified {
+        threshold: NO_LEVEL,
+        session_id: Some("session-a".to_string()),
+        window_drift: true,
+      }
+    );
+    let (state, notices) = plan(&state, &[window(19)], &Thresholds::ByRole);
+    assert!(state.is_empty());
+    assert!(notices.is_empty());
+  }
+
+  #[test]
+  fn explicit_thresholds_still_hear_about_the_drift_at_forty() {
+    let seen = titles(in_window(1_000_000), &[39, 40, 45], &fixed());
+    let none: [String; 0] = [];
+    assert_eq!(seen[0], none);
+    assert_eq!(seen[1], ["claude-gauge context 40%: 窓が 400k でない"]);
+    assert_eq!(seen[2], none);
+  }
+
+  #[test]
+  fn only_the_first_drift_notice_carries_the_drift_title() {
+    let seen = titles(in_window(1_000_000), &[50, 60, 80], &fixed());
+    assert_eq!(seen[0], ["claude-gauge context 50%: 窓が 400k でない"]);
+    assert_eq!(seen[1], ["claude-gauge context 60%"]);
+    assert_eq!(seen[2], ["claude-gauge context 80%"]);
   }
 
   fn write_sidecar_file(ctx_dir: &Path, file: &str, pct: u32) {
