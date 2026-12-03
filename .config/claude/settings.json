@@ -3,6 +3,7 @@
   "effortLevel": "xhigh",
   "autoMemoryDirectory": "~/Documents/Obsidian/AgentMemory/home",
   "idleCompaction": false,
+  "autoCompactWindow": 1000000,
   "attribution": {
     "commit": "",
     "pr": ""

@@ -58,6 +58,10 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
   WTLOAD_GPG      gpg_cache_check.sh    WTLOAD_MAIL  claude_mail.sh
   WTLOAD_CLAUDE_CMDLINE  a NUL-separated file read instead of /proc/$CLAUDE_PID/cmdline
                          /proc/$CLAUDE_PID/cmdline の代わりに読む、NUL 区切りのファイル
+  WTLOAD_CLAUDE_SETTINGS  the user settings read instead of $CLAUDE_CONFIG_DIR/settings.json
+                          (~/.claude/settings.json without CLAUDE_CONFIG_DIR)
+                          $CLAUDE_CONFIG_DIR/settings.json(無ければ ~/.claude/settings.json)の
+                          代わりに読むユーザー設定
   WTLOAD_SYNC_TIMEOUT, WTLOAD_INFO_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
   history.db is looked up as ATUIN_DB_PATH, then the "client db path" line of
   atuin info (only without ATUIN_DB_PATH, after atuin sync; it applies db_path
@@ -71,6 +75,7 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
@@ -118,17 +123,19 @@ RENAME_SCRIPT = "commander_rename.sh"
 LOAD_SCRIPT = "wtload.py"
 MARKER_NEEDLES = (RENAME_SCRIPT, LOAD_SCRIPT, "herdr agent rename")
 
-# The auto-compact window the commander is launched with (#865). Claude Code
-# 2.1.334 made "auto" 400k even on a 1M model, and /autocompact cannot save to the
-# read-only settings.json, so the commander is launched by claude_commander (fish)
-# with "--autocompact 1M". The window is not in the hook input or the statusline
-# input, so the script reads the launch arguments of its Claude Code process
-# ($CLAUDE_PID) instead. A later "/autocompact" inside the session is not seen.
-# 司令塔の自動の要約の窓(#865)。Claude Code 2.1.334 から、1M の窓のモデルでも auto は
-# 400k になった。/autocompact は読み取り専用の settings.json に保存できないので、司令塔は
-# fish の claude_commander で「--autocompact 1M」を付けて起動する。窓の値は hook の入力にも
-# statusline の入力にも無いので、スクリプトは自分を動かす Claude Code のプロセス
-# ($CLAUDE_PID)の起動の引数を読む。セッションの中で後から打った /autocompact は見えない。
+# The auto-compact window of the commander (#865, #869). Claude Code 2.1.334 made
+# "auto" 400k even on a 1M model. The user settings (.config/claude/settings.json,
+# deployed read-only to ~/.claude) set the top-level autoCompactWindow to 1M, so the
+# commander is a bare `claude`; workers pass "--autocompact 400k", and the flag wins
+# over the settings. The window is not in the hook input or the statusline input, so
+# the script reads the launch arguments of its Claude Code process ($CLAUDE_PID) and,
+# without the flag, the deployed user settings. A later "/autocompact" is not seen.
+# 司令塔の自動の要約の窓(#865・#869)。Claude Code 2.1.334 から、1M の窓のモデルでも auto は
+# 400k になった。ユーザー設定(.config/claude/settings.json。~/.claude に読み取り専用で配る)
+# の最上位の autoCompactWindow を 1M にしたので、司令塔は素の claude で起動する。worker は
+# 「--autocompact 400k」を渡し、フラグは設定に勝つ。窓の値は hook の入力にも statusline の
+# 入力にも無いので、スクリプトは自分を動かす Claude Code のプロセス($CLAUDE_PID)の起動の
+# 引数を読み、フラグが無ければ配備されたユーザー設定を読む。後から打った /autocompact は見えない。
 COMMANDER_WINDOW = 1_000_000
 WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 
@@ -1543,13 +1550,17 @@ def step_rename(ctx, rep):
 def window_tokens(value):
   """An --autocompact value as tokens; None for auto or an unknown form / トークン数に読む
 
-  Claude Code accepts 1M, 400k, 1000000 and 200 (shorthand for 200k).
-  Claude Code は 1M・400k・1000000・200(200k の省略形)を受け付ける。
+  Claude Code accepts 1M, 400k, 1000000 and 200 (shorthand for 200k). A number too
+  large for a float (inf) is None too, not an OverflowError (review of #870).
+  Claude Code は 1M・400k・1000000・200(200k の省略形)を受け付ける。float に収まらない
+  桁の数(無限大)も、OverflowError にせず None にする(#870 のレビュー)。
   """
   m = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", value.strip().lower().replace("_", ""))
   if not m:
     return None
   number, unit = float(m.group(1)), m.group(2)
+  if not math.isfinite(number):
+    return None
   if unit == "m":
     number *= 1_000_000
   elif unit == "k" or number < 1000:
@@ -1568,16 +1579,84 @@ def launch_window(argv):
   return value
 
 
+def user_settings_path():
+  """The deployed user settings / 配備されたユーザー設定の置き場"""
+  override = os.environ.get("WTLOAD_CLAUDE_SETTINGS")
+  if override:
+    return override
+  base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+  return os.path.join(base, "settings.json")
+
+
+def setting_tokens(value):
+  """An autoCompactWindow value of the settings as tokens; None if unreadable / 設定の値を読む
+
+  json.load reads 1e400 as inf and NaN as nan; both are None, not an exception (review of #870).
+  json.load は 1e400 を無限大、NaN を非数として読む。どちらも例外にせず None にする(#870 のレビュー)。
+  """
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, float) and not math.isfinite(value):
+    return None
+  if isinstance(value, (int, float)):
+    return int(value)
+  if isinstance(value, str):
+    return window_tokens(value)
+  return None
+
+
+def settings_window(path):
+  """(note, smaller) from the user settings; note is None when the window is 1M
+  ユーザー設定から窓を読む。1M なら note は None。smaller は「1M でない」と言い切れるとき True
+
+  Per-model values (modelSettings.<model>.autoCompactWindow) win over the top level,
+  and the script does not know the running model (no --model, or /model later), so any
+  per-model value below 1M makes the window unknown (it errs on warning too often).
+  モデル別の値は最上位に勝ち、スクリプトは動いているモデルを知らない。このため、どれかの
+  モデルに 1M より小さい値が在れば「確かめられない」に倒す(出しすぎる側に倒す)。
+  """
+  try:
+    with open(path, encoding="utf-8") as f:
+      settings = json.load(f)
+  except OSError as exc:
+    return f"ユーザー設定 {path} を読めない: {type(exc).__name__}", False
+  except ValueError:
+    return f"ユーザー設定 {path} が JSON として読めない", False
+  if not isinstance(settings, dict):
+    return f"ユーザー設定 {path} が JSON のオブジェクトでない", False
+  per_model = settings.get("modelSettings")
+  per_model = per_model if isinstance(per_model, dict) else {}
+  small = [f"{model} の {conf.get('autoCompactWindow')}" for model, conf in per_model.items()
+           if isinstance(conf, dict) and "autoCompactWindow" in conf
+           and (setting_tokens(conf["autoCompactWindow"]) or 0) < COMMANDER_WINDOW]
+  if small:
+    return (f"ユーザー設定の modelSettings に 1M より小さい autoCompactWindow が在る({'・'.join(small)})。"
+            "モデル別の値は最上位より優先され、スクリプトは動いているモデルを知らない"), False
+  if "autoCompactWindow" not in settings:
+    return f"起動に --autocompact が無く、ユーザー設定 {path} に autoCompactWindow が無い", False
+  top = settings["autoCompactWindow"]
+  tokens = setting_tokens(top)
+  if tokens is None:
+    return f"ユーザー設定の autoCompactWindow {top!r} が読めない形である", False
+  if tokens < COMMANDER_WINDOW:
+    # A per-model value of 1M or more may still apply / 1M 以上のモデル別の値が効くこともある
+    smaller = not any(isinstance(c, dict) and "autoCompactWindow" in c for c in per_model.values())
+    return f"ユーザー設定の autoCompactWindow {top} が 1M より小さい", smaller
+  return None, False
+
+
 def check_window(ctx, rep):
-  """1b. The commander's auto-compact window; one line only when it is not 1M or unknown (#865)
+  """1b. The commander's auto-compact window; one line only when it is not 1M or unknown (#865, #869)
   司令塔の自動の要約の窓を確かめる。1M でないときと、確かめられないときだけ 1 行出す
 
-  A launch without --autocompact (or with "auto") is not called "not 1M": the window
-  can also come from modelSettings or a later /autocompact, which the script does not
-  read. Outside Claude Code (no CLAUDE_PID) nothing is checked, the variable included.
-  --autocompact が無い起動(と auto)は「1M でない」と断定しない。窓は modelSettings や
-  後から打った /autocompact でも決まり、スクリプトはそれらを読まない。Claude Code の外
-  (CLAUDE_PID が無い)では、環境変数も含めて何も確かめない。
+  Precedence in Claude Code: the variable, the flag, then the settings. Without the flag
+  the script reads the deployed user settings only; the project settings, the managed
+  settings and the value of --settings are not read, and a --settings launch is unknown.
+  Outside Claude Code (no CLAUDE_PID) nothing is checked, the variable included.
+  Claude Code の優先順は、環境変数・フラグ・設定の順である。フラグが無ければ、スクリプトは
+  配備されたユーザー設定だけを読む。プロジェクトの設定・管理者の設定・--settings の値は読まず、
+  --settings で起動したセッションは「確かめられない」にする。Claude Code の外(CLAUDE_PID が
+  無い)では、環境変数も含めて何も確かめない。
   """
   if ctx.opts["no_rename"]:
     return
@@ -1587,13 +1666,15 @@ def check_window(ctx, rep):
     if not pid:
       return  # not run by Claude Code / Claude Code の外で呼ばれた
     path = f"/proc/{pid}/cmdline"
+  fix = ("次の司令塔は、--autocompact を付けずに素の claude で起動する"
+         "(wt/SKILL.md の手順 3「司令塔の起動」)")
   env_value = os.environ.get(WINDOW_ENV)
   if env_value:
-    # The variable wins over the flag / 環境変数はフラグより優先される
+    # The variable wins over the flag and the settings / 環境変数はフラグと設定より優先される
     tokens = window_tokens(env_value)
     if tokens is None or tokens < COMMANDER_WINDOW:
-      rep.note(f"環境変数 {WINDOW_ENV}={env_value} が起動のフラグより優先され、自動の要約の窓が 1M でない。"
-               "利用者に、この変数をシェルから外して claude_commander で起動し直してもらう")
+      rep.note(f"環境変数 {WINDOW_ENV}={env_value} が起動のフラグと設定より優先され、自動の要約の窓が 1M でない。"
+               "利用者に、この変数をシェルから外して素の claude で起動し直してもらう")
     return
   try:
     with open(path, "rb") as f:
@@ -1602,16 +1683,30 @@ def check_window(ctx, rep):
     rep.note(f"自動の要約の窓を確かめられなかった(Claude Code の起動の引数を読めない: {type(exc).__name__})")
     return
   value = launch_window(argv)
-  tokens = window_tokens(value) if value else None
-  if tokens is not None:
-    if tokens < COMMANDER_WINDOW:
-      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)。"
-               "次の司令塔は claude_commander で起動する(wt/SKILL.md の手順 3「司令塔の起動」)")
+  if value:
+    # The flag wins over the settings, "auto" included / フラグは auto も含めて設定に勝つ
+    tokens = window_tokens(value)
+    if tokens is None:
+      rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない(起動の --autocompact が {value} で、"
+               "設定の autoCompactWindow より優先される。auto はアカウントの既定の窓になり、"
+               f"2.1.334 では 400k だった)。{fix}")
+    elif tokens < COMMANDER_WINDOW:
+      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)。{fix}")
     return
-  why = f"起動の --autocompact が {value} である" if value else "起動に --autocompact が無い"
-  rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。窓は設定の modelSettings や"
-           "セッションの中の /autocompact でも決まり、スクリプトはそれらを読まない。何も指定が無ければ、"
-           "2.1.334 の既定の auto は 400k になる)。確実にするには、次の司令塔を claude_commander で起動する")
+  if any(a == "--settings" or a.startswith("--settings=") for a in argv):
+    rep.note("司令塔の自動の要約の窓が 1M かを確かめられない(起動に --settings が在り、"
+             f"スクリプトはその値を読まない。--settings の値はユーザー設定より優先される)。{fix}")
+    return
+  why, smaller = settings_window(user_settings_path())
+  if why is None:
+    return
+  if smaller:
+    rep.note(f"司令塔の自動の要約の窓が 1M でない({why})。"
+             "ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を 1000000 に戻して配備する")
+    return
+  rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。何も指定が無ければ、2.1.334 の既定の auto は"
+           " 400k になる)。.config/claude/settings.json の最上位に autoCompactWindow 1000000 が在り、"
+           "配備(mise run nix:switch)が済んでいるかを確かめる")
 
 
 def step_sync(ctx, rep):

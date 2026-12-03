@@ -1358,64 +1358,159 @@ class SideEffectTest(Base):
 
 
 # ---------------------------------------------------------------------------
-# The commander's auto-compact window (#865) / 司令塔の自動の要約の窓
+# The commander's auto-compact window (#865, #869) / 司令塔の自動の要約の窓
 # ---------------------------------------------------------------------------
 REPO = os.path.normpath(os.path.join(SKILLS, os.pardir, os.pardir, os.pardir))
+UNKNOWN = "注意: 司令塔の自動の要約の窓が 1M かを確かめられない("
+SMALLER = "注意: 司令塔の自動の要約の窓が 1M でない("
 
 
 class WindowTest(Base):
-  def _run(self, *argv, args=(), **env):
+  def _settings(self, settings, name="settings.json"):
+    """Write the user settings (a dict, or raw text) / ユーザー設定を書く"""
+    path = os.path.join(self.fx.tmp, name)
+    with open(path, "w", encoding="utf-8") as f:
+      f.write(settings if isinstance(settings, str) else json.dumps(settings))
+    return path
+
+  def _run(self, *argv, args=(), settings=None, **env):
+    """Run with the launch arguments argv; settings defaults to the deployed form
+    起動の引数 argv で走らせる。settings の既定は、配備されるユーザー設定の形"""
     path = os.path.join(self.fx.tmp, "cmdline")
     with open(path, "wb") as f:
       f.write(b"".join(a.encode() + b"\0" for a in argv))
+    if "WTLOAD_CLAUDE_SETTINGS" not in env:
+      env["WTLOAD_CLAUDE_SETTINGS"] = self._settings({"autoCompactWindow": 1000000} if settings is None else settings)
     self.fx.state()
     return self.notes(self.run_ok(*args, CLAUDE_PID="1", WTLOAD_CLAUDE_CMDLINE=path, **env))
+
+  def assert_unknown(self, notes, *needles):
+    self.assertEqual(len(notes), 1, notes)
+    self.assertTrue(notes[0].startswith(UNKNOWN), notes[0])
+    for needle in needles:
+      self.assertIn(needle, notes[0])
 
   def test_tokens(self):
     rows = {"1M": 1_000_000, "1m": 1_000_000, "400k": 400_000, "400K": 400_000,
             "1000000": 1_000_000, "1_000_000": 1_000_000, "200": 200_000, "1.5M": 1_500_000,
-            "auto": None, "": None, "foo": None}
+            "auto": None, "": None, "foo": None, "9" * 400: None, "9" * 400 + "k": None}
     for value, want in rows.items():
       with self.subTest(value=value):
         self.assertEqual(wtload.window_tokens(value), want)
 
-  def test_1m_is_silent(self):
+  def test_1m_flag_is_silent(self):
     for argv in (["claude", "--autocompact", "1M"], ["claude", "--autocompact=1000000"],
                  ["claude", "--autocompact", "400k", "--model", "x", "--autocompact", "1M"]):
       with self.subTest(argv=argv):
         self.assertEqual(self._run(*argv), [])
 
-  def test_missing_or_auto_is_unknown_not_smaller(self):
-    """No flag, auto or an unknown form: the window may come from settings, so no claim"""
-    rows = {("claude", "--model", "claude-fable-5-2"): "起動に --autocompact が無い",
-            ("claude", "--autocompact", "auto"): "起動の --autocompact が auto である",
-            ("claude", "--autocompact", "1M", "--autocompact", "auto"): "起動の --autocompact が auto である"}
-    for argv, why in rows.items():
-      with self.subTest(argv=argv):
-        notes = self._run(*argv)
-        self.assertEqual(len(notes), 1, notes)
-        self.assertTrue(notes[0].startswith("注意: 司令塔の自動の要約の窓が 1M かを確かめられない("), notes[0])
-        self.assertIn(why, notes[0])
-        self.assertIn("modelSettings", notes[0])
-        self.assertIn("claude_commander", notes[0])
-        self.assertNotIn("1M でない", notes[0])
+  def test_the_flag_wins_over_the_settings(self):
+    """A 1M flag is silent even with small settings / 1M のフラグは設定が小さくても黙る"""
+    self.assertEqual(self._run("claude", "--autocompact", "1M", settings={"autoCompactWindow": 400000}), [])
 
-  def test_smaller_window_and_the_last_value_wins(self):
+  def test_smaller_flag_and_the_last_value_wins(self):
     for argv in (["claude", "--autocompact", "400k"],
                  ["claude", "--autocompact", "1M", "--autocompact", "400k"]):
       with self.subTest(argv=argv):
         notes = self._run(*argv)
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {argv[-1]} が 1M より小さい)", notes[0])
+        self.assertIn(f"{SMALLER}起動の --autocompact {argv[-1]} が 1M より小さい)", notes[0])
+        self.assertIn("素の claude で起動する", notes[0])
 
-  def test_the_variable_wins_over_the_flag(self):
+  def test_auto_flag_is_unknown_even_with_1m_settings(self):
+    """--autocompact auto wins over the settings (measured on 2.1.335) / auto も設定に勝つ"""
+    for argv in (("claude", "--autocompact", "auto"), ("claude", "--autocompact", "1M", "--autocompact", "auto")):
+      with self.subTest(argv=argv):
+        self.assert_unknown(self._run(*argv), "起動の --autocompact が auto で", "設定の autoCompactWindow より優先される")
+
+  def test_no_flag_and_1m_settings_is_silent(self):
+    for settings in ({"autoCompactWindow": 1000000}, {"autoCompactWindow": 1500000},
+                     {"autoCompactWindow": "1M"},
+                     {"autoCompactWindow": 1000000, "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1000000}}},
+                     {"autoCompactWindow": 1000000, "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}):
+      with self.subTest(settings=settings):
+        self.assertEqual(self._run("claude", "--model", "claude-fable-5-2", settings=settings), [])
+
+  def test_no_flag_and_smaller_settings_is_not_1m(self):
+    notes = self._run("claude", settings={"autoCompactWindow": 400000})
+    self.assertEqual(len(notes), 1, notes)
+    self.assertTrue(notes[0].startswith(SMALLER + "ユーザー設定の autoCompactWindow 400000 が 1M より小さい)"), notes[0])
+
+  def test_smaller_settings_with_a_per_model_value_is_unknown(self):
+    """A per-model value of 1M or more may apply, so no claim / モデル別の値が効くかもしれない"""
+    notes = self._run("claude", settings={"autoCompactWindow": 400000,
+                                          "modelSettings": {"opus": {"autoCompactWindow": 1000000}}})
+    self.assert_unknown(notes, "autoCompactWindow 400000 が 1M より小さい")
+
+  def test_no_value_in_the_settings_is_unknown(self):
+    path = self._settings({"model": "fable"})
+    self.assert_unknown(self._run("claude", WTLOAD_CLAUDE_SETTINGS=path),
+                        f"ユーザー設定 {path} に autoCompactWindow が無い", "mise run nix:switch")
+
+  def test_unreadable_or_broken_settings_is_unknown(self):
+    rows = {os.path.join(self.fx.tmp, "none.json"): "を読めない: FileNotFoundError",
+            self._settings("{ not json", "broken.json"): "が JSON として読めない",
+            self._settings("[1]", "array.json"): "が JSON のオブジェクトでない",
+            self._settings({"autoCompactWindow": True}, "bool.json"): "autoCompactWindow True が読めない形である"}
+    for path, why in rows.items():
+      with self.subTest(path=path):
+        self.assert_unknown(self._run("claude", WTLOAD_CLAUDE_SETTINGS=path), why)
+
+  def test_values_that_are_not_finite_are_unknown(self):
+    """1e400 (inf) and NaN in the settings are unreadable values, not an unexpected failure
+    (review of #870) / 設定の 1e400(無限大)と NaN は、想定外の失敗ではなく「読めない形」になる"""
+    rows = {'{"autoCompactWindow": 1e400}': "autoCompactWindow inf が読めない形である",
+            '{"autoCompactWindow": NaN}': "autoCompactWindow nan が読めない形である",
+            '{"autoCompactWindow": 1000000, "modelSettings": {"opus": {"autoCompactWindow": 1e400}}}':
+              "modelSettings に 1M より小さい autoCompactWindow が在る(opus の inf)"}
+    for text, why in rows.items():
+      with self.subTest(text=text):
+        self.assert_unknown(self._run("claude", settings=text), why)
+
+  def test_a_flag_too_large_for_a_float_is_unknown(self):
+    """A digit string that overflows a float is unreadable too / float に収まらない桁の数も読めない形"""
+    self.assert_unknown(self._run("claude", "--autocompact", "9" * 400), "起動の --autocompact が 999")
+
+  def test_a_smaller_per_model_value_is_unknown(self):
+    """The script does not know the running model (#869) / 動いているモデルを知らない"""
+    for conf in ({"autoCompactWindow": 500000}, {"autoCompactWindow": "foo"}):
+      settings = {"autoCompactWindow": 1000000,
+                  "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1000000}, "claude-sonnet-5-5": conf}}
+      with self.subTest(conf=conf):
+        self.assert_unknown(self._run("claude", "--model", "claude-opus-5-5", settings=settings),
+                            "modelSettings に 1M より小さい autoCompactWindow が在る(claude-sonnet-5-5 の ",
+                            "動いているモデルを知らない")
+
+  def test_a_settings_launch_is_unknown(self):
+    for argv in (("claude", "--settings", '{"autoCompactWindow":1000000}'), ("claude", "--settings=/x.json")):
+      with self.subTest(argv=argv):
+        self.assert_unknown(self._run(*argv), "起動に --settings が在り")
+
+  def test_the_settings_path(self):
+    """$CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/settings.json / 設定の置き場"""
+    config = os.path.join(self.fx.tmp, "config")
+    home_claude = os.path.join(self.fx.home, ".claude")
+    for d in (config, home_claude):
+      os.makedirs(d, exist_ok=True)
+    with open(os.path.join(config, "settings.json"), "w") as f:
+      json.dump({"autoCompactWindow": 1000000}, f)
+    with open(os.path.join(home_claude, "settings.json"), "w") as f:
+      json.dump({"autoCompactWindow": 400000}, f)
+    self.assertEqual(self._run("claude", WTLOAD_CLAUDE_SETTINGS=None, CLAUDE_CONFIG_DIR=config), [])
+    notes = self._run("claude", WTLOAD_CLAUDE_SETTINGS=None)
+    self.assertEqual(len(notes), 1, notes)
+    self.assertIn("autoCompactWindow 400000 が 1M より小さい", notes[0])
+
+  def test_the_variable_wins_over_the_flag_and_the_settings(self):
     notes = self._run("claude", "--autocompact", "1M", CLAUDE_CODE_AUTO_COMPACT_WINDOW="500000")
     self.assertEqual(len(notes), 1, notes)
     self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000", notes[0])
-    self.assertEqual(self._run("claude", CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M"), [])
+    self.assertIn("素の claude で起動し直してもらう", notes[0])
+    self.assertEqual(self._run("claude", settings={"autoCompactWindow": 400000},
+                               CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M"), [])
 
   def test_no_rename_and_outside_claude_code_are_silent(self):
-    self.assertEqual(self._run("claude", args=("--no-rename",)), [])
+    self.assertEqual(self._run("claude", args=("--no-rename",), settings={}), [])
     self.fx.state()
     self.assertEqual(self.notes(self.run_ok()), [])  # no CLAUDE_PID / CLAUDE_PID が無い
 
@@ -1432,15 +1527,16 @@ class WindowTest(Base):
     self.assertEqual(len(notes), 1, notes)
     self.assertIn("自動の要約の窓を確かめられなかった", notes[0])
 
-  def test_the_launch_the_note_points_at_exists(self):
-    """The note names claude_commander and wt/SKILL.md「司令塔の起動」(string contract)"""
+  def test_the_repository_settings_give_the_commander_1m(self):
+    """String contract: the settings this repository deploys pass the check, and the
+    section the notes point at exists / このリポジトリが配る設定が検査を通り、注意が指す節が在る"""
+    path = os.path.join(REPO, ".config", "claude", "settings.json")
+    self.assertEqual(wtload.settings_window(path), (None, False))
+    with open(path, encoding="utf-8") as f:
+      self.assertGreaterEqual(json.load(f)["autoCompactWindow"], wtload.COMMANDER_WINDOW)
     with open(os.path.join(SKILLS, "wt", "SKILL.md"), encoding="utf-8") as f:
       skill = f.read()
     self.assertRegex(skill, r"(?m)^#### 司令塔の起動$")
-    self.assertIn("claude_commander", skill)
-    with open(os.path.join(REPO, ".config", "fish", "functions", "claude_commander.fish"), encoding="utf-8") as f:
-      fish = f.read()
-    self.assertRegex(fish, r"command claude --autocompact 1M \$argv")
 
 
 if __name__ == "__main__":

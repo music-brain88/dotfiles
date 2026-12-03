@@ -69,7 +69,7 @@ context 62% (pane w3C:p1W, model Fable 5.1, as of 21:34)
 | `commander-` で始まる | 60% | 次の worker の報告の節目で `/wtclose` を呼び、新しいセッションに交代する |
 | それ以外 | 30% | 差し戻しのラウンドを受ける前に、司令塔へ引き継ぎの準備を相談する |
 
-使用率の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体)である。分母は自動の要約(auto-compact)の窓ではない。worker は自動の要約の窓 400k で起動するので(`/wt` の SKILL.md の手順4)、分母が 1M のモデルでは、要約は約 36.7% で走る。worker の上限 30% は、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔の窓は 1M なので、司令塔の上限 60% は変えていない。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。
+使用率の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体)である。分母は自動の要約(auto-compact)の窓ではない。worker は起動のフラグ `--autocompact 400k` で自動の要約の窓 400k を明示して起動するので(`/wt` の SKILL.md の手順4)、分母が 1M のモデルでは、要約は約 36.7% で走る。worker の上限 30% は、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔は素の `claude` で起動し、窓はユーザー設定(`.config/claude/settings.json`)の最上位の `autoCompactWindow` で 1M に決まる(Issue #869)。司令塔の窓は 1M なので、司令塔の上限 60% は変えていない。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。
 
 `$HERDR_PANE_ID` か sidecar が無いときと使用率が null のときは、何も出さず終了コード 0 で終わる。sidecar を読めないときも同じである。使用率が 30%(2 つの上限の小さいほう)未満のときは、hook の実行を軽くするために `herdr` を呼ばない。`herdr` に繋がらないときは、1 行目の使用率だけを出して助言を省き、理由を stderr に 1 行書く。hook の主な役目は 1 行目の使用率を届けることなので、このときも終了コードは 0 である。
 
