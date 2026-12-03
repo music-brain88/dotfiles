@@ -69,9 +69,19 @@ context 62% (pane w3C:p1W, model Fable 5.1, as of 21:34)
 | `commander-` で始まる | 60% | 次の worker の報告の節目で `/wtclose` を呼び、新しいセッションに交代する |
 | それ以外 | 30% | 差し戻しのラウンドを受ける前に、司令塔へ引き継ぎの準備を相談する |
 
-使用率の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体)である。分母は自動の要約(auto-compact)の窓ではない。worker は起動のフラグ `--autocompact 400k` で自動の要約の窓 400k を明示して起動するので(`/wt` の SKILL.md の手順4)、分母が 1M のモデルでは、要約は約 36.7% で走る。worker の上限 30% は、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔は素の `claude` で起動し、窓はユーザー設定(`.config/claude/settings.json`)の最上位の `autoCompactWindow` で 1M に決まる(Issue #869)。司令塔の窓は 1M なので、司令塔の上限 60% は変えていない。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。
+使用率の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体)である。分母は自動の要約(auto-compact)の窓ではない。worker は起動のフラグ `--autocompact 400k` で自動の要約の窓 400k を明示して起動するので(`/wt` の SKILL.md の手順4)、分母が 1M のモデルでは、要約は約 36.7% で走る。worker の上限 30% は、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔は素の `claude` で起動し、窓はユーザー設定(`.config/claude/settings.json`)の最上位の `autoCompactWindow` で 1M に決まる(Issue #869)。司令塔の窓は 1M なので、司令塔の上限 60% は変えていない。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。上限の定数は `watch` の既定の通知の閾値にも使われるので(「### watch」参照)、上限を変えると `watch` の通知も変わる。
 
-`$HERDR_PANE_ID` か sidecar が無いときと使用率が null のときは、何も出さず終了コード 0 で終わる。sidecar を読めないときも同じである。使用率が 30%(2 つの上限の小さいほう)未満のときは、hook の実行を軽くするために `herdr` を呼ばない。`herdr` に繋がらないときは、1 行目の使用率だけを出して助言を省き、理由を stderr に 1 行書く。hook の主な役目は 1 行目の使用率を届けることなので、このときも終了コードは 0 である。
+worker(名前が `commander-` で始まらない agent)の context が 400k トークンを超えると、`self` は 30% の助言の後に、窓のずれを知らせる行を足す(Issue #868)。
+
+```text
+context が 400k トークンを超えたので、自動の要約の窓が 400k でない(起動の --autocompact 400k が外れている。herdr の復元の後など)。30% の閾値の根拠が当てはまらないことを司令塔へ知らせる(Issue #868)
+```
+
+窓 400k の worker は約 367k で自動の要約に入るので、context は 400k トークンを超えない。超えた worker は、起動のフラグ `--autocompact 400k` を失って、窓が設定の既定(1M)になっている。herdr が pane を `claude --resume <id>` で復元すると、こうなる(`docs/reference/nix-modules.md` の「Claude Code の pane の復元」)。境界はトークンで持ち、使用率との比較は sidecar の分母(`context_window_size`)から計算する。分母が 1M なら境界は 40% で、窓 400k の worker の sidecar が頭打ちになっていた 35〜37% より 3 ポイント上にある。分母が 400k 以下のモデルと、sidecar に分母が無いときは、判定しない。400k 以下のモデルでは `--autocompact 400k` がモデルの窓に丸められ、ずれ自体が起きないからである。司令塔は窓が設定で 1M なので、この判定の対象にしない。
+
+境界を 1M の分母の 40% に決め打ちする案は採らなかった。worker のモデルの窓が変わると、黙って判定が外れるからである。agent の起動の引数(`/proc/<pid>/cmdline`)を読んで `--autocompact` が無いことを見つける案(Issue #868 の案 B)も採らなかった。起動の引数の読み方が `/wtload` と `herdr-ctx` の 2 か所になり、`/proc` が無い機械では使えないからである。この判定は、ずれてから context が 400k を超えるまで気づけない。気づくのが遅いと分かったとき、または Claude Code が自動の要約の走る位置を変えたときに、見直す。
+
+`$HERDR_PANE_ID` か sidecar が無いときと使用率が null のときは、何も出さず終了コード 0 で終わる。sidecar を読めないときも同じである。使用率が 30%(2 つの上限の小さいほう)未満で、窓のずれの境界にも届かないときは、hook の実行を軽くするために `herdr` を呼ばない。分母が 1M より大きいモデルでは、窓のずれの境界が 30% より下に来るので、境界も条件に入れている。`herdr` に繋がらないときは、1 行目の使用率だけを出して助言を省き、理由を stderr に 1 行書く。hook の主な役目は 1 行目の使用率を届けることなので、このときも終了コードは 0 である。
 
 hook から呼ばれたときは、stdin の JSON の `session_id` と `transcript_path` を sidecar の値と照らす。同じ pane で新しいセッションが最初の statusline の更新より前に prompt を送ると、前のセッションの sidecar が残っているからである。どちらかの鍵が両方にあって一致すれば、sidecar を使う。どちらも一致しないときは、何も出さず終了コード 0 で終わり、stderr に「sidecar は別の session のもの」と 1 行書く。`transcript_path` を第 2 の鍵にするのは、`/remote-control` などで裏の job に乗ったセッションでは、TUI 側と backend 側で session id が違うことがあるからである。stdin に照合できる JSON が無いときは、照合せずに出す。stdin が端末か空のときと、JSON でないときと、鍵が無いときがこれに当たる。手で `herdr-ctx self` を打ったときも同じである。
 
@@ -98,7 +108,20 @@ herdr-ctx は、検索が途中で打ち切られた応答も失敗として扱�
 
 ### watch
 
-`herdr-ctx watch` は、常駐して 30 秒おきに `list` と同じ計算をする。結果を `~/.herdr/ctx/agents.json` に書き、50 / 60 / 80 % の閾値を下から上に跨いだ agent ごとに、`herdr notification show` で 1 回だけ知らせる。周期は `--interval <秒>` で、閾値は `--thresholds <カンマ区切り>` で変えられる。
+`herdr-ctx watch` は、常駐して 30 秒おきに `list` と同じ計算をする。結果を `~/.herdr/ctx/agents.json` に書き、閾値を下から上に跨いだ agent ごとに、`herdr notification show` で 1 回だけ知らせる。周期は `--interval <秒>` で変えられる。
+
+引数なしで起動した `watch` は、agent の役割ごとに次の表の閾値を使う(Issue #867)。役割の見分け方は `self` の助言と同じで、名前が `commander-` で始まれば司令塔、それ以外(名前が無い agent を含む)は worker である。閾値は `src/report.rs` の上限の定数(`COMMANDER_LIMIT`・`WORKER_LIMIT`)から作るので、上限を変えると `self` と `watch` の両方が変わる。
+
+| 役割 | 閾値 | 根拠 |
+|---|---|---|
+| 司令塔 | 60 / 80 % | 60% は `self` の交代の助言の上限である。80% は、60% で交代しないまま進んだ司令塔への 2 度目の通知である。司令塔の窓は 1M なので、80% でも要約まで約 167k の余白が残る |
+| worker | 30 % | `self` の引き継ぎの相談の上限である。窓 400k の worker は約 36.7% で自動の要約に入るので、それより上の閾値には届かない |
+
+`--thresholds <カンマ区切り>` を明示して起動した `watch` は、明示した値を役割によらず全部の agent に使う。
+
+全部の agent に 50 / 60 / 80 % を使っていた前の既定は、窓 400k の worker がどの閾値にも届かず、`self` と手順書が 30% を言う中で `watch` だけが 50% を待っていた。既定に 30 を足す案(Issue #867 の案 A)は採らなかった。窓 1M の司令塔にも要らない 30% の通知が出て、`watch` の既定と `self` の上限を別々に直すことになるからである。司令塔の 50% の通知を外したのは、手順書にも `self` の助言にも 50% に対応する決まりが無いからである。司令塔の交代の規則や worker の閾値が変わったときは、`report.rs` の上限の定数を直せば、この表も同じ値に変わる。
+
+worker の context が 400k トークンを超えると、`watch` は窓のずれを 1 回知らせる(Issue #868)。境界と根拠は「### self」と同じである。通知の題は `<名前> context <pct>%: 窓が 400k でない` で、本文の末尾に `--autocompact 400k が外れている` を足すので、ふつうの閾値の通知と見分けが付く。
 
 通知の判定は次の規則に従う。
 
@@ -111,6 +134,9 @@ herdr-ctx は、検索が途中で打ち切られた応答も失敗として扱�
 - pct が null の周期は、同じ session の記録を変えない。`/compact` の直後の null で同じ閾値を知らせ直さないためである。
 - 通知に失敗したときは、知らせた記録を残さず、次の周期でもう一度試す。herdr は通知を表示しなかったときも成功の応答を返すので、応答の `shown` が `true` でないときも失敗として扱う。
 - `notify_state.json` の保存に失敗したときは、メモリ上の記録を保ったまま、次の周期で保存をもう一度試す。
+- 記録の段は数で比べる。配備の前の版が書いた記録(たとえば司令塔の 50)が残っていても、誤った通知や取りこぼしは出ない。司令塔の記録が 50 のまま 55% の周期を迎えると、55% は司令塔のどの閾値にも届かないので、記録を消して何も知らせない。その後 60% を跨ぐと、1 回知らせる。worker の記録が 50 のまま 32% の周期を迎えると、記録を 30 に下げて何も知らせない。
+- 窓のずれは、段とは別の印(`window_drift`)で 1 回だけ知らせる。前の版の記録には印が無いので、記録が 50 の worker でも、ずれは 1 回知らせる。印は記録が消えるまで残るので、境界のまわりで pct が上下しても知らせ直さない。自動の要約などで pct がどの閾値よりも下がって記録が消えた後に、もう一度境界を超えると、再び知らせる。
+- 窓のずれは、段を持つ agent だけを判定する。引数なしの起動では、境界(分母が 1M なら 40%)は worker の閾値 30% より上にあるので、ずれた worker は必ず段を持つ。`--thresholds` を明示した起動では、境界が最小の閾値より下にあると、最小の閾値を跨ぐまでずれを知らせない。
 
 herdr のソケットに繋がらないときは、stderr に 1 行書いて次の周期まで待つ。このとき `agents.json` は更新しない。SIGTERM を受けると、`watch` はそのまま終了する。
 
@@ -148,7 +174,7 @@ sidecar のファイル名は、pane id の `:` を `_` に置き換えたもの
 
 `used_percentage` は statusline の入力の `context_window.used_percentage` をそのまま写した値である。入力に無いときは、statusline が `current_usage` から計算した値を書く。`total_input_tokens` は `current_usage` の 3 つのトークン数の合計である。
 
-`agents.json` は、`generated_at` と、`list` の 1 行と同じ形の要素を持つ配列 `agents` からなる。`notify_state.json` は、pane id をキーに、今いる閾値(`threshold`)とその閾値を知らせた session(`session_id`)の組を値に持つオブジェクトである。`watch` を再起動しても同じ通知を繰り返さないように、この状態をファイルに残す。
+`agents.json` は、`generated_at` と、`list` の 1 行と同じ形の要素を持つ配列 `agents` からなる。`notify_state.json` は、pane id をキーに、今いる閾値(`threshold`)とその閾値を知らせた session(`session_id`)の組を値に持つオブジェクトである。窓のずれを知らせた記録だけは、`"window_drift": true` も持つ。この鍵は `false` のとき書かないので、窓のずれを知らない前の版も同じファイルを読める。`watch` を再起動しても同じ通知を繰り返さないように、この状態をファイルに残す。
 
 `reviews.json` は、`herdr-ctx reviews` の出力と同じ形を持つ。盤面を映す窓がこのファイルを読むので、形を変えるときは窓の側も直す。次の例のリポジトリ名・題・作者は架空の値である。
 

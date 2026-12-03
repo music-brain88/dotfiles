@@ -16,14 +16,79 @@ const STALE_AFTER_MINUTES: i64 = 10;
 
 const COMMANDER_PREFIX: &str = "commander-";
 const COMMANDER_LIMIT: u32 = 60;
+/// 司令塔が 60% で交代しないまま進んだときに、watch が 2 度目に知らせる段。司令塔の窓は設定で 1M なので、
+/// 要約は約 96.7% まで走らず、80% でも約 167k の余白が残る。
+/// The second watch notice for a commander that went past 60% without handing over. Its window is
+/// 1M by the user setting, so compaction waits until about 96.7% and 80% still leaves about 167k.
+const COMMANDER_OVERDUE: u32 = 80;
 /// worker の上限。worker は自動の要約の窓 400k で動き、要約は分母 1M の pct で約 36.7% で走るので、
 /// 差し戻しの 1 ラウンド分(約 67k)の余白を残して 30% にする(Issue #865)。
 /// The worker limit. Workers run with a 400k auto-compact window, which compacts at about 36.7% of
 /// the 1M denominator, so 30% leaves about 67k, one review round (Issue #865).
 const WORKER_LIMIT: u32 = 30;
+/// worker の自動の要約の窓(`--autocompact 400k`)。窓 400k の worker の context は、約 367k で要約に
+/// 入るので、400k トークンを超えない。超えた worker は、窓が 400k ではない(起動のフラグが外れている。
+/// herdr が `claude --resume <id>` で復元した pane など。Issue #868)。境界はトークンで持ち、pct との
+/// 比較は分母(`context_window_size`)から計算する。分母が 1M なら 40% で、sidecar が頭打ちになっていた
+/// 35〜37% より 3 ポイント上にある。分母が 400k 以下のモデルでは判定しない。そのモデルでは
+/// `--autocompact 400k` がモデルの窓に丸められ、ずれ自体が起きないからである。
+/// The worker's auto-compact window (`--autocompact 400k`). Such a worker compacts at about 367k,
+/// so its context never passes 400k tokens; one that does has lost the flag (for example a pane
+/// herdr restored with `claude --resume <id>`, Issue #868). The bound is kept in tokens and turned
+/// into a pct with the denominator (`context_window_size`): 40% for 1M, three points above the 35-37%
+/// plateau. A denominator of 400k or less is not judged: the flag is clamped to the model's window
+/// there, and no drift can happen.
+const WORKER_WINDOW_TOKENS: u64 = 400_000;
 const COMMANDER_ADVICE: &str = "context が 60% を超えた。次の worker の報告の節目で /wtclose を呼び、新しいセッション(commander-<repo>-2)に交代する(Issue #784 の交代の規則)";
 const WORKER_ADVICE: &str =
   "context が 30% を超えた。差し戻しのラウンドを受ける前に司令塔へ引き継ぎの準備を相談する";
+const WINDOW_DRIFT_ADVICE: &str = "context が 400k トークンを超えたので、自動の要約の窓が 400k でない(起動の --autocompact 400k が外れている。herdr の復元の後など)。30% の閾値の根拠が当てはまらないことを司令塔へ知らせる(Issue #868)";
+
+/// agent の役割。名前が `commander-` で始まれば司令塔、それ以外(名前が無い agent を含む)は worker。
+/// self の助言と watch の既定の閾値は、この 1 つの判定を使う。
+/// An agent's role: a name starting with `commander-` is a commander, anything else (unnamed
+/// agents included) a worker. self's advice and watch's default thresholds share this one test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+  Commander,
+  Worker,
+}
+
+impl Role {
+  pub fn of(name: Option<&str>) -> Self {
+    if name.is_some_and(|name| name.starts_with(COMMANDER_PREFIX)) {
+      Self::Commander
+    } else {
+      Self::Worker
+    }
+  }
+
+  /// watch が引数なしで起動したときの通知の閾値。self の上限と同じ定数から作るので、上限を変えると
+  /// watch も変わる。司令塔の 50% は、手順書にも self の助言にも対応する決まりが無いので持たない。
+  /// watch's notice thresholds when started without arguments. They come from the same constants as
+  /// self's limits, so changing a limit moves watch too. A commander gets no 50%: neither the
+  /// runbook nor self's advice has a rule for it.
+  pub fn thresholds(self) -> &'static [u32] {
+    match self {
+      Self::Commander => &[COMMANDER_LIMIT, COMMANDER_OVERDUE],
+      Self::Worker => &[WORKER_LIMIT],
+    }
+  }
+}
+
+/// worker の pct が、窓 400k では届かない値かを判定する。分母が無いときは判定しない。
+/// Whether a worker's pct is out of reach for a 400k window. Without a denominator nothing is judged.
+pub fn window_drift(role: Role, pct: u32, window: Option<u64>) -> bool {
+  role == Role::Worker && beyond_worker_window(pct, window)
+}
+
+/// pct が 400k トークンを超えているか。pct は切り捨てなので、超えたと言えるのは pct が境界以上のとき。
+/// Whether pct is past 400k tokens. pct is truncated, so only a pct at or above the bound counts.
+fn beyond_worker_window(pct: u32, window: Option<u64>) -> bool {
+  window.is_some_and(|window| {
+    window > WORKER_WINDOW_TOKENS && u64::from(pct) * window >= WORKER_WINDOW_TOKENS * 100
+  })
+}
 
 /// list の 1 行。鍵の順はこの宣言の順で、値が無い鍵も null で出す。
 /// One list line. Keys follow this declaration order, and absent values are emitted as null.
@@ -245,13 +310,20 @@ fn belongs_to(sidecar: &Sidecar, hook: &HookInput) -> bool {
     )
 }
 
-fn advice(name: Option<&str>, pct: u32) -> Option<&'static str> {
-  let is_commander = name.is_some_and(|name| name.starts_with(COMMANDER_PREFIX));
-  if is_commander {
-    (pct >= COMMANDER_LIMIT).then_some(COMMANDER_ADVICE)
-  } else {
-    (pct >= WORKER_LIMIT).then_some(WORKER_ADVICE)
+/// 使用率の 1 行の後に足す助言。窓のずれの行は、30% の助言の後に足す。
+/// The advice lines after the usage line. The window drift line follows the 30% advice.
+fn advice(name: Option<&str>, pct: u32, window: Option<u64>) -> Vec<&'static str> {
+  let role = Role::of(name);
+  let mut lines = Vec::new();
+  match role {
+    Role::Commander if pct >= COMMANDER_LIMIT => lines.push(COMMANDER_ADVICE),
+    Role::Worker if pct >= WORKER_LIMIT => lines.push(WORKER_ADVICE),
+    _ => {}
   }
+  if window_drift(role, pct, window) {
+    lines.push(WINDOW_DRIFT_ADVICE);
+  }
+  lines
 }
 
 /// self の出力。None は「何も出さない」を表す。hook の主の価値は 1 行目の使用率で、助言は従なので、
@@ -286,12 +358,15 @@ where
     .unwrap_or_else(|| "?".to_string());
   let mut text = format!("context {pct}% (pane {pane_id}, model {model}, as of {as_of})\n");
 
-  // 役割が要るのは助言を足す可能性があるときだけ。hook は毎ターン走るので、下回る間は herdr を呼ばない
-  // The role only matters when advice may follow. The hook runs every turn, so skip herdr below it
-  if pct >= WORKER_LIMIT.min(COMMANDER_LIMIT) {
+  // 役割が要るのは助言を足す可能性があるときだけ。hook は毎ターン走るので、下回る間は herdr を呼ばない。
+  // 分母が 1M より大きいモデルでは、窓のずれの境界が 30% より下に来るので、境界も条件に入れる
+  // The role only matters when advice may follow. The hook runs every turn, so skip herdr below it.
+  // With a denominator above 1M the drift bound falls under 30%, so the bound counts too
+  let window = sidecar.context_window_size;
+  if pct >= WORKER_LIMIT.min(COMMANDER_LIMIT) || beyond_worker_window(pct, window) {
     match get_agent(herdr, pane_id) {
       Ok(agent) => {
-        if let Some(line) = advice(agent.name.as_deref(), pct) {
+        for line in advice(agent.name.as_deref(), pct, window) {
           text.push_str(line);
           text.push('\n');
         }
@@ -532,6 +607,77 @@ mod tests {
     self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap()
   }
 
+  /// 分母(context_window_size)を持つ sidecar で self を走らせる。
+  /// Runs self on a sidecar that carries a denominator (context_window_size).
+  fn report_in_window(name: &str, pct: u32, window: u64) -> String {
+    let dir = temp_dir(&format!("self-window-{name}-{pct}-{window}"));
+    let text = format!(
+      r#"{{"used_percentage":{pct},"context_window_size":{window},"model_name":"Fable 5.1","updated_at":"2026-11-05T12:34:56Z"}}"#
+    );
+    fs::write(sidecar_path(&dir, "w3C:p1W"), text).unwrap();
+    let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
+    herdr.get = Ok(AGENT_GET_JSON.replace("commander-dotfiles", name));
+    self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap()
+  }
+
+  #[test]
+  fn a_worker_past_400k_tokens_is_told_its_window_is_not_400k() {
+    let below = report_in_window("claude-herdr-ctx-gauge", 39, 1_000_000);
+    assert_eq!(below.lines().skip(1).collect::<Vec<_>>(), [WORKER_ADVICE]);
+    let above = report_in_window("claude-herdr-ctx-gauge", 40, 1_000_000);
+    assert_eq!(
+      above.lines().skip(1).collect::<Vec<_>>(),
+      [WORKER_ADVICE, WINDOW_DRIFT_ADVICE]
+    );
+  }
+
+  #[test]
+  fn the_drift_line_differs_from_the_thirty_percent_line() {
+    assert_ne!(WINDOW_DRIFT_ADVICE, WORKER_ADVICE);
+    assert!(WINDOW_DRIFT_ADVICE.contains("400k"));
+    assert!(!WORKER_ADVICE.contains("400k"));
+  }
+
+  #[test]
+  fn a_commander_is_never_told_about_the_worker_window() {
+    let text = report_in_window("commander-dotfiles", 70, 1_000_000);
+    assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), [COMMANDER_ADVICE]);
+    assert!(!window_drift(Role::Commander, 99, Some(1_000_000)));
+  }
+
+  #[test]
+  fn the_drift_bound_follows_the_denominator() {
+    assert!(!window_drift(Role::Worker, 39, Some(1_000_000)));
+    assert!(window_drift(Role::Worker, 40, Some(1_000_000)));
+    // 窓が 400k 以下のモデルは判定しない / a window of 400k or less is not judged
+    assert!(!window_drift(Role::Worker, 100, Some(400_000)));
+    assert!(!window_drift(Role::Worker, 100, Some(200_000)));
+    assert!(window_drift(Role::Worker, 20, Some(2_000_000)));
+    // 分母が無ければ判定しない / no denominator, no verdict
+    assert!(!window_drift(Role::Worker, 99, None));
+  }
+
+  #[test]
+  fn self_asks_herdr_below_thirty_when_the_drift_bound_is_lower() {
+    let text = report_in_window("claude-herdr-ctx-gauge", 20, 2_000_000);
+    assert_eq!(
+      text.lines().skip(1).collect::<Vec<_>>(),
+      [WINDOW_DRIFT_ADVICE]
+    );
+  }
+
+  #[test]
+  fn roles_get_their_default_notice_thresholds_from_the_limits() {
+    assert_eq!(Role::of(Some("commander-dotfiles")), Role::Commander);
+    assert_eq!(Role::of(Some("claude-herdr-ctx-gauge")), Role::Worker);
+    assert_eq!(Role::of(None), Role::Worker);
+    assert_eq!(
+      Role::Commander.thresholds(),
+      [COMMANDER_LIMIT, COMMANDER_OVERDUE]
+    );
+    assert_eq!(Role::Worker.thresholds(), [WORKER_LIMIT]);
+  }
+
   #[test]
   fn commander_gets_the_handover_line_from_sixty() {
     assert_eq!(report_for("commander-dotfiles", 59).lines().count(), 1);
@@ -548,8 +694,8 @@ mod tests {
 
   #[test]
   fn an_unnamed_agent_counts_as_a_worker() {
-    assert_eq!(advice(None, 30), Some(WORKER_ADVICE));
-    assert_eq!(advice(None, 29), None);
+    assert_eq!(advice(None, 30, None), [WORKER_ADVICE]);
+    assert!(advice(None, 29, None).is_empty());
   }
 
   fn identified(session_id: Option<&str>, transcript_path: Option<&str>) -> Sidecar {
