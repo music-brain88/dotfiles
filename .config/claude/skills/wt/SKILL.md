@@ -11,7 +11,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 
 司令塔はセッションを締めるときに `wtclose` を呼ぶ。締めの条件は、`wtclose` の Stop hook が呼ぶ検問スクリプトが確かめる(#658)。
 
-司令塔のセッションは、fish の関数 `claude_commander` で起動する(手順3「司令塔の起動」。#865)。
+司令塔のセッションは、素の `claude` で起動する。自動の要約の窓は、ユーザー設定で 1M に決まる(手順3「司令塔の起動」。#865・#869)。
 
 司令塔は、新しいセッションで前のセッションの続きを始めるときに、最初に `wtload` を呼ぶ。`wtload` は、司令塔の名前を付け直し(手順3「司令塔の自己命名」と同じスクリプト)、状態ファイルを現物と atuin の履歴に突き合わせて、作業単位ごとの現況と次の入口を出す(#842)。
 
@@ -42,16 +42,41 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 
 #### 司令塔の起動
 
-司令塔のセッションは、fish の関数 `claude_commander`(`.config/fish/functions/claude_commander.fish`)で起動する。この関数は、`claude` に `--autocompact 1M` を付けて起動し、自動の要約(auto-compact)の窓を 1M にする(#865)。Claude Code 2.1.334 から、1M の窓のモデルでも窓の既定(`auto`)は 400k になり、約 367k で自動の要約が走る。司令塔は決定者とのやり取りの経緯(何をいつ決めたか、どの質問が未回答か)を会話の中に持つので、司令塔は窓を 1M にして要約を遅らせる。`/autocompact` と `/config` は窓の値を読み取り専用の `~/.claude/settings.json` に保存できないので、司令塔は起動のフラグで窓を渡す(`docs/how-to/troubleshoot-nix.md` の「Claude Code の `/autocompact` と `/config` が設定を保存できない」参照)。worker の窓は 400k で、手順4「pane の用意とエージェント起動」の `herdr agent start` の引数で渡す。
+司令塔のセッションは、素の `claude` で起動する。自動の要約(auto-compact)の窓は、ユーザー設定(`.config/claude/settings.json`。home-manager が `~/.claude/settings.json` に配る)の最上位の `"autoCompactWindow": 1000000` で 1M に決まる(#869)。Claude Code 2.1.334 から、1M の窓のモデルでも窓の既定(`auto`)は 400k になり、約 367k で自動の要約が走る。司令塔は決定者とのやり取りの経緯(何をいつ決めたか、どの質問が未回答か)を会話の中に持つので、司令塔は窓を 1M にして要約を遅らせる。worker の窓は 400k で、手順4「pane の用意とエージェント起動」の `herdr agent start` の引数 `--autocompact 400k` で明示する。起動のフラグは設定に勝つので、worker の窓は設定の 1M にならない。`/autocompact` と `/config` は、窓の値を読み取り専用の `~/.claude/settings.json` に保存できない(`docs/how-to/troubleshoot-nix.md` の「Claude Code の `/autocompact` と `/config` が設定を保存できない」参照)。窓の既定を変えるときは、`.config/claude/settings.json` を直して配備する。
 
 ```fish
-claude_commander
+claude
 ```
 
+窓の決まり方は、2026-12-03 に司令塔と worker が `claude -p --no-session-persistence --debug-file <ファイル>` の debug ログの `effectiveWindow` で確かめた(Claude Code 2.1.334 と 2.1.335)。
+
+| 条件 | `effectiveWindow` |
+|---|---|
+| ログイン済みのアカウントで、窓の指定なし | 380000(既定の 400k) |
+| ログイン済みのアカウントで、`--settings '{"autoCompactWindow":1000000}'` | 980000(1M) |
+| 同じ `--settings` と `--autocompact 400k` | 380000(フラグが設定に勝つ) |
+| 隔離した `CLAUDE_CONFIG_DIR` に、このリポジトリの `settings.json`(最上位の `autoCompactWindow` が 1000000)を写したもの | 980000 |
+| 同じ設定と `--autocompact 400k` | 380000 |
+| 隔離した `CLAUDE_CONFIG_DIR` の設定の最上位の `autoCompactWindow` が 500000 | 480000 |
+| 同じ設定と `--autocompact 400k` | 380000 |
+| 同じ設定と `--autocompact auto` | 980000(隔離した環境の既定。フラグの `auto` も設定に勝つ) |
+| 設定の `modelSettings.<モデル>.autoCompactWindow` が 500000 と `--autocompact 400k` | 380000(フラグはモデル別の値にも勝つ) |
+
+優先順は、環境変数 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`、起動のフラグ `--autocompact`、設定の順である。設定の中では、モデル別の `modelSettings.<モデル>.autoCompactWindow` が最上位より優先される。ログインしていない隔離した環境では、窓の指定なしでも `effectiveWindow` は 980000 になるので、設定の効き方は 500000 のような別の値で確かめる。
+
+決定者は 2026-12-03 に、次の表の「採る」の形に決めた(#869)。評価軸は、役割(司令塔か worker か)で窓が分かれるか、崩れたときに気づけるか、司令塔の起動に覚えることが要るか、の 3 つである。
+
+| 案 | 形 | 役割で分かれるか | 崩れ方と、気づけるか | 司令塔の起動 |
+|---|---|---|---|---|
+| 採らない(#866 の形) | 2026-12-03 の PR #866 では、司令塔を `claude_commander` という fish の関数(`claude --autocompact 1M` を実行する)で起動していた。worker は `--autocompact 400k` | 分かれる | 素の `claude` で起動した司令塔の窓が 400k になる。`/wtload` の注意で気づける | 別の名前を覚える |
+| 採る | 設定の最上位で既定を 1M にし、worker は `--autocompact 400k` | 分かれる | 起動のフラグを失った worker(herdr が `claude --resume <id>` で復元した pane)の窓が 1M になる。気づく仕組みは `herdr-ctx` の側に足す(#867・#868) | 素の `claude` |
+| 採らない | 設定の `modelSettings` でモデルごとに決める | 分かれない。司令塔と worker のモデルを入れ替えた日に、値も逆になる | 何も出ずに逆になる | 素の `claude` |
+
+採る形では、`/wt` を使わないふだんのセッションの窓も 1M になる。決定者は、これを承知で決めた。司令塔は、Claude Code が窓の優先順(環境変数・フラグ・設定)や設定のキーの名前を変えたとき、または herdr がフラグを失った worker の窓を見つけられないと分かったときに、この形を見直す。
+
 **Constraints:**
-- **MUST**: 司令塔は、素の `claude` ではなく `claude_commander` で起動する。`claude_commander` に続けて書いた引数(`--model`・`-c` など)は、そのまま `claude` に渡る。素の `claude` で起動したセッションの窓は、既定の 400k になる。`/wtload` は、司令塔のセッションの起動の引数を読み、1M より小さい `--autocompact` が在るときは「窓が 1M でない」の注意を、`--autocompact` が無いか `auto` のときは「窓が 1M かを確かめられない」の注意を、1 行出す(窓は設定の `modelSettings` やセッションの中の `/autocompact` でも決まり、`/wtload` はそれらを読まないので、後者は断定しない)
-- **MUST NOT**: 関数の名前を `claude` にしない(素の `claude` を上書きしない)。`herdr agent start --kind claude` は、worker の pane の fish に素の `claude …` を打ち込んで起動する(2026-12-03 に fish の履歴と worker のプロセスの argv で確かめた)。`claude` という名前の関数は worker の起動にも効き、worker の窓まで 1M にしてしまう。`claude -p` のような別の使い方の窓も変わる
-- **MUST NOT**: 環境変数 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` をシェルに export しない。この変数は起動のフラグより優先される(2026-12-03 に `--autocompact 1M` と `CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000` を両方渡して、窓が 500k になることを確かめた)。pane が環境を引き継ぐと、司令塔と worker の窓が同じ値になる。`claude_commander` は、この変数が設定されているときに stderr に 1 行の警告を出す
+- **MUST**: 司令塔は、`--autocompact` を付けずに素の `claude` で起動する。`--model`・`-c` などの引数は付けてよい。`/wtload` は、司令塔のセッションの起動の引数と配備されたユーザー設定を読み、窓が 1M でないと分かったときは「窓が 1M でない」の注意を、1M かを決められないとき(ユーザー設定に値が無い、`modelSettings` に 1M より小さい値が在る、など)は「窓が 1M かを確かめられない」の注意を、1 行出す(`/wtload` の SKILL.md の「窓の確かめ方と、確かめられないこと」参照)
+- **MUST NOT**: 環境変数 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` をシェルに export しない。この変数は起動のフラグと設定より優先される(2026-12-03 に `--autocompact 1M` と `CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000` を両方渡して、窓が 500k になることを確かめた)。pane が環境を引き継ぐと、司令塔と worker の窓が同じ値になる
 
 #### 司令塔の自己命名
 
@@ -228,7 +253,7 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 - **MUST**: 作業者モデル(`--model <model>`)は下記「作業者モデルの選択基準」で決め、既定は `claude-opus-5-5`(司令塔=メインセッションが計画とレビュー、作業者が実装を担う分業は変わらない)。ユーザーが入力内で別モデルを指定した場合はそれに従う
 - **MUST**: `--permission-mode auto` で起動する。定型操作は自動承認され、判断が必要な操作だけが blocked として表面化する
 - **MUST NOT**: `--dangerously-skip-permissions` は使わない(監督を全て外すのではなく、エスカレーションのレーンを残すのが目的)
-- **MUST**: `--autocompact 400k` を付けて起動する。worker の自動の要約の窓を、モデルの既定ではなく役割で 400k に決めるためである。司令塔(手順3「司令塔の起動」)は 1M で、worker と司令塔のモデルを入れ替えた日も、窓は役割に付いて変わらない。worker の context の閾値(30%)は、この 400k の窓から決めている(下記「worker の自動の要約の窓と context の閾値」参照)
+- **MUST**: `--autocompact 400k` を付けて起動する。worker の自動の要約の窓を、設定の既定(1M)ではなく役割で 400k に決めるためである。起動のフラグは設定に勝つ(手順3「司令塔の起動」の実測の表)。司令塔は設定の 1M で動き、worker と司令塔のモデルを入れ替えた日も、窓は役割に付いて変わらない。このフラグを付け忘れた worker の窓は、設定の 1M になる。worker の context の閾値(30%)は、この 400k の窓から決めている(下記「worker の自動の要約の窓と context の閾値」参照)
 - **MUST**: それでも blocked が発生した場合、司令塔は代理承認できない(Claude Code が禁止している)。司令塔の責務は「即検知して人間に知らせる」まで(#332 の対話プロトコル参照)
 - **MUST**: auto mode 起動がハーネス(auto mode 分類器)に拒否された場合、AskUserQuestion 等でユーザーに auto mode 起動の許可を明示的に確認してから再実行する(詳細: Troubleshooting「auto mode 起動の拒否」参照)
 - **MUST NOT**: タスクが曖昧な場合は起動しない。**MUST**: その場合は workspace の準備完了だけ報告して終わる
@@ -277,7 +302,7 @@ worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔�
 
 司令塔は、次のどれかが起きたら 30% を見直す。Claude Code が窓の既定や `--autocompact` の効き方を変えたとき。`herdr-ctx` の `pct` の分母が変わったとき(statusline の入力の `used_percentage` の定義が変わったときを含む)。worker のモデルの窓が 1M でなくなったとき(`pct` の分母が変わる。窓が 400k より小さいモデルでは、`--autocompact 400k` はモデルの窓に丸められるはずである。`--autocompact 2M` が 1M の窓に丸められることは、2026-12-03 に debug ログの `effectiveWindow=980000` で確かめた)。
 
-司令塔の閾値 60%(手順9)は変えない。司令塔の窓は 1M なので、要約は約 96.7% まで走らない。
+司令塔の閾値 60%(手順9)は変えない。司令塔の窓は設定で 1M なので、要約は約 96.7% まで走らない。
 
 **Constraints:**
 - **MUST**: 閾値を変えるときは、この節・手順5(1)・手順8・作業指示プロンプトのテンプレートの `## 制約`・`tools/herdr-ctx/src/report.rs` の `WORKER_LIMIT` と助言文・`tools/herdr-ctx/README.md` を同じ PR でそろえる。手順書と hook の助言が違う数字を言うと、worker と司令塔がどちらに従うかで迷う(#808)
@@ -574,7 +599,7 @@ worktree ルートに以下の5点セットで書く:
 **Constraints:**
 - **MUST**: 前任の署名コミットを rebase/amend しない(区切りまで仕上げた署名コミットが引き継ぎの前提であり、履歴の書き換えはその前提を壊す)
 - **MUST**: 30% ルールを後任のブリーフにも最初から組み込む(引き継ぎは連鎖しうるため。手順5(1) の Constraint 参照)。手順4のテンプレートの `## 制約` を踏襲すれば入る
-- **MUST**: 後任 worker も、手順4「pane の用意とエージェント起動」と同じ形(`--autocompact 400k` を含む)で起動する。後任だけ窓が既定に戻ると、30% の閾値の根拠が後任に当てはまらなくなる
+- **MUST**: 後任 worker も、手順4「pane の用意とエージェント起動」と同じ形(`--autocompact 400k` を含む)で起動する。後任だけフラグを落とすと、後任の窓は設定の 1M になり、30% の閾値の根拠が後任に当てはまらなくなる
 - **MUST**: 後任 agent 名は前任の名前(手順4の変換ルール参照)に数字サフィックスを付けた連番とする(例: `claude-wt-agent-start-options` → `claude-wt-agent-start-options-2`。手順3の司令塔自己命名の数字サフィックス運用と同じ考え方)
 - **MUST**: 連番付与後の名前にも手順4の32文字制限と短縮規定(手順4「pane の用意とエージェント起動」の名前変換ルール参照)が適用される。サフィックスの分だけ前任より長くなるため、前任が32文字以内でも超過しうる。例: `claude-breaking-cleanup-cutover-2`(33文字)は拒否されうるため `claude-cutover-2`(16文字)に短縮する
 

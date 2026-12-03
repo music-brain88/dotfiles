@@ -429,14 +429,6 @@ Neovimのキーバインドは量が多いため、別ドキュメントにま�
 |---------|-------------|
 | `reload` | Fish shellをリロード |
 
-### Claude Code
-
-次の表の関数は、`.config/fish/functions/` に 1 ファイルずつ在ります。
-
-| Command | Description |
-|---------|-------------|
-| `claude_commander` | `/wt` の司令塔のセッションを、自動の要約(auto-compact)の窓 1M で起動する(`claude --autocompact 1M`)。続けて書いた引数は `claude` に渡る。素の `claude` は上書きしないので、worker と `claude -p` の窓は変わらない(Issue #865。詳細は `/wt` の SKILL.md の手順3「司令塔の起動」) |
-
 ---
 
 ## 🔗 Related Files
@@ -445,7 +437,6 @@ Neovimのキーバインドは量が多いため、別ドキュメントにま�
 |------|-------------|
 | `.config/fish/functions/fish_user_key_bindings.fish` | Fish キーバインド定義 |
 | `.config/fish/config.fish` | Fish 基本設定・エイリアス |
-| `.config/fish/functions/claude_commander.fish` | `/wt` の司令塔を窓 1M で起動する関数 |
 | `.tmux.conf` | Tmux 設定 |
 | `.config/hypr/keybinds.lua` | Hyprland キーバインド定義 |
 | `.config/hypr/hyprland.lua` | Hyprland メイン設定(エントリ。ほかのファイルを `require` で読む) |
