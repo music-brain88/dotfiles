@@ -1385,19 +1385,28 @@ class WindowTest(Base):
       with self.subTest(argv=argv):
         self.assertEqual(self._run(*argv), [])
 
-  def test_missing_flag_is_one_line(self):
-    notes = self._run("claude", "--model", "claude-fable-5-2")
-    self.assertEqual(len(notes), 1, notes)
-    self.assertIn("起動に --autocompact が無く", notes[0])
-    self.assertIn("claude_commander", notes[0])
+  def test_missing_or_auto_is_unknown_not_smaller(self):
+    """No flag, auto or an unknown form: the window may come from settings, so no claim"""
+    rows = {("claude", "--model", "claude-fable-5-2"): "起動に --autocompact が無い",
+            ("claude", "--autocompact", "auto"): "起動の --autocompact が auto である",
+            ("claude", "--autocompact", "1M", "--autocompact", "auto"): "起動の --autocompact が auto である"}
+    for argv, why in rows.items():
+      with self.subTest(argv=argv):
+        notes = self._run(*argv)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(notes[0].startswith("注意: 司令塔の自動の要約の窓が 1M かを確かめられない("), notes[0])
+        self.assertIn(why, notes[0])
+        self.assertIn("modelSettings", notes[0])
+        self.assertIn("claude_commander", notes[0])
+        self.assertNotIn("1M でない", notes[0])
 
   def test_smaller_window_and_the_last_value_wins(self):
-    for argv in (["claude", "--autocompact", "400k"], ["claude", "--autocompact", "auto"],
+    for argv in (["claude", "--autocompact", "400k"],
                  ["claude", "--autocompact", "1M", "--autocompact", "400k"]):
       with self.subTest(argv=argv):
         notes = self._run(*argv)
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn(f"起動の --autocompact {argv[-1]} が 1M より小さい", notes[0])
+        self.assertIn(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {argv[-1]} が 1M より小さい)", notes[0])
 
   def test_the_variable_wins_over_the_flag(self):
     notes = self._run("claude", "--autocompact", "1M", CLAUDE_CODE_AUTO_COMPACT_WINDOW="500000")
@@ -1409,6 +1418,13 @@ class WindowTest(Base):
     self.assertEqual(self._run("claude", args=("--no-rename",)), [])
     self.fx.state()
     self.assertEqual(self.notes(self.run_ok()), [])  # no CLAUDE_PID / CLAUDE_PID が無い
+
+  def test_the_variable_alone_outside_claude_code_is_silent(self):
+    """Outside Claude Code even the variable is not checked (review of #866)
+    Claude Code の外では、環境変数も確かめない"""
+    self.fx.state()
+    out = self.run_ok(CLAUDE_CODE_AUTO_COMPACT_WINDOW="500000")
+    self.assertEqual(self.notes(out), [])
 
   def test_unreadable_arguments_are_one_line(self):
     self.fx.state()

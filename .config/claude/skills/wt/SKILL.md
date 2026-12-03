@@ -49,7 +49,7 @@ claude_commander
 ```
 
 **Constraints:**
-- **MUST**: 司令塔は、素の `claude` ではなく `claude_commander` で起動する。`claude_commander` に続けて書いた引数(`--model`・`-c` など)は、そのまま `claude` に渡る。素の `claude` で起動したセッションの窓は、既定の 400k になる。`/wtload` は、司令塔のセッションの起動の引数に 1M 以上の `--autocompact` が無いときに、「注意:」の行を 1 行出す
+- **MUST**: 司令塔は、素の `claude` ではなく `claude_commander` で起動する。`claude_commander` に続けて書いた引数(`--model`・`-c` など)は、そのまま `claude` に渡る。素の `claude` で起動したセッションの窓は、既定の 400k になる。`/wtload` は、司令塔のセッションの起動の引数を読み、1M より小さい `--autocompact` が在るときは「窓が 1M でない」の注意を、`--autocompact` が無いか `auto` のときは「窓が 1M かを確かめられない」の注意を、1 行出す(窓は設定の `modelSettings` やセッションの中の `/autocompact` でも決まり、`/wtload` はそれらを読まないので、後者は断定しない)
 - **MUST NOT**: 関数の名前を `claude` にしない(素の `claude` を上書きしない)。`herdr agent start --kind claude` は、worker の pane の fish に素の `claude …` を打ち込んで起動する(2026-12-03 に fish の履歴と worker のプロセスの argv で確かめた)。`claude` という名前の関数は worker の起動にも効き、worker の窓まで 1M にしてしまう。`claude -p` のような別の使い方の窓も変わる
 - **MUST NOT**: 環境変数 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` をシェルに export しない。この変数は起動のフラグより優先される(2026-12-03 に `--autocompact 1M` と `CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000` を両方渡して、窓が 500k になることを確かめた)。pane が環境を引き継ぐと、司令塔と worker の窓が同じ値になる。`claude_commander` は、この変数が設定されているときに stderr に 1 行の警告を出す
 

@@ -1569,10 +1569,24 @@ def launch_window(argv):
 
 
 def check_window(ctx, rep):
-  """1b. The commander's auto-compact window; one line only when it is not 1M (#865)
-  司令塔の自動の要約の窓を確かめる。1M でないときだけ 1 行出す"""
+  """1b. The commander's auto-compact window; one line only when it is not 1M or unknown (#865)
+  司令塔の自動の要約の窓を確かめる。1M でないときと、確かめられないときだけ 1 行出す
+
+  A launch without --autocompact (or with "auto") is not called "not 1M": the window
+  can also come from modelSettings or a later /autocompact, which the script does not
+  read. Outside Claude Code (no CLAUDE_PID) nothing is checked, the variable included.
+  --autocompact が無い起動(と auto)は「1M でない」と断定しない。窓は modelSettings や
+  後から打った /autocompact でも決まり、スクリプトはそれらを読まない。Claude Code の外
+  (CLAUDE_PID が無い)では、環境変数も含めて何も確かめない。
+  """
   if ctx.opts["no_rename"]:
     return
+  path = os.environ.get("WTLOAD_CLAUDE_CMDLINE")
+  if not path:
+    pid = os.environ.get("CLAUDE_PID")
+    if not pid:
+      return  # not run by Claude Code / Claude Code の外で呼ばれた
+    path = f"/proc/{pid}/cmdline"
   env_value = os.environ.get(WINDOW_ENV)
   if env_value:
     # The variable wins over the flag / 環境変数はフラグより優先される
@@ -1581,12 +1595,6 @@ def check_window(ctx, rep):
       rep.note(f"環境変数 {WINDOW_ENV}={env_value} が起動のフラグより優先され、自動の要約の窓が 1M でない。"
                "利用者に、この変数をシェルから外して claude_commander で起動し直してもらう")
     return
-  path = os.environ.get("WTLOAD_CLAUDE_CMDLINE")
-  if not path:
-    pid = os.environ.get("CLAUDE_PID")
-    if not pid:
-      return  # not run by Claude Code / Claude Code の外で呼ばれた
-    path = f"/proc/{pid}/cmdline"
   try:
     with open(path, "rb") as f:
       argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
@@ -1595,12 +1603,15 @@ def check_window(ctx, rep):
     return
   value = launch_window(argv)
   tokens = window_tokens(value) if value else None
-  if tokens is not None and tokens >= COMMANDER_WINDOW:
+  if tokens is not None:
+    if tokens < COMMANDER_WINDOW:
+      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)。"
+               "次の司令塔は claude_commander で起動する(wt/SKILL.md の手順 3「司令塔の起動」)")
     return
-  why = (f"起動の --autocompact {value} が 1M より小さい" if value
-         else "起動に --autocompact が無く、窓は既定の auto(2.1.334 では 400k)になる")
-  rep.note(f"司令塔の自動の要約の窓が 1M でない({why})。次の司令塔は claude_commander で起動する"
-           "(wt/SKILL.md の手順 3「司令塔の起動」)")
+  why = f"起動の --autocompact が {value} である" if value else "起動に --autocompact が無い"
+  rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。窓は設定の modelSettings や"
+           "セッションの中の /autocompact でも決まり、スクリプトはそれらを読まない。何も指定が無ければ、"
+           "2.1.334 の既定の auto は 400k になる)。確実にするには、次の司令塔を claude_commander で起動する")
 
 
 def step_sync(ctx, rep):
