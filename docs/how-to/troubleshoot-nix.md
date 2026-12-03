@@ -76,6 +76,12 @@ nix search nixpkgs xxx
 # https://search.nixos.org/packages
 ```
 
+### 5. Claude Code の `/autocompact` と `/config` が設定を保存できない
+
+**Error**: `Couldn't save setting: Failed to read raw settings from ~/.claude/settings.json: Error: EACCES: permission denied`
+
+Claude Code の `/autocompact` と `/config`(お知らせのダイアログでの選択を含む)は、ユーザー設定の `~/.claude/settings.json` に値を書こうとします。このリポジトリでは、home-manager が `home.nix` の `".claude"` エントリで `~/.claude` を `/nix/store` への読み取り専用の symlink として配るので、書き込みは失敗します。公式ドキュメント(settings の「A change you made in Claude Code is lost in new sessions」)によると、保存に失敗した変更は打ったセッションにだけ効き、次のセッションでは消えます(このリポジトリでは実測していません)。値を残したいときは、UI ではなく `.config/claude/settings.json` を直して `mise run nix:switch` を実行するか、起動のフラグで渡します。自動の要約(auto-compact)の窓は、役割(司令塔か worker か)で値を分けるために、起動のフラグ `--autocompact` で渡しています。司令塔は fish の関数 `claude_commander` で `--autocompact 1M` を付けて起動し、worker は `/wt` の SKILL.md の `herdr agent start` の引数で `--autocompact 400k` を受け取ります(Issue #865)。
+
 ---
 
 ## Debug Tools

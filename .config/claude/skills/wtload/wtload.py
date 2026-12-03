@@ -20,6 +20,7 @@ What each source answers / 情報源の役割:
 
 Steps / 手順 (#842, the second comment, "5"):
   1. name the commander (the shared commander_rename.sh) / 司令塔の名前を付け直す
+     and check its auto-compact window (#865)            / 自動の要約の窓を確かめる
   2. run "atuin sync" once                               / atuin sync を 1 回実行する
   3. read the state file                                 / 状態ファイルを読む
   4. build the state of each unit                        / 作業単位ごとの現況を作る
@@ -55,6 +56,8 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
   WTLOAD_ATUIN    atuin command (default: atuin) / atuin の代わりに呼ぶコマンド
   WTLOAD_RENAME   commander_rename.sh   WTLOAD_GATE  close_gate.sh
   WTLOAD_GPG      gpg_cache_check.sh    WTLOAD_MAIL  claude_mail.sh
+  WTLOAD_CLAUDE_CMDLINE  a NUL-separated file read instead of /proc/$CLAUDE_PID/cmdline
+                         /proc/$CLAUDE_PID/cmdline の代わりに読む、NUL 区切りのファイル
   WTLOAD_SYNC_TIMEOUT, WTLOAD_INFO_TIMEOUT, WTLOAD_SSH_TIMEOUT, WTLOAD_GH_TIMEOUT (seconds / 秒)
   history.db is looked up as ATUIN_DB_PATH, then the "client db path" line of
   atuin info (only without ATUIN_DB_PATH, after atuin sync; it applies db_path
@@ -114,6 +117,20 @@ HISTORY_COLUMNS = {"timestamp", "exit", "command", "cwd", "hostname", "session",
 RENAME_SCRIPT = "commander_rename.sh"
 LOAD_SCRIPT = "wtload.py"
 MARKER_NEEDLES = (RENAME_SCRIPT, LOAD_SCRIPT, "herdr agent rename")
+
+# The auto-compact window the commander is launched with (#865). Claude Code
+# 2.1.334 made "auto" 400k even on a 1M model, and /autocompact cannot save to the
+# read-only settings.json, so the commander is launched by claude_commander (fish)
+# with "--autocompact 1M". The window is not in the hook input or the statusline
+# input, so the script reads the launch arguments of its Claude Code process
+# ($CLAUDE_PID) instead. A later "/autocompact" inside the session is not seen.
+# 司令塔の自動の要約の窓(#865)。Claude Code 2.1.334 から、1M の窓のモデルでも auto は
+# 400k になった。/autocompact は読み取り専用の settings.json に保存できないので、司令塔は
+# fish の claude_commander で「--autocompact 1M」を付けて起動する。窓の値は hook の入力にも
+# statusline の入力にも無いので、スクリプトは自分を動かす Claude Code のプロセス
+# ($CLAUDE_PID)の起動の引数を読む。セッションの中で後から打った /autocompact は見えない。
+COMMANDER_WINDOW = 1_000_000
+WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 
 
 def env_seconds(name, default):
@@ -1523,6 +1540,80 @@ def step_rename(ctx, rep):
     rep.note(f"別の司令塔 {names} が動いている。状態ファイルはその司令塔が上書きしうる")
 
 
+def window_tokens(value):
+  """An --autocompact value as tokens; None for auto or an unknown form / トークン数に読む
+
+  Claude Code accepts 1M, 400k, 1000000 and 200 (shorthand for 200k).
+  Claude Code は 1M・400k・1000000・200(200k の省略形)を受け付ける。
+  """
+  m = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", value.strip().lower().replace("_", ""))
+  if not m:
+    return None
+  number, unit = float(m.group(1)), m.group(2)
+  if unit == "m":
+    number *= 1_000_000
+  elif unit == "k" or number < 1000:
+    number *= 1000
+  return int(number)
+
+
+def launch_window(argv):
+  """The last --autocompact value; the last one wins in Claude Code / 最後の値が効く"""
+  value = None
+  for i, arg in enumerate(argv):
+    if arg == "--autocompact" and i + 1 < len(argv):
+      value = argv[i + 1]
+    elif arg.startswith("--autocompact="):
+      value = arg.split("=", 1)[1]
+  return value
+
+
+def check_window(ctx, rep):
+  """1b. The commander's auto-compact window; one line only when it is not 1M or unknown (#865)
+  司令塔の自動の要約の窓を確かめる。1M でないときと、確かめられないときだけ 1 行出す
+
+  A launch without --autocompact (or with "auto") is not called "not 1M": the window
+  can also come from modelSettings or a later /autocompact, which the script does not
+  read. Outside Claude Code (no CLAUDE_PID) nothing is checked, the variable included.
+  --autocompact が無い起動(と auto)は「1M でない」と断定しない。窓は modelSettings や
+  後から打った /autocompact でも決まり、スクリプトはそれらを読まない。Claude Code の外
+  (CLAUDE_PID が無い)では、環境変数も含めて何も確かめない。
+  """
+  if ctx.opts["no_rename"]:
+    return
+  path = os.environ.get("WTLOAD_CLAUDE_CMDLINE")
+  if not path:
+    pid = os.environ.get("CLAUDE_PID")
+    if not pid:
+      return  # not run by Claude Code / Claude Code の外で呼ばれた
+    path = f"/proc/{pid}/cmdline"
+  env_value = os.environ.get(WINDOW_ENV)
+  if env_value:
+    # The variable wins over the flag / 環境変数はフラグより優先される
+    tokens = window_tokens(env_value)
+    if tokens is None or tokens < COMMANDER_WINDOW:
+      rep.note(f"環境変数 {WINDOW_ENV}={env_value} が起動のフラグより優先され、自動の要約の窓が 1M でない。"
+               "利用者に、この変数をシェルから外して claude_commander で起動し直してもらう")
+    return
+  try:
+    with open(path, "rb") as f:
+      argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+  except OSError as exc:
+    rep.note(f"自動の要約の窓を確かめられなかった(Claude Code の起動の引数を読めない: {type(exc).__name__})")
+    return
+  value = launch_window(argv)
+  tokens = window_tokens(value) if value else None
+  if tokens is not None:
+    if tokens < COMMANDER_WINDOW:
+      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)。"
+               "次の司令塔は claude_commander で起動する(wt/SKILL.md の手順 3「司令塔の起動」)")
+    return
+  why = f"起動の --autocompact が {value} である" if value else "起動に --autocompact が無い"
+  rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。窓は設定の modelSettings や"
+           "セッションの中の /autocompact でも決まり、スクリプトはそれらを読まない。何も指定が無ければ、"
+           "2.1.334 の既定の auto は 400k になる)。確実にするには、次の司令塔を claude_commander で起動する")
+
+
 def step_sync(ctx, rep):
   """2. Run atuin sync once / atuin sync を 1 回実行する"""
   if not ctx.atuin:
@@ -1754,6 +1845,7 @@ def main(argv):
   rep = Report()
   rep.guard("場所の確認", locate, ctx, rep)
   rep.guard("手順 1(名前の付け直し)", step_rename, ctx, rep)
+  rep.guard("手順 1(窓の確認)", check_window, ctx, rep)
   rep.guard("手順 2(atuin sync)", step_sync, ctx, rep)
   rep.guard("手順 3(状態ファイル)", step_state, ctx, rep)
   rep.guard("手順 4(作業単位)", step_units, ctx, rep)

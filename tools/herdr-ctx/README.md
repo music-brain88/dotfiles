@@ -4,7 +4,7 @@ Gathers the machine-readable values of the `/wt` board: each herdr agent's conte
 
 herdr-ctx は、`/wt` の司令塔と決定者が同じ盤面を見るために、機械が取れる値を集める計器である。集める値は次の 2 つである。
 
-- herdr の各 agent の context 使用率。司令塔は worker に「context 50% で引き継ぎ」を課しているが、これまでは pane 下部の `💭 n%` を目視で読むしかなく、pane が狭いと値が `…` で切れた。herdr-ctx はこの値をファイル経由で読めるようにする(Issue #784 のゴール 3)。
+- herdr の各 agent の context 使用率。司令塔は worker に「context 30% で引き継ぎ」を課しているが(2026-12-03 までは 50% だった。Issue #865)、これまでは pane 下部の `💭 n%` を目視で読むしかなく、pane が狭いと値が `…` で切れた。herdr-ctx はこの値をファイル経由で読めるようにする(Issue #784 のゴール 3)。
 - 決定者に割り当てられた open のレビュー依頼。herdr-ctx が GitHub から集めて `~/.herdr/ctx/reviews.json` に書き、盤面を映す窓はこのファイルを読むだけにする(Issue #805)。値を集める係を herdr-ctx の 1 か所にまとめるためである。
 
 herdr-ctx は、herdr 本体には手を入れない外付けの道具である。名前の `ctx` は最初の役目である context の計器に由来する。
@@ -67,9 +67,11 @@ context 62% (pane w3C:p1W, model Fable 5.1, as of 21:34)
 | agent の名前 | 上限 | 2 行目の内容 |
 |---|---|---|
 | `commander-` で始まる | 60% | 次の worker の報告の節目で `/wtclose` を呼び、新しいセッションに交代する |
-| それ以外 | 50% | 差し戻しのラウンドを受ける前に、司令塔へ引き継ぎの準備を相談する |
+| それ以外 | 30% | 差し戻しのラウンドを受ける前に、司令塔へ引き継ぎの準備を相談する |
 
-`$HERDR_PANE_ID` か sidecar が無いときと使用率が null のときは、何も出さず終了コード 0 で終わる。sidecar を読めないときも同じである。使用率が 50% 未満のときは、hook の実行を軽くするために `herdr` を呼ばない。`herdr` に繋がらないときは、1 行目の使用率だけを出して助言を省き、理由を stderr に 1 行書く。hook の主な役目は 1 行目の使用率を届けることなので、このときも終了コードは 0 である。
+使用率の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体)である。分母は自動の要約(auto-compact)の窓ではない。worker は自動の要約の窓 400k で起動するので(`/wt` の SKILL.md の手順4)、分母が 1M のモデルでは、要約は約 36.7% で走る。worker の上限 30% は、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔の窓は 1M なので、司令塔の上限 60% は変えていない。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。
+
+`$HERDR_PANE_ID` か sidecar が無いときと使用率が null のときは、何も出さず終了コード 0 で終わる。sidecar を読めないときも同じである。使用率が 30%(2 つの上限の小さいほう)未満のときは、hook の実行を軽くするために `herdr` を呼ばない。`herdr` に繋がらないときは、1 行目の使用率だけを出して助言を省き、理由を stderr に 1 行書く。hook の主な役目は 1 行目の使用率を届けることなので、このときも終了コードは 0 である。
 
 hook から呼ばれたときは、stdin の JSON の `session_id` と `transcript_path` を sidecar の値と照らす。同じ pane で新しいセッションが最初の statusline の更新より前に prompt を送ると、前のセッションの sidecar が残っているからである。どちらかの鍵が両方にあって一致すれば、sidecar を使う。どちらも一致しないときは、何も出さず終了コード 0 で終わり、stderr に「sidecar は別の session のもの」と 1 行書く。`transcript_path` を第 2 の鍵にするのは、`/remote-control` などで裏の job に乗ったセッションでは、TUI 側と backend 側で session id が違うことがあるからである。stdin に照合できる JSON が無いときは、照合せずに出す。stdin が端末か空のときと、JSON でないときと、鍵が無いときがこれに当たる。手で `herdr-ctx self` を打ったときも同じである。
 
