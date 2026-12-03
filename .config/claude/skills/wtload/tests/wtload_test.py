@@ -1393,7 +1393,7 @@ class WindowTest(Base):
   def test_tokens(self):
     rows = {"1M": 1_000_000, "1m": 1_000_000, "400k": 400_000, "400K": 400_000,
             "1000000": 1_000_000, "1_000_000": 1_000_000, "200": 200_000, "1.5M": 1_500_000,
-            "auto": None, "": None, "foo": None}
+            "auto": None, "": None, "foo": None, "9" * 400: None, "9" * 400 + "k": None}
     for value, want in rows.items():
       with self.subTest(value=value):
         self.assertEqual(wtload.window_tokens(value), want)
@@ -1455,6 +1455,21 @@ class WindowTest(Base):
     for path, why in rows.items():
       with self.subTest(path=path):
         self.assert_unknown(self._run("claude", WTLOAD_CLAUDE_SETTINGS=path), why)
+
+  def test_values_that_are_not_finite_are_unknown(self):
+    """1e400 (inf) and NaN in the settings are unreadable values, not an unexpected failure
+    (review of #870) / 設定の 1e400(無限大)と NaN は、想定外の失敗ではなく「読めない形」になる"""
+    rows = {'{"autoCompactWindow": 1e400}': "autoCompactWindow inf が読めない形である",
+            '{"autoCompactWindow": NaN}': "autoCompactWindow nan が読めない形である",
+            '{"autoCompactWindow": 1000000, "modelSettings": {"opus": {"autoCompactWindow": 1e400}}}':
+              "modelSettings に 1M より小さい autoCompactWindow が在る(opus の inf)"}
+    for text, why in rows.items():
+      with self.subTest(text=text):
+        self.assert_unknown(self._run("claude", settings=text), why)
+
+  def test_a_flag_too_large_for_a_float_is_unknown(self):
+    """A digit string that overflows a float is unreadable too / float に収まらない桁の数も読めない形"""
+    self.assert_unknown(self._run("claude", "--autocompact", "9" * 400), "起動の --autocompact が 999")
 
   def test_a_smaller_per_model_value_is_unknown(self):
     """The script does not know the running model (#869) / 動いているモデルを知らない"""

@@ -75,6 +75,7 @@ Overrides (mainly for tests) / 差し替え(主にテスト用):
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
@@ -1549,13 +1550,17 @@ def step_rename(ctx, rep):
 def window_tokens(value):
   """An --autocompact value as tokens; None for auto or an unknown form / トークン数に読む
 
-  Claude Code accepts 1M, 400k, 1000000 and 200 (shorthand for 200k).
-  Claude Code は 1M・400k・1000000・200(200k の省略形)を受け付ける。
+  Claude Code accepts 1M, 400k, 1000000 and 200 (shorthand for 200k). A number too
+  large for a float (inf) is None too, not an OverflowError (review of #870).
+  Claude Code は 1M・400k・1000000・200(200k の省略形)を受け付ける。float に収まらない
+  桁の数(無限大)も、OverflowError にせず None にする(#870 のレビュー)。
   """
   m = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", value.strip().lower().replace("_", ""))
   if not m:
     return None
   number, unit = float(m.group(1)), m.group(2)
+  if not math.isfinite(number):
+    return None
   if unit == "m":
     number *= 1_000_000
   elif unit == "k" or number < 1000:
@@ -1584,8 +1589,14 @@ def user_settings_path():
 
 
 def setting_tokens(value):
-  """An autoCompactWindow value of the settings as tokens; None if unreadable / 設定の値を読む"""
+  """An autoCompactWindow value of the settings as tokens; None if unreadable / 設定の値を読む
+
+  json.load reads 1e400 as inf and NaN as nan; both are None, not an exception (review of #870).
+  json.load は 1e400 を無限大、NaN を非数として読む。どちらも例外にせず None にする(#870 のレビュー)。
+  """
   if isinstance(value, bool):
+    return None
+  if isinstance(value, float) and not math.isfinite(value):
     return None
   if isinstance(value, (int, float)):
     return int(value)
