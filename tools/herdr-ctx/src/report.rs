@@ -16,10 +16,14 @@ const STALE_AFTER_MINUTES: i64 = 10;
 
 const COMMANDER_PREFIX: &str = "commander-";
 const COMMANDER_LIMIT: u32 = 60;
-const WORKER_LIMIT: u32 = 50;
+/// worker の上限。worker は自動の要約の窓 400k で動き、要約は分母 1M の pct で約 36.7% で走るので、
+/// 差し戻しの 1 ラウンド分(約 67k)の余白を残して 30% にする(Issue #865)。
+/// The worker limit. Workers run with a 400k auto-compact window, which compacts at about 36.7% of
+/// the 1M denominator, so 30% leaves about 67k, one review round (Issue #865).
+const WORKER_LIMIT: u32 = 30;
 const COMMANDER_ADVICE: &str = "context が 60% を超えた。次の worker の報告の節目で /wtclose を呼び、新しいセッション(commander-<repo>-2)に交代する(Issue #784 の交代の規則)";
 const WORKER_ADVICE: &str =
-  "context が 50% を超えた。差し戻しのラウンドを受ける前に司令塔へ引き継ぎの準備を相談する";
+  "context が 30% を超えた。差し戻しのラウンドを受ける前に司令塔へ引き継ぎの準備を相談する";
 
 /// list の 1 行。鍵の順はこの宣言の順で、値が無い鍵も null で出す。
 /// One list line. Keys follow this declaration order, and absent values are emitted as null.
@@ -536,15 +540,16 @@ mod tests {
   }
 
   #[test]
-  fn worker_gets_the_consult_line_from_fifty() {
-    let text = report_for("claude-herdr-ctx-gauge", 50);
+  fn worker_gets_the_consult_line_from_thirty() {
+    assert_eq!(report_for("claude-herdr-ctx-gauge", 29).lines().count(), 1);
+    let text = report_for("claude-herdr-ctx-gauge", 30);
     assert_eq!(text.lines().nth(1), Some(WORKER_ADVICE));
   }
 
   #[test]
   fn an_unnamed_agent_counts_as_a_worker() {
-    assert_eq!(advice(None, 50), Some(WORKER_ADVICE));
-    assert_eq!(advice(None, 49), None);
+    assert_eq!(advice(None, 30), Some(WORKER_ADVICE));
+    assert_eq!(advice(None, 29), None);
   }
 
   fn identified(session_id: Option<&str>, transcript_path: Option<&str>) -> Sidecar {

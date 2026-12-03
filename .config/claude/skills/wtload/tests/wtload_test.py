@@ -1025,7 +1025,10 @@ class AbsenceTest(Base):
     for rel, script in (("wt/SKILL.md", wtload.RENAME_SCRIPT), ("wtload/SKILL.md", wtload.LOAD_SCRIPT)):
       with open(os.path.join(SKILLS, rel), encoding="utf-8") as f:
         text = f.read()
-      for blk in re.findall(r"```(?:bash)?\n(.*?)```", text, re.S):
+      # Any info string (bash, fish, text) opens a fence; otherwise a closing fence is read as an
+      # opening one and the pairs shift. 言語名(bash・fish・text)が何でも囲みの開きとして読む。
+      # 読まないと、閉じの囲みが開きとして読まれ、囲みの対がずれる。
+      for blk in re.findall(r"```[\w-]*\n(.*?)```", text, re.S):
         for line in blk.splitlines():
           if script in line and not line.lstrip().startswith("#"):
             words = wtload.words_of(line.strip())
@@ -1352,6 +1355,76 @@ class SideEffectTest(Base):
     con = sqlite3.connect(self.fx.db)
     self.assertEqual(con.execute("select count(*) from history").fetchone()[0], 0)
     con.close()
+
+
+# ---------------------------------------------------------------------------
+# The commander's auto-compact window (#865) / 司令塔の自動の要約の窓
+# ---------------------------------------------------------------------------
+REPO = os.path.normpath(os.path.join(SKILLS, os.pardir, os.pardir, os.pardir))
+
+
+class WindowTest(Base):
+  def _run(self, *argv, args=(), **env):
+    path = os.path.join(self.fx.tmp, "cmdline")
+    with open(path, "wb") as f:
+      f.write(b"".join(a.encode() + b"\0" for a in argv))
+    self.fx.state()
+    return self.notes(self.run_ok(*args, CLAUDE_PID="1", WTLOAD_CLAUDE_CMDLINE=path, **env))
+
+  def test_tokens(self):
+    rows = {"1M": 1_000_000, "1m": 1_000_000, "400k": 400_000, "400K": 400_000,
+            "1000000": 1_000_000, "1_000_000": 1_000_000, "200": 200_000, "1.5M": 1_500_000,
+            "auto": None, "": None, "foo": None}
+    for value, want in rows.items():
+      with self.subTest(value=value):
+        self.assertEqual(wtload.window_tokens(value), want)
+
+  def test_1m_is_silent(self):
+    for argv in (["claude", "--autocompact", "1M"], ["claude", "--autocompact=1000000"],
+                 ["claude", "--autocompact", "400k", "--model", "x", "--autocompact", "1M"]):
+      with self.subTest(argv=argv):
+        self.assertEqual(self._run(*argv), [])
+
+  def test_missing_flag_is_one_line(self):
+    notes = self._run("claude", "--model", "claude-fable-5-2")
+    self.assertEqual(len(notes), 1, notes)
+    self.assertIn("起動に --autocompact が無く", notes[0])
+    self.assertIn("claude_commander", notes[0])
+
+  def test_smaller_window_and_the_last_value_wins(self):
+    for argv in (["claude", "--autocompact", "400k"], ["claude", "--autocompact", "auto"],
+                 ["claude", "--autocompact", "1M", "--autocompact", "400k"]):
+      with self.subTest(argv=argv):
+        notes = self._run(*argv)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn(f"起動の --autocompact {argv[-1]} が 1M より小さい", notes[0])
+
+  def test_the_variable_wins_over_the_flag(self):
+    notes = self._run("claude", "--autocompact", "1M", CLAUDE_CODE_AUTO_COMPACT_WINDOW="500000")
+    self.assertEqual(len(notes), 1, notes)
+    self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000", notes[0])
+    self.assertEqual(self._run("claude", CLAUDE_CODE_AUTO_COMPACT_WINDOW="1M"), [])
+
+  def test_no_rename_and_outside_claude_code_are_silent(self):
+    self.assertEqual(self._run("claude", args=("--no-rename",)), [])
+    self.fx.state()
+    self.assertEqual(self.notes(self.run_ok()), [])  # no CLAUDE_PID / CLAUDE_PID が無い
+
+  def test_unreadable_arguments_are_one_line(self):
+    self.fx.state()
+    notes = self.notes(self.run_ok(CLAUDE_PID="1", WTLOAD_CLAUDE_CMDLINE=os.path.join(self.fx.tmp, "none")))
+    self.assertEqual(len(notes), 1, notes)
+    self.assertIn("自動の要約の窓を確かめられなかった", notes[0])
+
+  def test_the_launch_the_note_points_at_exists(self):
+    """The note names claude_commander and wt/SKILL.md「司令塔の起動」(string contract)"""
+    with open(os.path.join(SKILLS, "wt", "SKILL.md"), encoding="utf-8") as f:
+      skill = f.read()
+    self.assertRegex(skill, r"(?m)^#### 司令塔の起動$")
+    self.assertIn("claude_commander", skill)
+    with open(os.path.join(REPO, ".config", "fish", "functions", "claude_commander.fish"), encoding="utf-8") as f:
+      fish = f.read()
+    self.assertRegex(fish, r"command claude --autocompact 1M \$argv")
 
 
 if __name__ == "__main__":
