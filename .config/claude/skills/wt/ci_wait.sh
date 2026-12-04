@@ -67,19 +67,30 @@
 #   CI_WAIT_API_RETRIES       retries in a row after API errors before giving
 #                             up (default 5, at least 0)
 #                             API の誤りが続いたときに取り直す回数の上限
+#   CI_WAIT_CALL_TIMEOUT      seconds one gh api call may take before it is
+#                             stopped and counted as an API error; a call is
+#                             also stopped when CI_WAIT_TIMEOUT runs out
+#                             (default 60, at least 1)
+#                             gh api の 1 回の呼び出しを打ち切るまでの秒数。
+#                             打ち切った呼び出しは API の誤りと数える。
+#                             CI_WAIT_TIMEOUT の残りが尽きたときも打ち切る
 #   CI_WAIT_HEAD              optional: the commit just pushed, 7 to 40 hex
 #                             digits (git rev-parse HEAD). Right after a push
 #                             GitHub may still show the PR's previous commit,
 #                             whose checks are all complete; until the PR's
 #                             latest commit starts with this value, the script
 #                             counts it as "no check registered yet", under
-#                             CI_WAIT_REGISTER_TIMEOUT
+#                             CI_WAIT_REGISTER_TIMEOUT. Once the latest commit
+#                             has started with this value, the guard is off
+#                             and later pushes are followed as usual.
 #                             任意。push したコミット(7〜40 桁の 16 進数、
 #                             git rev-parse HEAD)。push の直後の GitHub は、
 #                             check が全部終わった前のコミットを PR の最新と
 #                             して返すことがある。PR の最新のコミットがこの値で
 #                             始まるまでは「check が未登録」として待ち、
-#                             CI_WAIT_REGISTER_TIMEOUT の対象にする
+#                             CI_WAIT_REGISTER_TIMEOUT の対象にする。最新の
+#                             コミットがこの値で始まるのを 1 度見たら守りを
+#                             外し、その後の push には通常どおり追従する
 #
 # Output / 出力 (stdout):
 #   While waiting, one line only when the state changes, for example
@@ -164,17 +175,18 @@ setting() {
   printf -v "$1" '%d' "$((10#$value))"
 }
 # Declared here, since setting assigns them by name / setting が名前で代入するので、ここで宣言する
-interval='' timeout='' register_timeout='' retries=''
+interval='' total_timeout='' register_timeout='' retries='' call_timeout=''
 setting interval CI_WAIT_INTERVAL 30 1
-setting timeout CI_WAIT_TIMEOUT 3600 1
+setting total_timeout CI_WAIT_TIMEOUT 3600 1
 setting register_timeout CI_WAIT_REGISTER_TIMEOUT 300 1
 setting retries CI_WAIT_API_RETRIES 5 0
+setting call_timeout CI_WAIT_CALL_TIMEOUT 60 1
 want="${CI_WAIT_HEAD:-}"
 if [ -n "$want" ] && ! [[ "$want" =~ ^[0-9a-f]{7,40}$ ]]; then
   die "CI_WAIT_HEAD must be 7 to 40 lowercase hex digits, got '$want'"
 fi
 
-for cmd in gh jq date sleep mktemp tail; do
+for cmd in gh jq date sleep mktemp tail timeout; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not found on PATH"
 done
 
@@ -227,13 +239,29 @@ head=''
 stale=0
 
 # gh_get <output file> <gh api arguments...>
+# A call that does not answer would hold the wait past CI_WAIT_TIMEOUT, so
+# each call is stopped after CI_WAIT_CALL_TIMEOUT or at the deadline, whichever
+# comes first (at least 1 second), and counts as an API error.
+# 応答しない呼び出しは待ちを CI_WAIT_TIMEOUT より先まで止めるので、
+# CI_WAIT_CALL_TIMEOUT か全体の期限の早いほう(1 秒より短くしない)で打ち切り、
+# API の誤りと数える。
 gh_get() {
-  local out="$1"
+  local out="$1" limit code=0
   shift
-  if gh api "$@" >"$out" 2>"$work/stderr"; then
-    return 0
-  fi
-  api_reason="$(tail -n 1 "$work/stderr" 2>/dev/null)" || api_reason=''
+  tick
+  limit=$((deadline - clock))
+  [ "$limit" -le "$call_timeout" ] || limit=$call_timeout
+  [ "$limit" -ge 1 ] || limit=1
+  timeout -k 5 "$limit" gh api "$@" >"$out" 2>"$work/stderr" || code=$?
+  [ "$code" -ne 0 ] || return 0
+  case "$code" in
+    124 | 137)
+      api_reason="no answer within ${limit}s"
+      ;;
+    *)
+      api_reason="$(tail -n 1 "$work/stderr" 2>/dev/null)" || api_reason=''
+      ;;
+  esac
   api_reason="gh api ${*: -1}: ${api_reason:-exited non-zero}"
   return 1
 }
@@ -241,9 +269,12 @@ gh_get() {
 # poll: on success sets head and stale and writes $work/items.tsv; on an API
 # error sets api_reason and returns 1. stale=1 means the PR's latest commit is
 # not CI_WAIT_HEAD yet; its checks are not read and items.tsv is left empty.
+# Once CI_WAIT_HEAD has been seen, want is cleared, so a later push is
+# followed like any other.
 # poll: 成功したら head と stale を設定して $work/items.tsv を書く。API の誤り
 # なら api_reason を設定して 1 を返す。stale=1 は、PR の最新のコミットがまだ
 # CI_WAIT_HEAD でないことを表す。その check は読まず、items.tsv は空にする。
+# CI_WAIT_HEAD を 1 度見たら want を空にするので、その後の push にも追従する。
 poll() {
   gh_get "$work/pull.json" "repos/{owner}/{repo}/pulls/$pr" || return 1
   head="$(jq -r '.head.sha // empty' "$work/pull.json" 2>/dev/null)" || head=''
@@ -252,10 +283,14 @@ poll() {
     return 1
   fi
   stale=0
-  if [ -n "$want" ] && [[ "$head" != "$want"* ]]; then
-    stale=1
-    : >"$work/items.tsv"
-    return 0
+  if [ -n "$want" ]; then
+    if [[ "$head" == "$want"* ]]; then
+      want=''
+    else
+      stale=1
+      : >"$work/items.tsv"
+      return 0
+    fi
   fi
   gh_get "$work/check_runs.json" --paginate "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" || return 1
   gh_get "$work/status.json" --paginate "repos/{owner}/{repo}/commits/$head/status?per_page=100" || return 1
@@ -305,12 +340,14 @@ finish() {
 
 # 4. The wait / 待ち受け
 tick
-deadline=$((clock + timeout))
+deadline=$((clock + total_timeout))
 register_from=$clock
 # sha is the commit of the last poll that succeeded / 最後に成功した問い合わせのコミット
 sha='unknown'
 errors=0
 shown=''
+# empty=1 while the last poll that succeeded saw no check / 最後に成功した問い合わせで check が 0 件なら 1
+empty=0
 while :; do
   if poll; then
     tick
@@ -324,7 +361,9 @@ while :; do
       sha=$head
     fi
     count
+    empty=0
     if [ $((passed + failed + pending)) -eq 0 ]; then
+      empty=1
       # Right after a push no check is registered yet, or the PR still shows
       # the previous commit: keep waiting.
       # push の直後は check がまだ登録されていないか、PR がまだ前のコミットを
@@ -354,5 +393,14 @@ while :; do
   [ "$clock" -lt "$deadline" ] || finish timeout 4
   pause=$((deadline - clock))
   [ "$pause" -le "$interval" ] || pause=$interval
+  # While no check is registered, wake up at the register deadline too, so
+  # that no_checks is not later than CI_WAIT_REGISTER_TIMEOUT.
+  # check が 0 件の間は登録の期限にも起き、no_checks を
+  # CI_WAIT_REGISTER_TIMEOUT より遅らせない。
+  if [ "$empty" = 1 ]; then
+    left=$((register_from + register_timeout - clock))
+    [ "$left" -ge 1 ] || left=1
+    [ "$pause" -le "$left" ] || pause=$left
+  fi
   sleep "$pause" || die "sleep $pause failed"
 done

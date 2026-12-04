@@ -25,13 +25,15 @@ trap 'rm -rf "$root"' EXIT
 #       $FAKE_SCENARIO/<kind>.<n> when that file exists, else
 #       $FAKE_SCENARIO/<kind>. A file whose first line is "!err <message>"
 #       writes a JSON body to stdout and the message to stderr and exits 1,
-#       as the real gh does on an HTTP error. Every call is logged to
-#       $FAKE_DIR/calls.
+#       as the real gh does on an HTTP error. A file whose first line is
+#       "!hang" never answers (the real sleep for 30 seconds). Every call is
+#       logged to $FAKE_DIR/calls.
 #       `gh api [--paginate] <path>` に答える。呼び出しの種類はパスから決める。
 #       種類ごとの n 回目は、$FAKE_SCENARIO/<kind>.<n> があればそれを、無ければ
 #       $FAKE_SCENARIO/<kind> を返す。1 行目が "!err <message>" のファイルは、
 #       実物の gh の HTTP の誤りと同じく、JSON の本文を stdout に、message を
-#       stderr に書いて終了コード 1 で終わる。
+#       stderr に書いて終了コード 1 で終わる。1 行目が "!hang" のファイルは
+#       応答しない(実物の sleep で 30 秒眠る)。
 # sleep adds its argument to the clock in $FAKE_DIR/clock / 時計に足すだけ
 # date  prints the clock for `date +%s` / `date +%s` に時計を返す
 # ---------------------------------------------------------------------------
@@ -60,6 +62,9 @@ if [[ "$first" == '!err '* ]]; then
   echo "${first#!err }" >&2
   exit 1
 fi
+# exec, so that timeout stops the process that holds the pipes
+# timeout がパイプを握っているプロセスそのものを止められるように exec する
+[ "$first" != '!hang' ] || exec "$REAL_SLEEP" 30
 cat "$file"
 EOF
 cat >"$root/bin/sleep" <<'EOF'
@@ -73,6 +78,9 @@ cat "$FAKE_DIR/clock"
 EOF
 chmod +x "$root/bin/"*
 
+# The fake gh needs the real sleep to hang / 偽の gh が応答しないふりに実物の sleep を使う
+REAL_SLEEP="$(command -v sleep)"
+export REAL_SLEEP
 export PATH="$root/bin:$PATH"
 
 # The fake sleep takes no time, so a wait that never ends would spin forever.
@@ -140,7 +148,8 @@ new_case() {
   rm -rf "$FAKE_DIR"
   mkdir -p "$FAKE_DIR"
   echo "$start_clock" >"$FAKE_DIR/clock"
-  unset CI_WAIT_INTERVAL CI_WAIT_TIMEOUT CI_WAIT_REGISTER_TIMEOUT CI_WAIT_API_RETRIES CI_WAIT_HEAD
+  unset CI_WAIT_INTERVAL CI_WAIT_TIMEOUT CI_WAIT_REGISTER_TIMEOUT CI_WAIT_API_RETRIES CI_WAIT_HEAD \
+    CI_WAIT_CALL_TIMEOUT
   pull "$sha_a" | put pull
   check_runs | put check-runs
   statuses | put status
@@ -387,6 +396,64 @@ export CI_WAIT_HEAD="${sha_b:0:7}" CI_WAIT_REGISTER_TIMEOUT=60
 check_runs "Detect Changes|completed|success|1" | put check-runs
 run_wait "CI_WAIT_HEAD never shows up" 3 "result=no_checks passed=0 failed=0 pending=0 head=aaaaaaa" 7
 
+# 14b. After CI_WAIT_HEAD has been seen, a new push is followed: the new
+#      commit's checks are read, not treated as an old head (review of #898).
+#      CI_WAIT_HEAD を 1 度見た後の新しい push には追従し、新しいコミットの
+#      check を読む。古い head の扱いにしない(#898 のレビュー)。
+new_case
+export CI_WAIT_HEAD="$sha_a"
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull
+check_runs "Detect Changes|in_progress||1" | put check-runs.1
+check_runs "Detect Changes|completed|success|1" | put check-runs
+run_wait "CI_WAIT_HEAD then a new push" 0 "result=pass passed=1 failed=0 pending=0 head=bbbbbbb" 7
+check "CI_WAIT_HEAD then a new push: reads the new commit's checks" \
+  grep -q "commits/$sha_b/check-runs" "$FAKE_DIR/calls"
+check "CI_WAIT_HEAD then a new push: reports the move" \
+  grep -qx "head moved: aaaaaaa -> bbbbbbb" "$root/stdout"
+
+# 14c. CI_WAIT_REGISTER_TIMEOUT shorter than CI_WAIT_INTERVAL: no_checks comes
+#      at the register deadline, not one interval later, also while waiting
+#      for CI_WAIT_HEAD (review of #898).
+#      CI_WAIT_REGISTER_TIMEOUT が CI_WAIT_INTERVAL より短い。no_checks は
+#      1 間隔後でなく登録の期限に出る。CI_WAIT_HEAD を待つ間も同じ(#898 の
+#      レビュー)。
+new_case
+export CI_WAIT_REGISTER_TIMEOUT=5
+run_wait "short register timeout" 3 "result=no_checks passed=0 failed=0 pending=0 head=aaaaaaa" 7
+check "short register timeout: gives up at the register deadline" [ "$(elapsed)" = 5 ]
+new_case
+export CI_WAIT_REGISTER_TIMEOUT=5 CI_WAIT_HEAD="$sha_b"
+run_wait "short register timeout with CI_WAIT_HEAD" 3 \
+  "result=no_checks passed=0 failed=0 pending=0 head=aaaaaaa" 7
+check "short register timeout with CI_WAIT_HEAD: gives up at the register deadline" [ "$(elapsed)" = 5 ]
+
+# 14d. A gh call that never answers is stopped at the whole deadline, so the
+#      wait ends near CI_WAIT_TIMEOUT in real time too (review of #898). The
+#      fake clock does not move while gh hangs, so the real time is measured.
+#      応答しない gh の呼び出しは全体の期限で打ち切るので、待ちは実時間でも
+#      CI_WAIT_TIMEOUT の近くで終わる(#898 のレビュー)。gh が眠る間は偽の時計が
+#      進まないので、実時間を測る。
+new_case
+export CI_WAIT_TIMEOUT=1
+echo '!hang' | put check-runs
+real_start=$SECONDS
+run_wait "a hanging call is stopped at the deadline" 4 \
+  "result=timeout passed=0 failed=0 pending=0 head=unknown" 7
+real_took=$((SECONDS - real_start))
+check "a hanging call is stopped at the deadline: says why" grep -q 'no answer within 1s' "$root/stderr"
+check "a hanging call is stopped at the deadline: ends within seconds (took ${real_took}s)" \
+  [ "$real_took" -le 5 ]
+
+# 14e. A call that hangs once is stopped after CI_WAIT_CALL_TIMEOUT and retried.
+#      1 回だけ応答しない呼び出しは CI_WAIT_CALL_TIMEOUT で打ち切って取り直す。
+new_case
+export CI_WAIT_CALL_TIMEOUT=1
+echo '!hang' | put check-runs.1
+check_runs "Detect Changes|completed|success|1" | put check-runs
+run_wait "a hanging call is retried" 0 "result=pass passed=1 failed=0 pending=0 head=aaaaaaa" 7
+check "a hanging call is retried: says why" grep -q 'API error (1 of 6): .*no answer within 1s' "$root/stderr"
+
 # 15. Bad arguments and settings end with exit 2, no stdout and no gh call.
 #     引数と設定の誤りは、stdout を出さず gh も呼ばずに終了コード 2 で終わる。
 bad_run() {
@@ -407,7 +474,7 @@ bad_run "PR number is zero" 0
 bad_run "two arguments" 7 8
 bad_run "unknown option" --watch
 for setting in CI_WAIT_INTERVAL=0 CI_WAIT_TIMEOUT=abc CI_WAIT_REGISTER_TIMEOUT=-1 \
-  CI_WAIT_API_RETRIES=1.5 CI_WAIT_HEAD=XYZ CI_WAIT_HEAD=abc; do
+  CI_WAIT_API_RETRIES=1.5 CI_WAIT_HEAD=XYZ CI_WAIT_HEAD=abc CI_WAIT_CALL_TIMEOUT=0; do
   new_case
   export "${setting?}"
   bad_run "bad setting $setting" 7
@@ -421,6 +488,7 @@ timeout "$limit" "$BASH" "$wait_sh" --help >"$root/stdout" 2>"$root/stderr" || c
 check "--help exits 0" [ "$code" = 0 ]
 check "--help shows the exit code table" grep -q '| 5    | api_error |' "$root/stdout"
 check "--help shows CI_WAIT_HEAD" grep -q 'CI_WAIT_HEAD' "$root/stdout"
+check "--help shows CI_WAIT_CALL_TIMEOUT" grep -q 'CI_WAIT_CALL_TIMEOUT' "$root/stdout"
 check "--help shows the head= field" grep -q 'pending=<n> head=<sha>' "$root/stdout"
 check "--help stops before the code" absent '^set -euo pipefail' "$root/stdout"
 
