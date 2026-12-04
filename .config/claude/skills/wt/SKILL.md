@@ -253,7 +253,7 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 - **MUST**: 作業者モデル(`--model <model>`)は下記「作業者モデルの選択基準」で決め、既定は `claude-opus-5-5`(司令塔=メインセッションが計画とレビュー、作業者が実装を担う分業は変わらない)。ユーザーが入力内で別モデルを指定した場合はそれに従う
 - **MUST**: `--permission-mode auto` で起動する。定型操作は自動承認され、判断が必要な操作だけが blocked として表面化する
 - **MUST NOT**: `--dangerously-skip-permissions` は使わない(監督を全て外すのではなく、エスカレーションのレーンを残すのが目的)
-- **MUST**: `--autocompact 400k` を付けて起動する。worker の自動の要約の窓を、設定の既定(1M)ではなく役割で 400k に決めるためである。起動のフラグは設定に勝つ(手順3「司令塔の起動」の実測の表)。司令塔は設定の 1M で動き、worker と司令塔のモデルを入れ替えた日も、窓は役割に付いて変わらない。このフラグを付け忘れた worker の窓は、設定の 1M になる。worker の context の閾値(30%)は、この 400k の窓から決めている(下記「worker の自動の要約の窓と context の閾値」参照)
+- **MUST**: `--autocompact 400k` を付けて起動する。worker の自動の要約の窓を、設定の既定(1M)ではなく役割で 400k に決めるためである。起動のフラグは設定に勝つ(手順3「司令塔の起動」の実測の表)。司令塔は設定の 1M で動き、worker と司令塔のモデルを入れ替えた日も、窓は役割に付いて変わらない。このフラグを付け忘れた worker の窓は、設定の 1M になる。worker の context の閾値(300,000 トークン)は、この 400k の窓から決めている(下記「worker の自動の要約の窓と context の閾値」参照)
 - **MUST**: それでも blocked が発生した場合、司令塔は代理承認できない(Claude Code が禁止している)。司令塔の責務は「即検知して人間に知らせる」まで(#332 の対話プロトコル参照)
 - **MUST**: auto mode 起動がハーネス(auto mode 分類器)に拒否された場合、AskUserQuestion 等でユーザーに auto mode 起動の許可を明示的に確認してから再実行する(詳細: Troubleshooting「auto mode 起動の拒否」参照)
 - **MUST NOT**: タスクが曖昧な場合は起動しない。**MUST**: その場合は workspace の準備完了だけ報告して終わる
@@ -289,27 +289,47 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 
 #### worker の自動の要約の窓と context の閾値
 
-worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔は worker の context 使用率が 30% 以上になったら追加の作業ラウンドを送らない(手順5(1))。30% は次の 3 つの実測から決めた(#865、2026-12-03)。
+worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔は worker の context が 300,000 トークン以上になったら追加の作業ラウンドを送らない(手順5(1))。300,000 トークンは次の 3 つの実測から決めた(#865、2026-12-03。当時は割合の 30% として決め、#875 でトークン数に直した)。
 
-- `herdr-ctx` の `pct` の分母は、statusline の入力の `context_window.context_window_size`(モデルの窓の全体。今の worker のモデルでは 1M)である。分母は自動の要約の窓ではない。sidecar の `used_percentage` は `total_input_tokens / context_window_size` と一致した
-- `--autocompact 400k` で起動した Claude Code は、debug ログに `effectiveWindow=380000` を出す。自動の要約は約 367k で走るので、分母が 1M の `pct` では約 36.7% にあたる。Claude Code 2.1.334 が入った後の worker の sidecar は、35〜37% で頭打ちになっていた
-- 閾値の目的は、差し戻しの 1 ラウンドが自動の要約にかからないことである。30%(300k)なら、要約まで約 67k の余白が残る
+- `--autocompact 400k` で起動した Claude Code は、debug ログに `effectiveWindow=380000` を出す。自動の要約は約 367k トークンで走る
+- Claude Code 2.1.334 が入った後の worker の sidecar は、要約の直前で頭打ちになっていた(当時の分母 1M の `pct` で 35〜37%)。要約が約 367k で走ることと合う
+- 閾値の目的は、差し戻しの 1 ラウンドが自動の要約にかからないことである。300,000 トークンなら、要約まで約 67k の余白が残る
 
-司令塔は、次の 2 案を採らなかった。
+歯止めは、割合でなくトークン数で持つ(#875)。#865 で 30% と決めたときは、`herdr-ctx` の `pct` の分母が statusline の入力の `context_window.context_window_size`(モデルの窓の全体。worker のモデルでは 1M)で、sidecar の `used_percentage` は `total_input_tokens / context_window_size` と一致していた。この前提は、Claude Code 2.1.336 で成り立たなくなった。`--autocompact 400k` で起動した worker では、`context_window_size` は 1,000,000 のままなのに、`used_percentage` の分母が約 400k になった(#875 の表: `pct` 32 で 128,338 トークン、`pct` 51 で 205,817 トークン)。このため、30% の歯止めは約 120k トークンで発火し、worker は想定より早く区切った。歯止めの根拠(要約の位置と差し戻しの余白)はもともとトークン数で決まっていて、割合はその写しにすぎない。割合で持つと、Claude Code が分母の定義を変えるたびに、知らせなしで歯止めの位置がずれる。そこで、`herdr-ctx` は sidecar の `total_input_tokens`(今の context の量)を直接 300,000 と比べ、手順書も 300,000 トークンで書く。worker は自分のトークン数を、hook が足す行か `herdr-ctx self </dev/null` の 1 行目(`context 75% (300k tokens, pane …)` の形)で読む。司令塔は worker のトークン数を、`herdr-ctx list` の `ctx_tokens` で読む。
 
-- 35%(Issue #865 が例に挙げた値)を採らなかった。要約まで約 17k しか余らず、差し戻しの 1 ラウンドでほぼ確実に要約に入るためである
-- 50% のまま据え置く案を採らなかった。worker は 50% に届く前に要約に入るので、閾値のガードが働かないためである
+worker の歯止めの既定値は 300,000 トークンである。作業指示プロンプトのテンプレートの `## 制約` の context の行は、この値を写す。司令塔は、作業の段に合わせて値を下げてよいが、下げるときは指示書に理由を 1 行書く。300,000 は決定者が決めた上限なので、司令塔はこれより上げない。歯止めの値を指示書ごとにその場で決めると、値がばらつき、途中で送る引き上げの連絡が worker に間に合わないことがある(#875)。
 
-司令塔は、次のどれかが起きたら 30% を見直す。Claude Code が窓の既定や `--autocompact` の効き方を変えたとき。`herdr-ctx` の `pct` の分母が変わったとき(statusline の入力の `used_percentage` の定義が変わったときを含む)。worker のモデルの窓が 1M でなくなったとき(`pct` の分母が変わる。窓が 400k より小さいモデルでは、`--autocompact 400k` はモデルの窓に丸められるはずである。`--autocompact 2M` が 1M の窓に丸められることは、2026-12-03 に debug ログの `effectiveWindow=980000` で確かめた)。
+司令塔は、worker の歯止めを決めるときに、起動直後の固定費を先に引いて、作業に使える量を見積もる。2026-12-04 の実測では、worker は作業を始める前に、道具・skill・MCP サーバ・agent の一覧の添付で、300,000 トークンの歯止めの約 2 割を使った(#878)。作業に使えるのは、歯止めの約 8 割である。歯止めを 200,000 に下げると、固定費がその約 3 割を占める。
 
-司令塔の閾値 60%(手順9)は変えない。司令塔の窓は設定で 1M なので、要約は約 96.7% まで走らない。
+司令塔は、次の 4 案を採らなかった。
 
-`herdr-ctx watch` は、引数なしの起動では、`self` と同じ上限の定数から役割ごとの通知の閾値を作る。worker は 30%、司令塔は 60% と 80% で 1 回ずつ通知を受ける(#867)。`watch` の通知は herdr の画面に出る通知で、pane への入力ではないので、司令塔の会話には届かない。司令塔が worker の使用率を確かめる手段は、今までどおり手順5(1) の `herdr-ctx list` である。
+- 350,000 トークン(#865 が例に挙げた 35%)を採らなかった。要約まで約 17k しか余らず、差し戻しの 1 ラウンドでほぼ確実に要約に入るためである
+- 前の 50%(500,000 トークン)のまま据え置く案を採らなかった。worker は 500,000 に届く前に要約に入るので、閾値のガードが働かないためである
+- 割合のまま、値を 75% に上げる案(#875 の案 B)を採らなかった。Claude Code が分母をまた変えると、今回と同じ形で、知らせなしで位置がずれるためである
+- `herdr-ctx` が `total_input_tokens ÷ used_percentage` で分母を逆算し、割合を 1M 基準に直して出す案(#875 の案 C)を採らなかった。逆算の誤差と、`pct` が小さいときの不安定さが残るためである
 
-起動のフラグ `--autocompact 400k` を失った worker の窓は、設定の既定の 1M になる。2026-12-03 に、`--autocompact 400k` で作ったセッションをフラグなしの `claude -p --resume <id>` で再開すると、debug ログの `effectiveWindow` が 380000 から 980000 に変わることを確かめた(#868)。再開したセッションは、元のセッションの窓を引き継がない。herdr が pane を `claude --resume <id>` で復元した worker は、この状態になる(`docs/reference/nix-modules.md` の「Claude Code の pane の復元」)。窓 1M の worker では、30% の根拠(要約が約 36.7% で走る)が当てはまらない。`herdr-ctx` は、worker の context が 400k トークン(分母が 1M なら 40%)を超えたら、窓が 400k でないと判断して、`self` の助言と `watch` の通知で 1 行知らせる(`tools/herdr-ctx/README.md` の「### self」)。worker はこの助言を受けたら、司令塔へ知らせる。
+司令塔は、次のどれかが起きたら 300,000 トークンを見直す。Claude Code が窓の既定や `--autocompact` の効き方を変えたとき。自動の要約が走る位置(約 367k)が変わったとき。sidecar の `total_input_tokens` の定義(statusline の入力の `context_window.current_usage` の 3 つの入力トークンの合計)が変わったとき。worker のモデルの窓が 400k より小さくなったとき(窓が 400k より小さいモデルでは、`--autocompact 400k` はモデルの窓に丸められるはずである。`--autocompact 2M` が 1M の窓に丸められることは、2026-12-03 に debug ログの `effectiveWindow=980000` で確かめた)。起動直後の固定費が変わったとき(#878 で worker の起動を絞れたときと、Claude Code が添付の形を変えたとき)。
+
+司令塔の歯止めも、トークン数で持ち、値は 600,000 トークンにする(#890、2026-12-05 に決定者が決めた)。60% と同じ位置なので、司令塔が交代する位置は変わらない。単位をトークン数にするのは、割合で持つと、Claude Code が `used_percentage` の分母の定義を変えたときに、知らせなしで位置がずれるからである。これは worker で起きたこと(#875)と同じ根で、司令塔の窓は設定で 1M なので今はずれていないだけである。`herdr-ctx` の判定と助言を、役割によらず 1 つの単位にそろえる目的もある。600,000 は、自動の要約(約 967k トークンで走る)まで、交代に要る量の約 3 倍の余白を残す値である。交代に要る量は、司令塔の過去のセッションで、60% の助言が出てからセッションが終わるまでに使ったトークン数の、最大の値を使った。600,000 は、性能の根拠を持たない。60% を決めた記録(#784・#808)に、性能の理由は書かれていない。#890 で調べた研究は、入力の長さ(トークン数)が増えると性能が落ちることを示していて、窓に対する割合では測っていない(出典は #890)。今の司令塔のモデルで測った資料は見つかっていない。
+
+司令塔の歯止めについて、決定者は次の 3 案を採らなかった。
+
+- 60% のまま、割合で持つ案を採らなかった。割合に根拠が無く、分母の定義が変わるとずれるためである
+- トークン数で持ち、値を上げる案(約 750k まで)を採らなかった。余白の計算では、ここまで上げても交代は自動の要約に巻き込まれない。ただし、歯止めで交代しているセッションは全体の約半分で、上げるとその分のターンが 600,000 を超える context で動く。1 ターンの費用は context の大きさに比例し、研究の向きも長い入力を後押ししないためである
+- トークン数で持ち、値を下げる案を採らなかった。研究の向きには合うが、どこまで下げるかの根拠が無い。司令塔の交代は `/wtclose` が要って重いので、根拠なしに回数を増やさないためである
+
+司令塔は、次のどれかが起きたら 600,000 トークンを見直す。
+
+- 値を上げる側: 司令塔の交代が多すぎて、運用が滞るとき
+- 値を下げる側: 司令塔が古い決定を取り違えた、または指示を落とした事例を、そのときのトークン数と一緒に拾えたとき
+- 余白を測り直す側: 自動の要約が走る位置が変わったとき。長い配備待ちの途中で歯止めを跨ぎ、交代までに使う量が今の見積もりを超えたとき
+
+`herdr-ctx watch` は、引数なしの起動では、`self` と同じ上限の定数から役割ごとの通知の閾値を作る。worker は 300,000 トークン、司令塔は 600,000 トークンと 800,000 トークンで 1 回ずつ通知を受ける(#867・#875)。`watch` の通知は herdr の画面に出る通知で、pane への入力ではないので、司令塔の会話には届かない。司令塔が worker のトークン数を確かめる手段は、今までどおり手順5(1) の `herdr-ctx list` である。
+
+起動のフラグ `--autocompact 400k` を失った worker の窓は、設定の既定の 1M になる。2026-12-03 に、`--autocompact 400k` で作ったセッションをフラグなしの `claude -p --resume <id>` で再開すると、debug ログの `effectiveWindow` が 380000 から 980000 に変わることを確かめた(#868)。再開したセッションは、元のセッションの窓を引き継がない。herdr が pane を `claude --resume <id>` で復元した worker は、この状態になる(`docs/reference/nix-modules.md` の「Claude Code の pane の復元」)。窓 1M の worker では、300,000 トークンの根拠(要約が約 367k で走る)が当てはまらない。`herdr-ctx` は、worker の context が 400k トークンを超えたら、窓が 400k でないと判断して、`self` の助言と `watch` の通知で 1 行知らせる(`tools/herdr-ctx/README.md` の「### self」)。境界は sidecar のトークン数と直接比べる。worker はこの助言を受けたら、司令塔へ知らせる。
 
 **Constraints:**
-- **MUST**: 閾値を変えるときは、この節・手順5(1)・手順8・作業指示プロンプトのテンプレートの `## 制約`・`tools/herdr-ctx/src/report.rs` の `WORKER_LIMIT` と助言文・`tools/herdr-ctx/README.md`(「### self」と「### watch」の表)を同じ PR でそろえる。`herdr-ctx watch` の既定の通知の閾値は `WORKER_LIMIT` と `COMMANDER_LIMIT` から作るので、定数を直せば `watch` も同じ値に変わる。手順書と hook の助言と `watch` の通知が違う数字を言うと、worker と司令塔がどちらに従うかで迷う(#808・#867)
+- **MUST**: 閾値を変えるときは、この節・手順5(1)・手順8・手順9・作業指示プロンプトのテンプレートの `## 制約`・`tools/herdr-ctx/src/report.rs` の `WORKER_LIMIT_TOKENS`・`COMMANDER_LIMIT_TOKENS`・`COMMANDER_OVERDUE_TOKENS` と助言文・`tools/herdr-ctx/README.md`(「### self」と「### watch」の表)を同じ PR でそろえる。`herdr-ctx watch` の既定の通知の閾値は、この 3 つの定数から作るので、定数を直せば `watch` も同じ値に変わる。手順書と hook の助言と `watch` の通知が違う数字を言うと、worker と司令塔がどちらに従うかで迷う(#808・#867)
 - **MUST**: worker の自動の要約の窓(手順4の `--autocompact 400k`)を変えるときは、`tools/herdr-ctx/src/report.rs` の窓のずれの境界 `WORKER_WINDOW_TOKENS` と README の「### self」を同じ PR でそろえる。境界が窓より小さいと、正しく起動した worker にも窓のずれを知らせる(#868)
 
 #### 同一ファイルの並列編集(区画分け)
@@ -363,7 +383,7 @@ worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔�
 - 作業指示・コミットメッセージ・PR に、`ultra` と `code` を連結したキーワードを書かない(dynamic workflow のオプトインとして誤発火するため。SKILL.md 自体にも連結形を書かない。`/wt` の SKILL.md の Troubleshooting「dynamic workflow のオプトインキーワードが作業指示経由で誤発火する」参照)
 - GPG 署名で詰まった場合、`gpgconf --kill gpg-agent` 等で gpg-agent を殺さない(キャッシュ破壊で他作業者を巻き込む)。署名の失敗は「## 相談」の手順で司令塔へエスカレーションする
 - 自分のブランチの変更だけを確かめる(コミットに余計なパスや値が混ざっていないかの確認など)ときは、`git fetch origin && git diff origin/main...HEAD`(3 点。分かれた地点からの変更だけを出す)を使う。2 点の `git diff origin/main..HEAD` は 2 つの先端の差を出すので、作業中に main が進んでいると、main 側で足された変更が、ブランチで消されたかのように逆向きに出る
-- context の使用率が 30% 以上になったら、新しい作業に着手せず、その時点の状態を「## 相談」の手順で司令塔に知らせる。使用率は、プロンプトのたびに hook が足す `context n%` の行か、`herdr-ctx self </dev/null` の出力で読む(30% の根拠は `/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」参照)
+- context が 300,000 トークン以上になったら、新しい作業に着手せず、その時点の状態を「## 相談」の手順で司令塔に知らせる。トークン数は、プロンプトのたびに hook が足す行か、`herdr-ctx self </dev/null` の 1 行目の `(<n>k tokens, …)` で読む。割合(`context n%`)では判断しない(300,000 トークンの根拠と、割合で読まない理由は `/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」参照)
 - 自動の要約(compaction)が走った後は、作業を続ける前に、この指示書を自分で読み直す(起動プロンプトに書かれたパスのファイル)。要約は指示書の制約や完了条件を落としうるためである
 - CI 待ちは `gh pr checks <PR番号> --watch` を run_in_background で仕掛ける(`sleep N && gh pr checks` はハーネスに blocked されうる)。**push 直後は GitHub 側の check 登録に数秒〜十数秒のラグがあり、`--watch` が「no checks reported」で即座に失敗することがある**。その場合は失敗扱いにせず 15〜20 秒後に同じコマンドを再実行する(`gh pr checks` の exit code 8 は「pending あり」で失敗ではない)
 
@@ -406,7 +426,7 @@ herdr agent prompt "commander-<repo名>" "【報告】<branch>: <一行サマリ
 
 **Constraints:**
 - **SHOULD**: 背景と完了条件を具体的に書く(書くほど作業品質が安定する)
-- **MUST**: テンプレートの `## 制約` の context の閾値(30%)と、自動の要約の後の指示書の読み直しの 2 行を削らない。閾値は、worker の窓 400k から決めた値である(上記「worker の自動の要約の窓と context の閾値」参照)
+- **MUST**: テンプレートの `## 制約` の context の閾値(300,000 トークン)と、自動の要約の後の指示書の読み直しの 2 行を削らない。閾値は、worker の窓 400k から決めた既定値である(上記「worker の自動の要約の窓と context の閾値」参照)。司令塔が作業の段に合わせて値を下げるときは、その行に理由を 1 行足す
 - **MUST**: テンプレート中の `commander-<repo名>`(【相談】【報告】の push 2箇所と、「## 相談」の無応答フォールバックの `herdr agent get` の計3箇所)はプレースホルダ。司令塔が手順3で実際に名乗った名前(サフィックス付きの場合はそれを含む)に置き換えてから作業者に渡す
 
 ### 5. 対話プロトコル(委任後の監視と対話)
@@ -429,12 +449,13 @@ herdr agent prompt <agent-name> "<追加指示のテキスト>"
 - **MUST**: pending テキストが placeholder か実入力かは次の基準で判別する。placeholder の特徴は、(a) worker のターン終了直後に出現し、内容が worker の最終出力の続きとして自然である(例: 最終報告で PR を作った直後の「CI 終わったら報告して」「PRのマージをお願い」)、(b) 【相談】【報告】プレフィックスが無い、(c) 時間を置いて `herdr pane read <pane-id> --source visible` を取り直すと内容が変わるか消える、の 3 点である。実入力の特徴は、ターンをまたいでも同じ文言が残ること、ユーザーが在席していることの 2 点である。placeholder と判別できたテキストは置換してよく、そのまま `agent prompt` を送る。ユーザーへの確認は判別に迷う場合に限る。ユーザーが不在で判別できない場合は placeholder とみなして送ってよいが、送る前に置換で消える文言を司令塔のログ(会話内の出力)にそのまま書き残し、実入力だった場合にユーザーが復元できるようにする
 - **SHOULD**: placeholder と実入力の判別は、まず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で ANSI 属性を見て機械的に行う(pane-id は `herdr agent get <agent-name>` で引く)。Claude Code は placeholder を dim(SGR 2)で描画し、herdr の ANSI 出力はそれを `\e[2m` のまま返すため、`❯` の後ろに続く SGR 0 のリセット(`^[[0m`)を読み飛ばし、その次が `^[[2m` で始まる薄字だけなら placeholder であり(実測では `❯ ^[[0m^[[2m<文言>` の形)、SGR の付かない文字が続けば実入力である(Claude Code 2.1.289 + herdr 0.9.1 で実測。詳細: Troubleshooting「agent prompt がユーザー由来の pending テキストを置換で消しうる」参照)。ターン終了後のプロンプト候補のほか、起動直後の例文(`Try "..."`)や、キューに入ったメッセージの案内(`Press up to edit queued messages`)も同じ dim の placeholder である。ANSI 属性で判別できた場合は、上記 (c) の時間を置いた取り直しを省いてよい。Claude Code や herdr の版上げで描画が変わり、ANSI 出力に `\e[2m` が見当たらなくなった場合は、上記 (a)〜(c) の基準に戻る
 - **MUST**: `agent prompt` 送信後は `herdr agent get <agent-name>` で `working` へ遷移したことを確認する。コマンドは `agent_prompted` を正常に返すが、それだけでは submit の成否を判定できない(詳細: Troubleshooting「send-keys Enter が chat 入力を submit できないことがある」参照)。遷移せずテキストが入力欄に残っている場合は、`herdr agent read` で pane の状態(メニュー非表示であること。上記 Constraint 参照)を確認したうえで `herdr pane send-keys <pane-id> Enter` で submit する(pane-id は `herdr agent get <agent-name>` で引く)
-- **MUST**: レビュー差し戻し等、委任後に追加の作業ラウンドを送る前に、司令塔は `herdr-ctx list` の出力から対象の worker の行を `name` で選び、context 使用率の `pct` が 30 未満であることを確かめる。境界の 30 は、`herdr-ctx self` が worker に引き継ぎの助言を出す条件(30% 以上)と同じ側に置いている(30% の根拠は手順4「worker の自動の要約の窓と context の閾値」参照)。コマンドは `herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {pct, stale, session_match, note}'` で、出力は `{"pct":20,"stale":false,"session_match":true,"note":null}` の形の 1 行になる。行を `name` で選ぶのは、herdr が同じ名前の agent を `agent_name_taken` で拒むので名前で 1 行に決まり、非永続の `pane_id` と違って `herdr agent get` で引き直さずに済むからである(`herdr-ctx list` の鍵と値が欠けるときの出力は `tools/herdr-ctx/README.md` の「### list」参照)。30% 以上の場合は追加ラウンドを送らず、(a) 司令塔が直接対応する、(b) 新 worker へ引き継ぐ(引き継ぎブリーフ = 元ブリーフ + ここまでの成果物参照(PR URL / コミット)+ 残作業のみ。引き継ぎ指示・HANDOFF.md・後任ブリーフの具体手順は手順8「引き継ぎモード」参照)、のいずれかを選ぶ。ユーザーより先に司令塔が検知すべきシグナルであり、使用率が閾値に達したことを検知したら対応方針とあわせてユーザーに報告する(詳細: Troubleshooting「レビュー差し戻しラウンドによる worker context の逼迫」参照)
-- **MUST**: `herdr-ctx list` の値が次のどれかに当たる場合、司令塔はその値を信用せず、従来どおり `herdr agent get <agent-name>` で pane-id を引いて `herdr pane read <pane-id> --source visible` を実行し、末尾行の pane 下部ステータスラインで context 使用率(💭 n%)を読む。`herdr-ctx` が入っていない機械(`command -v herdr-ctx` が失敗する機械)と、対象の worker の行が出力に無い場合も、司令塔は同じ手順に戻る。ステータスラインが pane 幅で `…` に切り詰められて 💭 の値が読めない場合、司令塔は使用率を推測で埋めず、保守的に (a) 直接対応 または (b) 引き継ぎ 側へ倒す(詳細: Troubleshooting「ステータスライン切り詰めで 💭 が読めない」参照)
+- **MUST**: レビュー差し戻し等、委任後に追加の作業ラウンドを送る前に、司令塔は `herdr-ctx list` の出力から対象の worker の行を `name` で選び、context のトークン数の `ctx_tokens` が 300000 未満であることを確かめる。境界の 300000 は、`herdr-ctx self` が worker に引き継ぎの助言を出す条件(300,000 トークン以上)と同じ側に置いている(300,000 トークンの根拠と、`pct` で判定しない理由は手順4「worker の自動の要約の窓と context の閾値」参照)。コマンドは `herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` で、出力は `{"ctx_tokens":128338,"pct":32,"stale":false,"session_match":true,"note":null}` の形の 1 行になる。行を `name` で選ぶのは、herdr が同じ名前の agent を `agent_name_taken` で拒むので名前で 1 行に決まり、非永続の `pane_id` と違って `herdr agent get` で引き直さずに済むからである(`herdr-ctx list` の鍵と値が欠けるときの出力は `tools/herdr-ctx/README.md` の「### list」参照)。300,000 トークン以上の場合は追加ラウンドを送らず、(a) 司令塔が直接対応する、(b) 新 worker へ引き継ぐ(引き継ぎブリーフ = 元ブリーフ + ここまでの成果物参照(PR URL / コミット)+ 残作業のみ。引き継ぎ指示・HANDOFF.md・後任ブリーフの具体手順は手順8「引き継ぎモード」参照)、のいずれかを選ぶ。ユーザーより先に司令塔が検知すべきシグナルであり、使用率が閾値に達したことを検知したら対応方針とあわせてユーザーに報告する(詳細: Troubleshooting「レビュー差し戻しラウンドによる worker context の逼迫」参照)
+- **MUST**: `herdr-ctx list` の値が次のどれかに当たる場合、司令塔はその値を信用せず、従来どおり `herdr agent get <agent-name>` で pane-id を引いて `herdr pane read <pane-id> --source visible` を実行し、末尾行の pane 下部ステータスラインで context 使用率(💭 n%)を読む。💭 は割合しか出さず、分母は Claude Code の版と起動のしかたで変わるので、司令塔は 💭 の値をトークン数に換算しない。💭 が 30% 未満なら、分母が 1M でも約 400k でも 300,000 トークンに届いていないので、追加ラウンドを送ってよい。30% 以上なら、トークン数が分からないので、保守的に (a) 直接対応 または (b) 引き継ぎ 側へ倒す。`herdr-ctx` が入っていない機械(`command -v herdr-ctx` が失敗する機械)と、対象の worker の行が出力に無い場合も、司令塔は同じ手順に戻る。ステータスラインが pane 幅で `…` に切り詰められて 💭 の値が読めない場合、司令塔は使用率を推測で埋めず、保守的に (a) 直接対応 または (b) 引き継ぎ 側へ倒す(詳細: Troubleshooting「ステータスライン切り詰めで 💭 が読めない」参照)
   - `pct` が null である。`note` も null なら、worker は最初の API 呼び出しの前か `/compact` の直後にいる
+  - `ctx_tokens` が null である。sidecar がトークン数を書く前の版の statusline のものかもしれない
   - `note` が付いている(`"no sidecar"`、`"unreadable sidecar"`、`"not a claude agent"` のどれか)
   - `session_match` が false である。sidecar が同じ pane の前のセッションのものかもしれない
-- **MUST**: `stale` が true であることだけでは、司令塔は値を疑わない。`stale` は sidecar が 10 分より長く更新されていないことを示す印である。statusline はイベントでしか走らないので、レビューの結果を待って止まっている worker はたいてい `stale` になる。pane のステータスラインも同じ statusline の実行で描かれるので、ステータスラインを読み直しても新しい値は得られない。司令塔は `stale` が true の行の `pct` をそのまま 30% の判定に使う
+- **MUST**: `stale` が true であることだけでは、司令塔は値を疑わない。`stale` は sidecar が 10 分より長く更新されていないことを示す印である。statusline はイベントでしか走らないので、レビューの結果を待って止まっている worker はたいてい `stale` になる。pane のステータスラインも同じ statusline の実行で描かれるので、ステータスラインを読み直しても新しい値は得られない。司令塔は `stale` が true の行の `ctx_tokens` をそのまま 300,000 トークンの判定に使う
 - **MAY**: `--wait` / `--until <STATUS>`(繰り返し指定可)/ `--timeout <MS>` を併用すると、送信と応答待ちを1コマンドに畳められる(詳細: Troubleshooting「send-keys Enter が chat 入力を submit できないことがある」参照)
 
 #### (2) 上り=イベント
@@ -543,7 +564,7 @@ Copilot などのレビュー指摘を作業者に差し戻すとき、司令塔
 **Constraints:**
 - **MUST**: 未解決の review thread を作業者へ差し戻すときは、司令塔が各 thread を読んで判定(直す・一部直す・直さない)を決め、判定表を作業記憶に `<YYYYMMDD>-verdict-<branch-slug>.md`(frontmatter の `kind: verdict`。ファイル名と frontmatter の規約は手順4「作業物の置き場」に従う)として書く。表の列は、場所・thread id・判定・やること(足すテストを含む)にする。thread id は `reviewThreads(first:100){nodes{id isResolved line}}` の GraphQL で引ける。判定表に載せると作業者が引き直さずに済む
 - **MUST**: 判定表の「手順」に、返信と resolve のコマンド(`gh api graphql` の `addPullRequestReviewThreadReply` と `resolveReviewThread`)、新しいコミットを積む(amend しない)こと、PR 本文の更新、CI 待ちと【報告】の push を書く
-- **MUST**: 差し戻しは手順5(1) の手順で送る(context 30% の確認を含む)。起動プロンプトは「<判定表の絶対パス> をあなた自身が読み(サブエージェントに委任しない)、PR #<番号> のレビュー対応として忠実に実行してください。」の 1 行にする
+- **MUST**: 差し戻しは手順5(1) の手順で送る(context 300,000 トークンの確認を含む)。起動プロンプトは「<判定表の絶対パス> をあなた自身が読み(サブエージェントに委任しない)、PR #<番号> のレビュー対応として忠実に実行してください。」の 1 行にする
 - **SHOULD**: 「直さない」判定は、thread に理由を返信して resolve させる。仕様の読み違いによる指摘は、コードではなく docstring や docs の明文化で応える
 
 ### 7. 自己更新(Self-update)
@@ -562,7 +583,7 @@ Copilot などのレビュー指摘を作業者に差し戻すとき、司令塔
 
 ### 8. 引き継ぎモード(worker 交代)
 
-手順5(1) の 30% Constraint で「(b) 新 worker へ引き継ぐ」を選んだ場合の実行手順。前任 worker への引き継ぎ指示、HANDOFF.md の様式、後任 worker のブリーフ、HANDOFF.md のライフサイクルを規定する(2026-08-02 の実戦運用を標準化。背景: #553)。
+手順5(1) の 300,000 トークンの Constraint で「(b) 新 worker へ引き継ぐ」を選んだ場合の実行手順。前任 worker への引き継ぎ指示、HANDOFF.md の様式、後任 worker のブリーフ、HANDOFF.md のライフサイクルを規定する(2026-08-02 の実戦運用を標準化。背景: #553)。
 
 #### 引き継ぎ指示(前任 worker へ)
 
@@ -603,8 +624,8 @@ worktree ルートに以下の5点セットで書く:
 
 **Constraints:**
 - **MUST**: 前任の署名コミットを rebase/amend しない(区切りまで仕上げた署名コミットが引き継ぎの前提であり、履歴の書き換えはその前提を壊す)
-- **MUST**: 30% ルールを後任のブリーフにも最初から組み込む(引き継ぎは連鎖しうるため。手順5(1) の Constraint 参照)。手順4のテンプレートの `## 制約` を踏襲すれば入る
-- **MUST**: 後任 worker も、手順4「pane の用意とエージェント起動」と同じ形(`--autocompact 400k` を含む)で起動する。後任だけフラグを落とすと、後任の窓は設定の 1M になり、30% の閾値の根拠が後任に当てはまらなくなる
+- **MUST**: 300,000 トークンのルールを後任のブリーフにも最初から組み込む(引き継ぎは連鎖しうるため。手順5(1) の Constraint 参照)。手順4のテンプレートの `## 制約` を踏襲すれば入る
+- **MUST**: 後任 worker も、手順4「pane の用意とエージェント起動」と同じ形(`--autocompact 400k` を含む)で起動する。後任だけフラグを落とすと、後任の窓は設定の 1M になり、300,000 トークンの閾値の根拠(要約が約 367k で走る)が後任に当てはまらなくなる
 - **MUST**: 後任 agent 名は前任の名前(手順4の変換ルール参照)に数字サフィックスを付けた連番とする(例: `claude-wt-agent-start-options` → `claude-wt-agent-start-options-2`。手順3の司令塔自己命名の数字サフィックス運用と同じ考え方)
 - **MUST**: 連番付与後の名前にも手順4の32文字制限と短縮規定(手順4「pane の用意とエージェント起動」の名前変換ルール参照)が適用される。サフィックスの分だけ前任より長くなるため、前任が32文字以内でも超過しうる。例: `claude-breaking-cleanup-cutover-2`(33文字)は拒否されうるため `claude-cutover-2`(16文字)に短縮する
 
@@ -620,12 +641,12 @@ worktree ルートに以下の5点セットで書く:
 
 ### 9. 司令塔の context 使用率の自己確認(途中の書き出し)
 
-司令塔は、作業の途中で自分の context 使用率を確かめ、閾値に達したら途中の状態を状態ファイルに書き出す(#658)。自動の要約(compaction)が走ると、冒頭で読んだ SOP や判定の途中の結論が会話から落ちうるため、要約の前に状態を会話の外へ逃がしておく。
+司令塔は、作業の途中で自分の context のトークン数を確かめ、閾値に達したら途中の状態を状態ファイルに書き出す(#658)。自動の要約(compaction)が走ると、冒頭で読んだ SOP や判定の途中の結論が会話から落ちうるため、要約の前に状態を会話の外へ逃がしておく。
 
-司令塔は、ターンの最初の使用率を、UserPromptSubmit の hook が毎ターン文脈に足す次の形の行で知る。hook は `.config/claude/settings.json` に定義してあり、`herdr-ctx self` を呼ぶ。
+司令塔は、ターンの最初のトークン数を、UserPromptSubmit の hook が毎ターン文脈に足す次の形の行で知る。hook は `.config/claude/settings.json` に定義してあり、`herdr-ctx self` を呼ぶ。括弧の中の `<n>k tokens` が、今の context のトークン数である。
 
 ```text
-context 26% (pane w3C:p1W, model Fable 5.2, as of 22:29)
+context 26% (260k tokens, pane w3C:p1W, model Fable 5.2, as of 22:29)
 ```
 
 hook の行は、プロンプトが送られた時点の値である。司令塔が 1 つのターンの中で報告の回収・レビュー・マージを続けると、その間に使用率が上がっても hook の行は変わらない。一方、statusline はターンの途中でも API の応答のたびに sidecar を書き直す。そのため、司令塔はターンの途中の節目で、次のコマンドを自分で実行して今の値を読み直す。出力は hook の行と同じ形で、閾値に達していれば 2 行目に助言が付く。stdin を待たずに終わるように、`/dev/null` をつなぐ。
@@ -634,15 +655,15 @@ hook の行は、プロンプトが送られた時点の値である。司令塔
 herdr-ctx self </dev/null
 ```
 
-hook の行も `herdr-ctx self` の出力も出ていないときは、司令塔は次のコマンドで自分の pane を読み、末尾のステータスラインで context 使用率(💭 n%)を確かめる。
+hook の行も `herdr-ctx self` の出力も出ていないときは、司令塔は次のコマンドで自分の pane を読み、末尾のステータスラインで context 使用率(💭 n%)を確かめる。💭 は割合しか出さない。司令塔の窓は設定で 1M なので、今は 💭 の 60% が 600,000 トークンにあたる。ただし、分母の定義が変わるとこの対応はずれる(手順4「worker の自動の要約の窓と context の閾値」参照)。
 
 ```bash
 herdr pane read "$HERDR_PANE_ID" --source visible
 ```
 
 **Constraints:**
-- **MUST**: 司令塔は、ターンの最初には hook が足した `context n%` の行で自分の使用率を確かめる。ターンの途中の節目(worker の完了報告を処理したときと PR をマージしたとき)では、司令塔は上記の `herdr-ctx self </dev/null` を実行して今の値を読み直す。どちらも出ないときは、司令塔は上記の `herdr pane read` で自分の pane の末尾のステータスラインを読む。`herdr-ctx self` は、`herdr-ctx` が入っていない機械、セッションの最初の API 応答の前、`/compact` の直後に何も出さない。hook の行は、sidecar が別のセッションのものであるときにも出ない(`tools/herdr-ctx/README.md` の「### self」参照)
-- **MUST**: 使用率が 60% 以上になったら、司令塔は途中の状態を状態ファイルに書き出し、新しいセッションで続けるか締めるかをユーザーに相談する。閾値を 60% にしたのは、`herdr-ctx self` が、名前が `commander-` で始まる agent の使用率が 60% 以上のときに 2 行目の助言を出すからである。手順書と hook の助言が違う数字を言うと、司令塔がどちらに従うかで迷う(#808)
+- **MUST**: 司令塔は、ターンの最初には hook が足した行の `<n>k tokens` で自分のトークン数を確かめる。ターンの途中の節目(worker の完了報告を処理したときと PR をマージしたとき)では、司令塔は上記の `herdr-ctx self </dev/null` を実行して今の値を読み直す。どちらも出ないときは、司令塔は上記の `herdr pane read` で自分の pane の末尾のステータスラインを読む。`herdr-ctx self` は、`herdr-ctx` が入っていない機械、セッションの最初の API 応答の前、`/compact` の直後に何も出さない。hook の行は、sidecar が別のセッションのものであるときにも出ない(`tools/herdr-ctx/README.md` の「### self」参照)
+- **MUST**: context が 600,000 トークン以上になったら、司令塔は途中の状態を状態ファイルに書き出し、新しいセッションで続けるか締めるかをユーザーに相談する。`herdr-ctx self` は、名前が `commander-` で始まる agent の context が 600,000 トークン以上のときに 2 行目の助言を出す。手順書と hook の助言が違う数字を言うと、司令塔がどちらに従うかで迷う(#808)。600,000 という値と、割合でなくトークン数で持つ理由は、手順4「worker の自動の要約の窓と context の閾値」の司令塔の歯止めの段落に書いた(#890)
 - **MUST**: 状態ファイルの置き場と書式は、`~/.claude/skills/wtclose/SKILL.md` の「状態ファイルの書式」節に従う。司令塔はこの節を Read ツールで読む
 - **MUST NOT**: 途中の書き出しのために `wtclose` を Skill ツールや `/wtclose` で呼ばない。呼んだ時点で締めの検問(Stop hook)が登録され、締めの条件がそろうまでターンを終えられなくなる
 - **MUST**: hook の行も `herdr-ctx self` の出力も出ておらず、ステータスラインも切り詰められて 💭 の値が読めない場合、司令塔は使用率を推測で埋めず、閾値に達したものとして書き出す(Troubleshooting「ステータスライン切り詰めで 💭 が読めない」参照)
@@ -809,7 +830,7 @@ herdr が使えない環境(worktree だけで完結させたい等)では、作
 2026-07-12 の copilot-quorum 運用(PR #321 の作業者)で、作業者が headless TUI の実機検証で `sleep 3`〜`sleep 20` を挟むポーリングをしていた間、`idle` 発火 → `herdr agent read` で確認すると spinner 稼働中(作業継続中)、というフラップが 2 回続き、都度 wait を仕掛け直した(#428)。ステータスは idle→done→working を行き来した。上記「相談待ち idle と完了 idle の判別」の二分岐だけだと、この作業途中の一時 `idle` を完了と誤認するリスクがある。`idle` 発火時の recent ログ確認では、【相談】の有無・完了報告の有無に加えて spinner の稼働と最終報告の有無も見て「作業続行中のフラップ」を判別し、`working` 遷移を待ってから wait を仕掛け直す(手順5「(2) 上り=イベント」の「相談 idle の判別」参照)。
 
 ### レビュー差し戻しラウンドによる worker context の逼迫
-本業リポジトリの PR(2026-07-27)で、差し戻し2ラウンド後に worker が context 60% に到達し、ユーザーが先に検知した。差し戻しは元実装の全文脈を保持した worker に送るのが品質上望ましい一方、ラウンドごとに context は単調に増える。今の決まりでは、30% を目安に「直接対応 or 引き継ぎ」へ切り替える(上記手順5(1) の Constraint。当時の目安は 50% だった。worker の窓が 400k になったので 30% に下げた。#865)。司令塔は worker の使用率を、`herdr-ctx list` の対象の worker の行の `pct` で、pane の幅に依存せず読める。値が信用できない場合と `herdr-ctx` が入っていない機械では、司令塔は `herdr agent get <agent-name>` で pane-id を引いてから `herdr pane read <pane-id> --source visible` を実行し、その末尾行のステータスラインで読む(手順5(1) の Constraint 参照)。ステータスラインは pane 幅が狭いと切り詰められて読めないことがある(詳細は次項「ステータスライン切り詰めで 💭 が読めない」参照)。
+本業リポジトリの PR(2026-07-27)で、差し戻し2ラウンド後に worker が context 60% に到達し、ユーザーが先に検知した。差し戻しは元実装の全文脈を保持した worker に送るのが品質上望ましい一方、ラウンドごとに context は単調に増える。今の決まりでは、300,000 トークンを目安に「直接対応 or 引き継ぎ」へ切り替える(上記手順5(1) の Constraint。当時の目安は 50% だった。worker の窓が 400k になったので 30% に下げ(#865)、分母が変わって 30% の位置がずれたのでトークン数に直した(#875))。司令塔は worker のトークン数を、`herdr-ctx list` の対象の worker の行の `ctx_tokens` で、pane の幅に依存せず読める。値が信用できない場合と `herdr-ctx` が入っていない機械では、司令塔は `herdr agent get <agent-name>` で pane-id を引いてから `herdr pane read <pane-id> --source visible` を実行し、その末尾行のステータスラインで読む(手順5(1) の Constraint 参照)。ステータスラインは pane 幅が狭いと切り詰められて読めないことがある(詳細は次項「ステータスライン切り詰めで 💭 が読めない」参照)。
 
 ### ステータスライン切り詰めで 💭 が読めない
 2026-07-31、上記の運用で `herdr pane read <pane-id> --source visible` の末尾ステータスラインが pane 幅で切り詰められ(`⚡ Sonnet 5  xhigh …` までで省略)、💭 の値が読めないケースが発生した(#529)。ステータスラインの表示順で 💭 が右寄りにあるため、pane が狭いと機械的に読めない。

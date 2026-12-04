@@ -170,10 +170,13 @@ impl Sandbox {
   }
 
   /// updated_at は実行する日に左右されないように、必ず 10 分より古い固定の時刻にする。
+  /// トークン数は、窓 1M に対する pct に合わせて pct × 10,000 にする。
   /// updated_at is a fixed time always older than ten minutes, so results do not depend on the date.
+  /// The token count matches pct of a 1M window: pct times 10,000.
   fn sidecar(&self, file: &str, pct: u32) {
+    let tokens = u64::from(pct) * 10_000;
     let text = format!(
-      r#"{{"pane_id":"w3C:p1W","session_id":"session-a","transcript_path":"/t/a.jsonl","used_percentage":{pct},"context_window_size":1000000,"total_input_tokens":620000,"model_id":"claude-fable-5-1","model_name":"Fable 5.1","updated_at":"2020-01-01T00:00:00Z"}}"#
+      r#"{{"pane_id":"w3C:p1W","session_id":"session-a","transcript_path":"/t/a.jsonl","used_percentage":{pct},"context_window_size":1000000,"total_input_tokens":{tokens},"model_id":"claude-fable-5-1","model_name":"Fable 5.1","updated_at":"2020-01-01T00:00:00Z"}}"#
     );
     fs::write(self.home().join(".herdr/ctx/panes").join(file), text).unwrap();
   }
@@ -379,7 +382,7 @@ fn self_prints_the_line_for_its_own_pane() {
   let text = stdout(&output);
   assert_eq!(text.lines().count(), 1);
   assert!(
-    text.starts_with("context 15% (pane w3C:p1W, model Fable 5.1, as of "),
+    text.starts_with("context 15% (150k tokens, pane w3C:p1W, model Fable 5.1, as of "),
     "{text}"
   );
 }
@@ -466,7 +469,10 @@ fn self_keeps_the_usage_line_when_herdr_is_missing_above_the_limit() {
   assert_eq!(output.status.code(), Some(0));
   let text = stdout(&output);
   assert_eq!(text.lines().count(), 1);
-  assert!(text.starts_with("context 62% (pane w3C:p1W"), "{text}");
+  assert!(
+    text.starts_with("context 62% (620k tokens, pane w3C:p1W"),
+    "{text}"
+  );
   assert_eq!(stderr(&output).lines().count(), 1);
 }
 
@@ -487,7 +493,10 @@ fn self_keeps_the_usage_line_when_herdr_hangs_above_the_limit() {
   assert_eq!(output.status.code(), Some(0));
   let text = stdout(&output);
   assert_eq!(text.lines().count(), 1);
-  assert!(text.starts_with("context 62% (pane w3C:p1W"), "{text}");
+  assert!(
+    text.starts_with("context 62% (620k tokens, pane w3C:p1W"),
+    "{text}"
+  );
   assert!(stderr(&output).contains("herdr が 1 秒以内に応答しない"));
 }
 
@@ -537,7 +546,7 @@ fn watch_writes_agents_json_and_notifies_once_across_cycles() {
     .collect();
   assert_eq!(
     notifications,
-    ["notification show commander-dotfiles context 62% --body dotfiles / working --sound request"]
+    ["notification show commander-dotfiles context 620k tokens --body dotfiles / working --sound request"]
   );
   assert!(
     log.lines().filter(|l| *l == "agent list").count() >= 2,

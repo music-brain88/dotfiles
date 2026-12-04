@@ -13,7 +13,7 @@
 use crate::github::{fetch_reviews, GitHub};
 use crate::herdr::{show_notification, Herdr};
 use crate::keyring::{Keyring, KeyringState};
-use crate::report::{collect_rows, window_drift, Role, Row};
+use crate::report::{collect_rows, kilo, window_drift, Role, Row};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,10 +39,11 @@ const REVIEWS_FILE: &str = "reviews.json";
 /// other users on the same machine must not read it.
 const PRIVATE_MODE: u32 = 0o600;
 
-/// pane の「今いる段」と、その段を知らせた session。段は、知らせ済みの閾値のうち今の pct 以下で最大のもの。
-/// pane id は場所しか示さないので、session_id で記録の持ち主を見分ける。
+/// pane の「今いる段」と、その段を知らせた session。段は、知らせ済みの閾値(トークン数)のうち今の
+/// context のトークン数以下で最大のもの。pane id は場所しか示さないので、session_id で記録の持ち主を見分ける。
 /// A pane's level and the session it was announced for. The level is the highest notified threshold
-/// not above the current pct. A pane id only names a place, so session_id tells whose record it is.
+/// (in tokens) not above the current context tokens. A pane id only names a place, so session_id
+/// tells whose record it is.
 ///
 /// window_drift は、窓のずれ(Issue #868)をこの記録の間に知らせたか。段とは別の印にするのは、
 /// 前の版が書いた記録(司令塔や worker の 50 など)が残っていても、ずれの通知を取りこぼさないため。
@@ -57,7 +58,7 @@ const PRIVATE_MODE: u32 = 0o600;
 /// only. Every threshold is above 0, so crossing one later still notifies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notified {
-  pub threshold: u32,
+  pub threshold: u64,
   pub session_id: Option<String>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub window_drift: bool,
@@ -65,7 +66,7 @@ pub struct Notified {
 
 /// 段を持たない記録の threshold。窓のずれだけを知らせた記録が使う。
 /// The threshold of a record without a level, used by a record that announced only a drift.
-pub const NO_LEVEL: u32 = 0;
+pub const NO_LEVEL: u64 = 0;
 
 pub type NotifyState = BTreeMap<String, Notified>;
 
@@ -96,11 +97,11 @@ impl WatchState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Thresholds {
   ByRole,
-  Fixed(Vec<u32>),
+  Fixed(Vec<u64>),
 }
 
 impl Thresholds {
-  fn for_role(&self, role: Role) -> &[u32] {
+  fn for_role(&self, role: Role) -> &[u64] {
     match self {
       Self::ByRole => role.thresholds(),
       Self::Fixed(values) => values,
@@ -128,22 +129,36 @@ struct AgentsFile<'a> {
   agents: &'a [Row],
 }
 
-pub fn parse_thresholds(text: &str) -> Result<Vec<u32>, String> {
+/// `--thresholds` の値で、割合の書き方とみなす上限。閾値はトークン数で書くので、100 以下の値は、
+/// 前の版の割合の書き方(`50,60,80` など)を写したものとみなしてエラーにする。そのまま受けると、
+/// 50 トークンで知らせる閾値になるからである(Issue #875)。
+/// The largest `--thresholds` value taken for a percent. Thresholds are tokens, so a value of 100 or
+/// less is read as a copy of the old percent form (`50,60,80`) and rejected; taken as is, it would
+/// notify at 50 tokens (Issue #875).
+const PERCENT_LIKE_MAX: u64 = 100;
+
+pub fn parse_thresholds(text: &str) -> Result<Vec<u64>, String> {
   let mut thresholds = text
     .split(',')
     .map(|part| {
-      part
+      let value = part
         .trim()
-        .parse::<u32>()
-        .map_err(|_| format!("閾値を整数で読めない: {part}"))
+        .parse::<u64>()
+        .map_err(|_| format!("閾値を整数で読めない: {part}"))?;
+      if value <= PERCENT_LIKE_MAX {
+        return Err(format!(
+          "閾値はトークン数で書く。{PERCENT_LIKE_MAX} 以下の値は割合の書き方とみなす: {part}"
+        ));
+      }
+      Ok(value)
     })
-    .collect::<Result<Vec<u32>, String>>()?;
+    .collect::<Result<Vec<u64>, String>>()?;
   thresholds.sort_unstable();
   thresholds.dedup();
   Ok(thresholds)
 }
 
-fn notice(row: &Row, pct: u32, announce_drift: bool) -> Notice {
+fn notice(row: &Row, tokens: u64, announce_drift: bool) -> Notice {
   let label = row.name.as_deref().unwrap_or(&row.pane_id);
   let place = row
     .cwd
@@ -157,9 +172,9 @@ fn notice(row: &Row, pct: u32, announce_drift: bool) -> Notice {
   // 窓のずれは、ふつうの段の通知と見分けが付くように題に書く
   // A window drift goes into the title so it reads apart from an ordinary level notice
   let title = if announce_drift {
-    format!("{label} context {pct}%: 窓が 400k でない")
+    format!("{label} context {} tokens: 窓が 400k でない", kilo(tokens))
   } else {
-    format!("{label} context {pct}%")
+    format!("{label} context {} tokens", kilo(tokens))
   };
   let body = if announce_drift {
     format!("{place} / {status} / --autocompact 400k が外れている")
@@ -174,30 +189,34 @@ fn notice(row: &Row, pct: u32, announce_drift: bool) -> Notice {
 }
 
 /// 次の状態と、今回出す通知を決める。一度に複数の閾値を跨いでも通知は 1 回にする。
-/// 下がったときは段を今の pct まで下げるだけで知らせない。記録を丸ごと消すと、上に跨いでいない
+/// 段はトークン数で比べる(Issue #875)。下がったときは段を今のトークン数まで下げるだけで知らせない。記録を丸ごと消すと、上に跨いでいない
 /// 下の閾値を次の周期で知らせてしまう。一覧に無い agent は next に写らないので、記録が消える。
-/// Decides the next state and this tick's notices. Crossing several thresholds at once yields one
-/// notice. Going down only lowers the level silently: wiping the record would announce a lower
+/// Decides the next state and this tick's notices. Levels are in tokens (Issue #875). Crossing several
+/// thresholds at once yields one notice. Going down only lowers the level silently: wiping the record would announce a lower
 /// threshold that was never crossed upward. Agents absent from rows simply drop out of next.
 ///
-/// session_id が変わった pane は、前の記録を無いものとして判定する。前の session が 80% で知らせた
-/// pane で別の session が 62% から始まっても、新しい session の閾値を知らせるため。
+/// session_id が変わった pane は、前の記録を無いものとして判定する。前の session が 800k で知らせた
+/// pane で別の session が 620k から始まっても、新しい session の閾値を知らせるため。
 /// A pane whose session_id changed is judged as if it had no record, so a new session starting at
-/// 62% in a pane notified at 80% by an earlier session still gets its own notice.
+/// 620k in a pane notified at 800k by an earlier session still gets its own notice.
 ///
-/// 閾値は agent の役割(report::Role)ごとに選ぶ。記録の段は数で比べるので、前の版が書いた閾値
-/// (司令塔の 50 など)が残っていても、上に跨いでいない段を知らせず、跨いだ段を取りこぼさない。
-/// worker の窓のずれは、段に届いていなくても判定し、記録が続く間に 1 回だけ知らせる。分母が 1M より
-/// 大きいモデルや `--thresholds` を明示した起動では、境界が最小の閾値より下に来るため。記録は、段にも
-/// 境界にも届かなくなった周期に消え、その後もう一度境界を超えると、再び知らせる。窓のずれの題は、
-/// ずれを初めて知らせる通知だけに付け、その後に段を跨いだ通知はふつうの題にする。
-/// Thresholds are picked per role (report::Role). Levels compare as numbers, so a threshold left by
-/// an earlier version (a commander's 50) neither announces an uncrossed level nor hides a crossed
-/// one. A worker's window drift is judged even below every threshold, since a denominator above 1M
-/// or an explicit `--thresholds` can put the bound under the lowest one, and it is announced once
-/// while the record lasts. The record goes once the pct is below both every threshold and the
-/// bound; passing the bound again then announces again. Only the first drift notice carries the
-/// drift title; later level crossings get the ordinary one.
+/// 閾値は agent の役割(report::Role)ごとに選ぶ。記録の段は数のまま比べ、単位を換算しない。配備の
+/// 前の版が書いた割合の記録(司令塔の 60 など)は、どのトークン数の段よりも小さい。このため、上に
+/// 跨いでいない段は知らせず、段の上にいる agent には配備の直後に 1 回だけ重複の通知が出る。換算の
+/// コードを残すより、重複の 1 回を許すほうが、失敗の向きが安全である(Issue #875)。
+/// worker の窓のずれは、段に届いていなくても判定し、記録が続く間に 1 回だけ知らせる。
+/// `--thresholds` を明示した起動では、境界が最小の閾値より下に来うるため。記録は、段にも境界にも
+/// 届かなくなった周期に消え、その後もう一度境界を超えると、再び知らせる。窓のずれの題は、ずれを
+/// 初めて知らせる通知だけに付け、その後に段を跨いだ通知はふつうの題にする。
+/// Thresholds are picked per role (report::Role). Levels compare as plain numbers, with no unit
+/// conversion. A percent record left by the version before the deploy (a commander's 60) is below
+/// every token level, so no uncrossed level is announced, and an agent above a level gets one
+/// duplicate notice right after the deploy. Allowing that one duplicate fails in a safer direction
+/// than keeping conversion code around (Issue #875). A worker's window drift is judged even below
+/// every threshold, since an explicit `--thresholds` can put the bound under the lowest one, and it
+/// is announced once while the record lasts. The record goes once the tokens are below both every
+/// threshold and the bound; passing the bound again then announces again. Only the first drift
+/// notice carries the drift title; later level crossings get the ordinary one.
 pub fn plan(
   prev: &NotifyState,
   rows: &[Row],
@@ -217,10 +236,11 @@ pub fn plan(
     let last = prev
       .get(&row.pane_id)
       .filter(|record| record.session_id == row.session_id);
-    let Some(pct) = row.pct else {
-      // /compact の直後などは値が null になる。同じ session なら情報が無いだけなので記録は保つ
-      // pct is null right after /compact and the like: within a session that is merely no
-      // information, so keep the record
+    let Some(tokens) = row.ctx_tokens else {
+      // /compact の直後などは値が null になる。トークン数を持たない古い sidecar も同じである。
+      // 同じ session なら情報が無いだけなので記録は保つ
+      // The tokens are null right after /compact and the like, and in an old sidecar without
+      // them: within a session that is merely no information, so keep the record
       if let Some(record) = last {
         next.insert(row.pane_id.clone(), record.clone());
       }
@@ -231,9 +251,9 @@ pub fn plan(
       .for_role(role)
       .iter()
       .copied()
-      .filter(|t| *t <= pct)
+      .filter(|t| *t <= tokens)
       .max();
-    let drift = window_drift(role, pct, row.context_window_size);
+    let drift = window_drift(role, tokens);
     if level.is_none() && !drift {
       continue;
     }
@@ -249,7 +269,7 @@ pub fn plan(
     let crossed = level.is_some_and(|level| last.is_none_or(|record| level > record.threshold));
     let first_drift = drift && !drift_announced;
     if crossed || first_drift {
-      notices.push(notice(row, pct, first_drift));
+      notices.push(notice(row, tokens, first_drift));
     }
   }
   (next, notices)
@@ -532,21 +552,27 @@ mod tests {
   };
 
   fn fixed() -> Thresholds {
-    Thresholds::Fixed(vec![50, 60, 80])
+    Thresholds::Fixed(vec![500_000, 600_000, 800_000])
   }
 
+  /// テストの行。位置は窓 1M に対する割合で書き、pct にはそのまま、ctx_tokens には位置 × 10,000 を
+  /// 入れる。段の判定は ctx_tokens で行う。名前は司令塔にして、段の規則のテストに worker の窓のずれの
+  /// 判定を混ぜない。
+  /// A test row. The position is a percent of a 1M window: pct gets it as is and ctx_tokens gets the
+  /// position times 10,000. Levels are judged on ctx_tokens. The name is a commander's, so the
+  /// worker window drift stays out of the level rule tests.
   fn row(pct: Option<u32>) -> Row {
     row_in("session-a", pct)
   }
 
   fn row_in(session_id: &str, pct: Option<u32>) -> Row {
     Row {
-      name: Some("worker-a".to_string()),
+      name: Some("commander-a".to_string()),
       pane_id: "w1:p1".to_string(),
       agent_status: Some("working".to_string()),
       cwd: Some("/home/archie/dotfiles".to_string()),
       pct,
-      ctx_tokens: None,
+      ctx_tokens: pct.map(|pct| u64::from(pct) * 10_000),
       context_window_size: None,
       model: None,
       last_turn_at: None,
@@ -638,11 +664,11 @@ mod tests {
     );
     let (state, notices) = plan(&state, &[row_in("session-b", Some(62))], &fixed());
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].title, "worker-a context 62%");
+    assert_eq!(notices[0].title, "commander-a context 620k tokens");
     assert_eq!(
       state.get("w1:p1"),
       Some(&Notified {
-        threshold: 60,
+        threshold: 600_000,
         session_id: Some("session-b".to_string()),
         window_drift: false,
       })
@@ -680,23 +706,38 @@ mod tests {
   #[test]
   fn the_notice_uses_the_name_and_the_cwd_basename() {
     let (_, notices) = plan(&NotifyState::new(), &[row(Some(62))], &fixed());
-    assert_eq!(notices[0].title, "worker-a context 62%");
+    assert_eq!(notices[0].title, "commander-a context 620k tokens");
     assert_eq!(notices[0].body, "dotfiles / working");
   }
 
   #[test]
   fn the_notice_falls_back_to_the_pane_id() {
-    let mut unnamed = row(Some(62));
+    // 名前の無い agent は worker なので、窓のずれの境界より下の 350k で確かめる
+    // An unnamed agent is a worker, so check at 350k, below the drift bound
+    let mut unnamed = row(Some(35));
     unnamed.name = None;
-    let (_, notices) = plan(&NotifyState::new(), &[unnamed], &fixed());
-    assert_eq!(notices[0].title, "w1:p1 context 62%");
+    let (_, notices) = plan(&NotifyState::new(), &[unnamed], &Thresholds::ByRole);
+    assert_eq!(notices[0].title, "w1:p1 context 350k tokens");
   }
 
   #[test]
   fn thresholds_are_parsed_sorted_and_deduplicated() {
-    assert_eq!(parse_thresholds("80, 50,60,50").unwrap(), [50, 60, 80]);
-    assert!(parse_thresholds("50,x").is_err());
+    assert_eq!(
+      parse_thresholds("800000, 500000,600000,500000").unwrap(),
+      [500_000, 600_000, 800_000]
+    );
+    assert!(parse_thresholds("500000,x").is_err());
     assert!(parse_thresholds("").is_err());
+  }
+
+  /// 前の版の割合の書き方を写した `--thresholds` は、50 トークンの閾値として受けずにエラーにする。
+  /// An explicit `--thresholds` copied from the old percent form is rejected, not taken as 50 tokens.
+  #[test]
+  fn thresholds_in_the_old_percent_form_are_rejected() {
+    let error = parse_thresholds("50,60,80").unwrap_err();
+    assert!(error.contains("トークン数"), "{error}");
+    assert!(parse_thresholds("300000,100").is_err());
+    assert_eq!(parse_thresholds("101").unwrap(), [101]);
   }
 
   fn named(name: &str, pct: Option<u32>) -> Row {
@@ -722,7 +763,7 @@ mod tests {
   }
 
   #[test]
-  fn by_role_a_worker_is_notified_once_when_crossing_thirty() {
+  fn by_role_a_worker_is_notified_once_when_crossing_300k_tokens() {
     assert_eq!(
       counts_by_role("claude-gauge", &[29, 30, 33, 36, 37]),
       [0, 1, 0, 0, 0]
@@ -730,7 +771,7 @@ mod tests {
   }
 
   #[test]
-  fn by_role_a_commander_is_not_notified_at_thirty_or_fifty() {
+  fn by_role_a_commander_is_notified_at_600k_and_800k_tokens_only() {
     assert_eq!(
       counts_by_role("commander-dotfiles", &[30, 50, 59, 60, 70, 80]),
       [0, 0, 0, 1, 0, 1]
@@ -749,7 +790,7 @@ mod tests {
     assert_eq!(seen, [1, 0]);
   }
 
-  fn record(threshold: u32) -> NotifyState {
+  fn record(threshold: u64) -> NotifyState {
     NotifyState::from([(
       "w1:p1".to_string(),
       Notified {
@@ -760,39 +801,65 @@ mod tests {
     )])
   }
 
+  /// 配備の前の版が書いた割合の記録は、どのトークン数の段よりも小さい数として比べる。段に届かない
+  /// agent には何も知らせず、記録を消す(Issue #875)。
+  /// A percent record written before the deploy compares as a number below every token level. An
+  /// agent below every level hears nothing and loses the record (Issue #875).
   #[test]
-  fn a_commander_record_of_fifty_from_the_old_defaults_neither_misfires_nor_misses() {
+  fn a_percent_record_from_before_the_deploy_announces_no_uncrossed_level() {
     let commander = |pct| named("commander-dotfiles", Some(pct));
-    let (state, notices) = plan(&record(50), &[commander(55)], &Thresholds::ByRole);
+    let (state, notices) = plan(&record(60), &[commander(55)], &Thresholds::ByRole);
     assert!(notices.is_empty());
     assert!(state.is_empty());
     let (_, notices) = plan(&state, &[commander(60)], &Thresholds::ByRole);
     assert_eq!(notices.len(), 1);
 
-    // 前の版が 50 を知らせた後に 60 を跨いだ司令塔は、60 を 1 回知らせる
-    // A commander past 60 with only the old 50 announced gets the 60 notice once
-    let (_, notices) = plan(&record(50), &[commander(62)], &Thresholds::ByRole);
-    assert_eq!(notices.len(), 1);
-    let (_, notices) = plan(&record(60), &[commander(62)], &Thresholds::ByRole);
+    // 分母が約 400k の worker は、30% を知らせた記録が残っていても、300k に届くまで知らせない
+    // A worker with a denominator of about 400k hears nothing below 300k despite its 30% record
+    let worker = Row {
+      pct: Some(32),
+      ctx_tokens: Some(128_338),
+      ..named("claude-gauge", None)
+    };
+    let (state, notices) = plan(&record(30), &[worker], &Thresholds::ByRole);
     assert!(notices.is_empty());
+    assert!(state.is_empty());
+  }
+
+  /// 段の上にいる agent は、割合の記録が残っていても、配備の直後に 1 回だけ知らせる。前の版が同じ位置を
+  /// 知らせていた場合は重複になるが、次の周期からは知らせない。
+  /// An agent above a level is told once right after the deploy despite its percent record. That
+  /// duplicates the old notice for the same position, but the next cycle stays silent.
+  #[test]
+  fn a_percent_record_from_before_the_deploy_gives_one_duplicate_notice_at_most() {
+    let commander = |pct| named("commander-dotfiles", Some(pct));
+    let (state, notices) = plan(&record(60), &[commander(62)], &Thresholds::ByRole);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(state["w1:p1"].threshold, 600_000);
+    let (_, notices) = plan(&state, &[commander(63)], &Thresholds::ByRole);
+    assert!(notices.is_empty());
+
+    let (state, notices) = plan(&record(80), &[commander(85)], &Thresholds::ByRole);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(state["w1:p1"].threshold, 800_000);
   }
 
   #[test]
-  fn an_old_record_above_thirty_does_not_repeat_the_worker_notice() {
+  fn a_higher_record_is_lowered_without_repeating_the_worker_notice() {
     let (state, notices) = plan(
-      &record(50),
+      &record(500_000),
       &[named("claude-gauge", Some(32))],
       &Thresholds::ByRole,
     );
     assert!(notices.is_empty());
-    assert_eq!(state["w1:p1"].threshold, 30);
+    assert_eq!(state["w1:p1"].threshold, 300_000);
   }
 
   #[test]
   fn a_worker_past_400k_is_told_once_that_its_window_is_not_400k() {
     let mut state = NotifyState::new();
     let mut titles = Vec::new();
-    for pct in [35, 39, 40, 45, 38, 42] {
+    for pct in [35, 39, 41, 45, 38, 42] {
       let (next, notices) = plan(
         &state,
         &[named("claude-gauge", Some(pct))],
@@ -801,9 +868,12 @@ mod tests {
       state = next;
       titles.push(notices.into_iter().map(|n| n.title).collect::<Vec<_>>());
     }
-    assert_eq!(titles[0], ["claude-gauge context 35%"]);
+    assert_eq!(titles[0], ["claude-gauge context 350k tokens"]);
     assert!(titles[1].is_empty());
-    assert_eq!(titles[2], ["claude-gauge context 40%: 窓が 400k でない"]);
+    assert_eq!(
+      titles[2],
+      ["claude-gauge context 410k tokens: 窓が 400k でない"]
+    );
     assert!(titles[3..].iter().all(Vec::is_empty), "{titles:?}");
   }
 
@@ -824,7 +894,7 @@ mod tests {
     assert_eq!(notices.len(), 1);
     assert_eq!(
       notices[0].title,
-      "claude-gauge context 55%: 窓が 400k でない"
+      "claude-gauge context 550k tokens: 窓が 400k でない"
     );
     assert_eq!(
       notices[0].body,
@@ -834,24 +904,38 @@ mod tests {
   }
 
   #[test]
-  fn a_commander_or_an_unknown_window_gets_no_drift_notice() {
-    let (_, notices) = plan(
+  fn a_commander_gets_no_drift_notice() {
+    let (state, notices) = plan(
       &NotifyState::new(),
       &[named("commander-dotfiles", Some(85))],
       &Thresholds::ByRole,
     );
-    assert_eq!(notices[0].title, "commander-dotfiles context 85%");
-    let (state, notices) = plan(&NotifyState::new(), &[row(Some(45))], &Thresholds::ByRole);
-    assert_eq!(notices[0].title, "worker-a context 45%");
+    assert_eq!(notices[0].title, "commander-dotfiles context 850k tokens");
     assert!(!state["w1:p1"].window_drift);
+  }
+
+  /// 窓のずれはトークン数だけで決まるので、sidecar に分母が無い worker も判定する。
+  /// A drift depends on the tokens alone, so a worker without a denominator is judged too.
+  #[test]
+  fn a_worker_without_a_window_size_is_judged_by_its_tokens() {
+    let worker = Row {
+      context_window_size: None,
+      ..named("claude-gauge", Some(45))
+    };
+    let (state, notices) = plan(&NotifyState::new(), &[worker], &Thresholds::ByRole);
+    assert_eq!(
+      notices[0].title,
+      "claude-gauge context 450k tokens: 窓が 400k でない"
+    );
+    assert!(state["w1:p1"].window_drift);
   }
 
   #[test]
   fn a_record_without_drift_is_written_in_the_old_shape() {
-    let text = serde_json::to_string(&record(30)).unwrap();
+    let text = serde_json::to_string(&record(300_000)).unwrap();
     assert_eq!(
       text,
-      r#"{"w1:p1":{"threshold":30,"session_id":"session-a"}}"#
+      r#"{"w1:p1":{"threshold":300000,"session_id":"session-a"}}"#
     );
   }
 
@@ -881,24 +965,27 @@ mod tests {
   }
 
   #[test]
-  fn a_worker_on_a_2m_window_hears_about_the_drift_below_thirty() {
+  fn a_worker_on_a_2m_window_is_judged_by_tokens_not_by_the_window() {
     let seen = titles(
       in_window(2_000_000),
-      &[19, 21, 25, 30, 33],
+      &[29, 30, 33, 41, 45],
       &Thresholds::ByRole,
     );
     let none: [String; 0] = [];
     assert_eq!(seen[0], none);
-    assert_eq!(seen[1], ["claude-gauge context 21%: 窓が 400k でない"]);
+    assert_eq!(seen[1], ["claude-gauge context 300k tokens"]);
     assert_eq!(seen[2], none);
-    assert_eq!(seen[3], ["claude-gauge context 30%"]);
+    assert_eq!(
+      seen[3],
+      ["claude-gauge context 410k tokens: 窓が 400k でない"]
+    );
     assert_eq!(seen[4], none);
   }
 
   #[test]
   fn a_drift_only_record_has_no_level_and_goes_below_the_bound() {
-    let window = in_window(2_000_000);
-    let (state, _) = plan(&NotifyState::new(), &[window(21)], &Thresholds::ByRole);
+    let window = in_window(1_000_000);
+    let (state, _) = plan(&NotifyState::new(), &[window(41)], &fixed());
     assert_eq!(
       state["w1:p1"],
       Notified {
@@ -907,32 +994,42 @@ mod tests {
         window_drift: true,
       }
     );
-    let (state, notices) = plan(&state, &[window(19)], &Thresholds::ByRole);
+    let (state, notices) = plan(&state, &[window(39)], &fixed());
     assert!(state.is_empty());
     assert!(notices.is_empty());
   }
 
   #[test]
-  fn explicit_thresholds_still_hear_about_the_drift_at_forty() {
-    let seen = titles(in_window(1_000_000), &[39, 40, 45], &fixed());
+  fn explicit_thresholds_still_hear_about_the_drift_past_400k() {
+    let seen = titles(in_window(1_000_000), &[39, 40, 41, 45], &fixed());
     let none: [String; 0] = [];
     assert_eq!(seen[0], none);
-    assert_eq!(seen[1], ["claude-gauge context 40%: 窓が 400k でない"]);
-    assert_eq!(seen[2], none);
+    assert_eq!(seen[1], none);
+    assert_eq!(
+      seen[2],
+      ["claude-gauge context 410k tokens: 窓が 400k でない"]
+    );
+    assert_eq!(seen[3], none);
   }
 
   #[test]
   fn only_the_first_drift_notice_carries_the_drift_title() {
     let seen = titles(in_window(1_000_000), &[50, 60, 80], &fixed());
-    assert_eq!(seen[0], ["claude-gauge context 50%: 窓が 400k でない"]);
-    assert_eq!(seen[1], ["claude-gauge context 60%"]);
-    assert_eq!(seen[2], ["claude-gauge context 80%"]);
+    assert_eq!(
+      seen[0],
+      ["claude-gauge context 500k tokens: 窓が 400k でない"]
+    );
+    assert_eq!(seen[1], ["claude-gauge context 600k tokens"]);
+    assert_eq!(seen[2], ["claude-gauge context 800k tokens"]);
   }
 
   fn write_sidecar_file(ctx_dir: &Path, file: &str, pct: u32) {
     let panes = ctx_dir.join("panes");
     fs::create_dir_all(&panes).unwrap();
-    let text = format!(r#"{{"used_percentage":{pct},"updated_at":"2026-11-05T12:34:56Z"}}"#);
+    let tokens = u64::from(pct) * 10_000;
+    let text = format!(
+      r#"{{"used_percentage":{pct},"total_input_tokens":{tokens},"updated_at":"2026-11-05T12:34:56Z"}}"#
+    );
     fs::write(panes.join(file), text).unwrap();
   }
 
@@ -943,13 +1040,14 @@ mod tests {
   fn write_owned_pane(ctx_dir: &Path, session_id: &str, transcript_path: &str, pct: u32) {
     let panes = ctx_dir.join("panes");
     fs::create_dir_all(&panes).unwrap();
+    let tokens = u64::from(pct) * 10_000;
     let text = format!(
-      r#"{{"session_id":"{session_id}","transcript_path":"{transcript_path}","used_percentage":{pct},"updated_at":"2026-11-05T12:34:56Z"}}"#
+      r#"{{"session_id":"{session_id}","transcript_path":"{transcript_path}","used_percentage":{pct},"total_input_tokens":{tokens},"updated_at":"2026-11-05T12:34:56Z"}}"#
     );
     fs::write(panes.join("w3C_p1W.json"), text).unwrap();
   }
 
-  fn level(state: &WatchState) -> Option<u32> {
+  fn level(state: &WatchState) -> Option<u64> {
     state.current.get("w3C:p1W").map(|record| record.threshold)
   }
 
@@ -971,7 +1069,7 @@ mod tests {
 
     let notified = herdr.notified.borrow();
     assert_eq!(notified.len(), 1);
-    assert_eq!(notified[0].0, "commander-dotfiles context 62%");
+    assert_eq!(notified[0].0, "commander-dotfiles context 620k tokens");
     assert_eq!(notified[0].1, "dotfiles / working");
 
     let text = fs::read_to_string(dir.join(AGENTS_FILE)).unwrap();
@@ -1062,7 +1160,7 @@ mod tests {
     let mut state = WatchState::default();
 
     tick(&herdr, &dir, &fixed(), &mut state, now());
-    assert_eq!(level(&state), Some(60));
+    assert_eq!(level(&state), Some(600_000));
     assert!(state.saved.is_empty());
 
     fs::remove_dir(dir.join(STATE_FILE)).unwrap();
@@ -1102,7 +1200,7 @@ mod tests {
 
     herdr.notify_result = Ok(NOTIFY_SHOWN_JSON.to_string());
     tick(&herdr, &dir, &fixed(), &mut state, now());
-    assert_eq!(level(&state), Some(60));
+    assert_eq!(level(&state), Some(600_000));
   }
 
   #[test]
@@ -1118,7 +1216,7 @@ mod tests {
 
     herdr.notify_result = Ok(NOTIFY_SHOWN_JSON.to_string());
     tick(&herdr, &dir, &fixed(), &mut state, now());
-    assert_eq!(level(&state), Some(60));
+    assert_eq!(level(&state), Some(600_000));
     assert_eq!(herdr.notified.borrow().len(), 2);
   }
 
@@ -1128,7 +1226,7 @@ mod tests {
     let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     herdr.list = Err("no herdr server is running".to_string());
     let record = Notified {
-      threshold: 60,
+      threshold: 600_000,
       session_id: None,
       window_drift: false,
     };
@@ -1140,7 +1238,7 @@ mod tests {
 
     tick(&herdr, &dir, &fixed(), &mut state, now());
 
-    assert_eq!(level(&state), Some(60));
+    assert_eq!(level(&state), Some(600_000));
     assert!(!dir.join(AGENTS_FILE).exists());
   }
 
