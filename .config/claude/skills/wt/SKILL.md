@@ -383,7 +383,7 @@ worker の歯止めの既定値は 300,000 トークンである。作業指示�
 - 作業指示・コミットメッセージ・PR に、`ultra` と `code` を連結したキーワードを書かない(dynamic workflow のオプトインとして誤発火するため。SKILL.md 自体にも連結形を書かない。`/wt` の SKILL.md の Troubleshooting「dynamic workflow のオプトインキーワードが作業指示経由で誤発火する」参照)
 - GPG 署名で詰まった場合、`gpgconf --kill gpg-agent` 等で gpg-agent を殺さない(キャッシュ破壊で他作業者を巻き込む)。署名の失敗は「## 相談」の手順で司令塔へエスカレーションする
 - 自分のブランチの変更だけを確かめる(コミットに余計なパスや値が混ざっていないかの確認など)ときは、`git fetch origin && git diff origin/main...HEAD`(3 点。分かれた地点からの変更だけを出す)を使う。2 点の `git diff origin/main..HEAD` は 2 つの先端の差を出すので、作業中に main が進んでいると、main 側で足された変更が、ブランチで消されたかのように逆向きに出る
-- context が 300,000 トークン以上になったら、新しい作業に着手せず、その時点の状態を「## 相談」の手順で司令塔に知らせる。トークン数は、プロンプトのたびに hook が足す行か、`herdr-ctx self </dev/null` の 1 行目の `(<n>k tokens, …)` で読む。割合(`context n%`)では判断しない(300,000 トークンの根拠と、割合で読まない理由は `/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」参照)
+- context が 300,000 トークン以上になったら、新しい作業に着手せず、その時点の状態を「## 相談」の手順で司令塔に知らせる。トークン数は、プロンプトのたびに hook が足す行か、`herdr-ctx self </dev/null` の 1 行目の `(<n>k tokens, …)` で読む。1 行目に `<n>k tokens` が無いときは、`herdr-ctx list | jq -c 'select(.name == "<agent-name>") | .ctx_tokens'` で読み、それも null なら、トークン数を読めないことを「## 相談」の手順で司令塔に知らせる。割合(`context n%`)では判断しない(300,000 トークンの根拠と、割合で読まない理由は `/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」参照)
 - 自動の要約(compaction)が走った後は、作業を続ける前に、この指示書を自分で読み直す(起動プロンプトに書かれたパスのファイル)。要約は指示書の制約や完了条件を落としうるためである
 - CI 待ちは `gh pr checks <PR番号> --watch` を run_in_background で仕掛ける(`sleep N && gh pr checks` はハーネスに blocked されうる)。**push 直後は GitHub 側の check 登録に数秒〜十数秒のラグがあり、`--watch` が「no checks reported」で即座に失敗することがある**。その場合は失敗扱いにせず 15〜20 秒後に同じコマンドを再実行する(`gh pr checks` の exit code 8 は「pending あり」で失敗ではない)
 
@@ -655,18 +655,18 @@ hook の行は、プロンプトが送られた時点の値である。司令塔
 herdr-ctx self </dev/null
 ```
 
-hook の行も `herdr-ctx self` の出力も出ていないときは、司令塔は次のコマンドで自分の pane を読み、末尾のステータスラインで context 使用率(💭 n%)を確かめる。💭 は割合しか出さない。司令塔の窓は設定で 1M なので、今は 💭 の 60% が 600,000 トークンにあたる。ただし、分母の定義が変わるとこの対応はずれる(手順4「worker の自動の要約の窓と context の閾値」参照)。
+hook の行も `herdr-ctx self` の出力も出ていないときは、司令塔は次のコマンドで自分の pane を読み、末尾のステータスラインで context 使用率(💭 n%)を確かめる。行は出たが、括弧の中に `<n>k tokens` が無いとき(トークン数を書く前の版の statusline が書いた sidecar など)も、司令塔はトークン数を読めなかったものとして扱い、同じコマンドでステータスラインを読む。💭 は割合しか出さない。司令塔の窓は設定で 1M なので、今は 💭 の 60% が 600,000 トークンにあたる。ただし、分母の定義が変わるとこの対応はずれる(手順4「worker の自動の要約の窓と context の閾値」参照)。
 
 ```bash
 herdr pane read "$HERDR_PANE_ID" --source visible
 ```
 
 **Constraints:**
-- **MUST**: 司令塔は、ターンの最初には hook が足した行の `<n>k tokens` で自分のトークン数を確かめる。ターンの途中の節目(worker の完了報告を処理したときと PR をマージしたとき)では、司令塔は上記の `herdr-ctx self </dev/null` を実行して今の値を読み直す。どちらも出ないときは、司令塔は上記の `herdr pane read` で自分の pane の末尾のステータスラインを読む。`herdr-ctx self` は、`herdr-ctx` が入っていない機械、セッションの最初の API 応答の前、`/compact` の直後に何も出さない。hook の行は、sidecar が別のセッションのものであるときにも出ない(`tools/herdr-ctx/README.md` の「### self」参照)
+- **MUST**: 司令塔は、ターンの最初には hook が足した行の `<n>k tokens` で自分のトークン数を確かめる。ターンの途中の節目(worker の完了報告を処理したときと PR をマージしたとき)では、司令塔は上記の `herdr-ctx self </dev/null` を実行して今の値を読み直す。どちらも出ないとき、または出た行に `<n>k tokens` が無いときは、司令塔はトークン数を読めなかったものとして扱い、上記の `herdr pane read` で自分の pane の末尾のステータスラインを読む。`herdr-ctx self` は、`herdr-ctx` が入っていない機械、セッションの最初の API 応答の前、`/compact` の直後に何も出さない。hook の行は、sidecar が別のセッションのものであるときにも出ない(`tools/herdr-ctx/README.md` の「### self」参照)
 - **MUST**: context が 600,000 トークン以上になったら、司令塔は途中の状態を状態ファイルに書き出し、新しいセッションで続けるか締めるかをユーザーに相談する。`herdr-ctx self` は、名前が `commander-` で始まる agent の context が 600,000 トークン以上のときに 2 行目の助言を出す。手順書と hook の助言が違う数字を言うと、司令塔がどちらに従うかで迷う(#808)。600,000 という値と、割合でなくトークン数で持つ理由は、手順4「worker の自動の要約の窓と context の閾値」の司令塔の歯止めの段落に書いた(#890)
 - **MUST**: 状態ファイルの置き場と書式は、`~/.claude/skills/wtclose/SKILL.md` の「状態ファイルの書式」節に従う。司令塔はこの節を Read ツールで読む
 - **MUST NOT**: 途中の書き出しのために `wtclose` を Skill ツールや `/wtclose` で呼ばない。呼んだ時点で締めの検問(Stop hook)が登録され、締めの条件がそろうまでターンを終えられなくなる
-- **MUST**: hook の行も `herdr-ctx self` の出力も出ておらず、ステータスラインも切り詰められて 💭 の値が読めない場合、司令塔は使用率を推測で埋めず、閾値に達したものとして書き出す(Troubleshooting「ステータスライン切り詰めで 💭 が読めない」参照)
+- **MUST**: hook の行も `herdr-ctx self` の出力も出ておらず(または出た行に `<n>k tokens` が無く)、ステータスラインも切り詰められて 💭 の値が読めない場合、司令塔は使用率を推測で埋めず、閾値に達したものとして書き出す(Troubleshooting「ステータスライン切り詰めで 💭 が読めない」参照)
 - **MUST**: 締めるときは `wtclose` を呼ぶ。途中の書き出しは締めの代わりにならない
 
 ## Examples

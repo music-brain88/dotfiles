@@ -74,7 +74,7 @@ context 75% (300k tokens, pane w3C:p1W, model Fable 5.1, as of 21:34)
 
 worker は起動のフラグ `--autocompact 400k` で自動の要約の窓 400k を明示して起動するので(`/wt` の SKILL.md の手順4)、要約は約 367k トークンで走る。worker の上限 300,000 トークンは、要約まで差し戻しの 1 ラウンド分(約 67k)の余白を残す値である(Issue #865)。司令塔は素の `claude` で起動し、窓はユーザー設定(`.config/claude/settings.json`)の最上位の `autoCompactWindow` で 1M に決まる(Issue #869)。司令塔の上限 600,000 トークンは、自動の要約(約 967k)まで、交代に要る量の約 3 倍の余白を残す値である(Issue #890)。上限を変えるときは、`/wt` の SKILL.md の「worker の自動の要約の窓と context の閾値」と同じ PR でそろえる。上限の定数(`src/report.rs` の `WORKER_LIMIT_TOKENS` と `COMMANDER_LIMIT_TOKENS`)は `watch` の既定の通知の閾値にも使われるので(「### watch」参照)、上限を変えると `watch` の通知も変わる。
 
-sidecar に `total_input_tokens` が無いときは、`self` は 1 行目をトークン数なしの形(`context 62% (pane w3C:p1W, model Fable 5.1, as of 21:34)`)で出し、助言を出さない。トークン数を書く前の版の statusline が書いた sidecar が、これに当たる。使用率と `context_window_size` からトークン数を逆算する案は採らなかった。分母の定義が変わると、逆算も知らせなしで外れるからである。
+sidecar に `total_input_tokens` が無いときは、`self` は 1 行目をトークン数なしの形(`context 62% (pane w3C:p1W, model Fable 5.1, as of 21:34)`)で出し、助言を出さない。トークン数を書く前の版の statusline が書いた sidecar が、これに当たる。読み手(hook の行を読む司令塔と worker)は、トークン数なしの 1 行を「トークン数を読めなかった」として扱い、割合を歯止めの判定に使わない。代わりに読む場所は、`/wt` の SKILL.md の手順9(司令塔)と、作業指示プロンプトのテンプレートの `## 制約`(worker)に書いてある。使用率と `context_window_size` からトークン数を逆算する案は採らなかった。分母の定義が変わると、逆算も知らせなしで外れるからである。
 
 worker(名前が `commander-` で始まらない agent)の context が 400k トークンを超えると、`self` は上限の助言の後に、窓のずれを知らせる行を足す(Issue #868)。
 
