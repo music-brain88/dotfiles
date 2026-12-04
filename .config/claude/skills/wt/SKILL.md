@@ -876,3 +876,44 @@ Claude Code は、ユーザープロンプト中に `ultra` と `code` を連結
 2026-09-28 の docs 掃除(司令塔が 6 worker を並行運用したセッション)で、この SKILL.md への SOP 追記が 13 件たまり、1 worker に全部を任せると context が逼迫する状況になった。司令塔は追記を 2 worker に区画分けし、#623 が 5 件(手順 6 の仮 CLEAN 対処と、headless nvim 検証・キーワード誤発火の Troubleshooting)、#625 が 8 件(起動・対話プロトコル周りの運用知見)を並列に消化した。司令塔は各 worker の作業指示で挿入位置を既存見出しの直後として指定し、相手の区画を編集禁止区画として列挙した。両 PR が出た時点で、司令塔は `git merge-tree --write-tree --merge-base <base> origin/<A> origin/<B>` で clean merge を事前に確認した。先着の #623 をマージしたあと、後着の #625 は `gh pr update-branch` で main を取り込み、コンフリクトなしで通ってそのままマージできた。
 
 副作用として、手順 4「作業指示プロンプトのテンプレート」への注意書き(headless nvim 検証の代替手順とキーワード回避)はどちらの worker の区画にも属さなかったため、2 つの PR には入れず、別 Issue の #629 に切り出して次の PR に回した。この手順は手順 4「同一ファイルの並列編集(区画分け)」に還流した(#631)。
+
+### worktree に残った index.lock で git commit が失敗する
+2026-12-04 に、/wt が払い出した worker 1 体の `git commit` が、worktree の `index.lock` が残っていたので終了コード 128 で失敗した(1 回。#887)。`index.lock` は 0 バイトで、作られた時刻は worker の起動より前だった。同じ worktree で前任の worker が動いていた時間帯だが、作った主は分かっていない。worktree では、`index.lock` は worktree ごとの git のディレクトリ(`.git/worktrees/<名前>/index.lock`)に置かれる。
+
+worker は、`index.lock` を消す前に、次の 3 つを確かめる。
+
+1. `git rev-parse --git-path index.lock` で、この worktree の `index.lock` のパスを引く。worktree の中で実行すると、`.git/worktrees/<名前>/index.lock` の絶対パスが返る。
+2. この worktree の index を使いうる git のプロセスが無いことを確かめる。`pgrep -a git` はコマンドラインしか出さず、cwd も環境変数も出さない。ほかの worktree で動く git も一覧に混ざるので、出力を読むだけでは判断できない。そこで、プロセスごとに、cwd(`/proc/<PID>/cwd`)・引数(`/proc/<PID>/cmdline`)・環境変数(`/proc/<PID>/environ` の `GIT_INDEX_FILE`・`GIT_DIR`・`GIT_WORK_TREE`)を読み、この worktree のルートか、この worktree の git のディレクトリのパスを含むかを比べる。cwd が別でも、`git -C <worktree>` や `--git-dir`、`GIT_INDEX_FILE` で、この worktree の index を使う git がありうるためである。プロセスは止めない。
+
+   ```bash
+   wt_root=$(git rev-parse --show-toplevel)
+   git_dir=$(git rev-parse --absolute-git-dir)
+   for pid in $(pgrep -x git); do
+     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) &&
+       args=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) &&
+       envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null) || {
+       [ -d "/proc/$pid" ] && echo "確かめられない: $pid"
+       continue
+     }
+     envs=$(printf '%s\n' "$envs" | grep -E '^GIT_(INDEX_FILE|DIR|WORK_TREE)=' || true)
+     case "$cwd $args $envs" in
+       *"$wt_root"*|*"$git_dir"*) echo "関係がある: $pid cwd=$cwd args=$args" ;;
+     esac
+   done
+   ```
+
+   ループが出す行は 2 種類である。「関係がある」は、この worktree の index を使いうる git が動いていることを示す。「確かめられない」は、プロセスが在るのに cwd・引数・環境変数のどれかを読めなかった(ほかのユーザーの git など)ことを示す。読もうとした時点で終わっていたプロセスは、何も出さない。照合はパスの文字列を含むかどうかだけで行い、相対パス・シンボリックリンク・`GIT_COMMON_DIR` は解釈しない。解釈しない分の取りこぼしは、手順 3 で受ける。
+
+3. `index.lock` の時刻が、自分のセッションの起動より前であることを確かめる。自分より後に作られた `index.lock` は、自分か、今動いている誰かが作ったものだからである。Claude Code は、自分のプロセスの PID を環境変数 `CLAUDE_PID` で子のシェルに渡す(この環境で、祖先の `claude` プロセスの PID と一致することを確かめた)。起動の時刻は、今の時刻から、そのプロセスの経過秒(`ps -o etimes=`)を引いて求める。`CLAUDE_PID` が無いなど、時刻を読めないときは、「消さずに相談」の側に倒れる。
+
+   ```bash
+   lock=$(git rev-parse --git-path index.lock)
+   started=$(( $(date +%s) - $(ps -o etimes= -p "${CLAUDE_PID:?}") ))
+   if [ "$(stat -c '%Y' "$lock")" -lt "$started" ]; then
+     echo "起動より前に作られた: 時刻の守りを満たす"
+   else
+     echo "起動より後に作られたか、時刻を読めない: 消さずに相談する"
+   fi
+   ```
+
+worker が `index.lock` を消してよいのは、手順 2 のループが何も出さず、かつ手順 3 が「時刻の守りを満たす」を出したときだけである。ループが 1 行でも出したとき(関係がある・確かめられない、のどちらでも)と、時刻の守りを満たさないときは、`index.lock` を消さず、「## 相談」の手順で司令塔に知らせる。消すときは、消す前に `stat -c '%y %s' <手順 1 のパス>` でファイルの時刻と大きさを読み、消したことと、その時刻と大きさを、最終報告の「指示外の気づき」に書く。
