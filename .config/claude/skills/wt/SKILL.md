@@ -855,3 +855,23 @@ Claude Code は、ユーザープロンプト中に `ultra` と `code` を連結
 2026-09-28 の docs 掃除(司令塔が 6 worker を並行運用したセッション)で、この SKILL.md への SOP 追記が 13 件たまり、1 worker に全部を任せると context が逼迫する状況になった。司令塔は追記を 2 worker に区画分けし、#623 が 5 件(手順 6 の仮 CLEAN 対処と、headless nvim 検証・キーワード誤発火の Troubleshooting)、#625 が 8 件(起動・対話プロトコル周りの運用知見)を並列に消化した。司令塔は各 worker の作業指示で挿入位置を既存見出しの直後として指定し、相手の区画を編集禁止区画として列挙した。両 PR が出た時点で、司令塔は `git merge-tree --write-tree --merge-base <base> origin/<A> origin/<B>` で clean merge を事前に確認した。先着の #623 をマージしたあと、後着の #625 は `gh pr update-branch` で main を取り込み、コンフリクトなしで通ってそのままマージできた。
 
 副作用として、手順 4「作業指示プロンプトのテンプレート」への注意書き(headless nvim 検証の代替手順とキーワード回避)はどちらの worker の区画にも属さなかったため、2 つの PR には入れず、別 Issue の #629 に切り出して次の PR に回した。この手順は手順 4「同一ファイルの並列編集(区画分け)」に還流した(#631)。
+
+### worktree に残った index.lock で git commit が失敗する
+2026-12-04 に、/wt が払い出した worker 1 体の `git commit` が、worktree の `index.lock` が残っていたので終了コード 128 で失敗した(1 回。#887)。`index.lock` は 0 バイトで、作られた時刻は worker の起動より前だった。同じ worktree で前任の worker が動いていた時間帯だが、作った主は分かっていない。worktree では、`index.lock` は worktree ごとの git のディレクトリ(`.git/worktrees/<名前>/index.lock`)に置かれる。
+
+worker は、`index.lock` を消す前に、次の 2 つを確かめる。
+
+1. `git rev-parse --git-path index.lock` で、この worktree の `index.lock` のパスを引く。worktree の中で実行すると、`.git/worktrees/<名前>/index.lock` の絶対パスが返る。
+2. その worktree を cwd に持つ git のプロセスが無いことを確かめる。`pgrep -a git` はコマンドラインしか出さず、cwd を出さない。ほかの worktree で動く git も一覧に混ざるので、出力を読むだけでは判断できない。cwd は `/proc/<PID>/cwd` を `readlink` で読んで比べる。プロセスは止めない。
+
+```bash
+wt_root=$(git rev-parse --show-toplevel)
+for pid in $(pgrep -x git); do
+  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+  case "$cwd" in "$wt_root"|"$wt_root"/*) echo "$pid $cwd";; esac
+done
+```
+
+何も出なければ、この worktree を cwd に持つ git のプロセスは無い。1 行でも出たときは、`index.lock` を消さず、「## 相談」の手順で司令塔に知らせる。
+
+2 つとも確かめたら、worker は `index.lock` を消してよい。消す前に、`stat -c '%y %s' <手順 1 のパス>` でファイルの時刻と大きさを読む。消したことと、その時刻と大きさを、最終報告の「指示外の気づき」に書く。
