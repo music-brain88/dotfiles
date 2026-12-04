@@ -157,7 +157,8 @@ exit                        # fish に戻る
 
 ## 補足 / Notes
 
-- 同期は、`atuin` の呼び出し(フックの記録・`Ctrl+r`)のたびに、前回から `sync_frequency`(5 分)以上たっていれば走ります。daemon は使いません。
+- 同期は、シェルからの `atuin` の呼び出し(シェルのフックの記録・`Ctrl+r`)のたびに、前回から `sync_frequency`(5 分)以上たっていれば走ります。daemon は使いません。
+- Claude Code の Bash の hook(`.config/claude/settings.json` の PreToolUse・PostToolUse・PostToolUseFailure)は、`ATUIN_AUTO_SYNC=false` で同期を止めて記録だけを行います(#877)。同期の時刻は同期が成功した後にしか書かれないので、hook が同期すると、並走する worker の hook が 5 分の境目にそろって同期し、Bash の呼び出しを同期の分だけ待たせるからです。hook の記録は records に残り、次のシェルの同期か明示の `atuin sync`(`claude_mail.sh` と `/wtload` が呼ぶ)でほかの機械に届きます。同じ hook は `ATUIN_LOCAL_TIMEOUT=5` で DB の接続の待ちを 2 秒から 5 秒に延ばし、`timeout: 15` で 1 回の待ちの上限を 15 秒に決めています。
 - 2 台目がオフラインの間は、同期が失敗するだけで、記録は続きます。
 - 同期先を自前サーバーへ移すとき(#719)は、`atuin logout` → `sync_address` の切替 → 同じ鍵で register し直し → `atuin sync` の順に進めます。ローカル DB の記録が新しいサーバーに再アップロードされ、2 台目以降はこの文書の login 手順をそのまま使います。
 
