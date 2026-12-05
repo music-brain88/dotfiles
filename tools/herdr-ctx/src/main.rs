@@ -63,7 +63,7 @@ const USAGE: &str = "\
   herdr-ctx list [--table]
   herdr-ctx self
   herdr-ctx reviews
-  herdr-ctx watch [--interval <秒>] [--thresholds <カンマ区切り>] [--reviews-interval <秒>]
+  herdr-ctx watch [--interval <秒>] [--thresholds <トークン数のカンマ区切り>] [--reviews-interval <秒>]
 ";
 
 #[derive(Debug, PartialEq)]
@@ -303,13 +303,13 @@ mod tests {
         "--interval",
         "5",
         "--thresholds",
-        "1,2,3",
+        "300000,600000",
         "--reviews-interval",
         "60",
       ]),
       Ok(Cmd::Watch(WatchOptions {
         interval: Duration::from_secs(5),
-        thresholds: Thresholds::Fixed(vec![1, 2, 3]),
+        thresholds: Thresholds::Fixed(vec![300_000, 600_000]),
         reviews_interval: Duration::from_secs(60),
       }))
     );
