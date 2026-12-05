@@ -56,6 +56,8 @@ shellcheck の定義の正は `flake.nix` の `apps.${system}.shellcheck` であ
 | `mise run claude:effort <level>` | Claude Code の effort 設定(effortLevel/ultracode)を更新してNix経由で反映 (`low` / `medium` / `high` / `xhigh` / `ultracode`) | `.config/claude/settings.json` を jq で書き換え + `nix:switch` |
 | `mise run claude:wtclose-test` | 締め skill `wtclose` の検問スクリプトと `forget.sh` のテストを、一時ディレクトリの fixture と偽の `gh`・`gio` だけで実行する(実物の vault とゴミ箱には触らない) | `bash .config/claude/skills/wtclose/tests/close_gate_test.sh` と `bash .config/claude/skills/wtclose/tests/forget_test.sh` |
 | `mise run claude:mail-test` | 別の機械の司令塔への呼び鈴 `claude_mail.sh` のテストを、一時ディレクトリの fixture と偽の `atuin` だけで実行する(実物の vault と同期データには触らない)。使い方は [send-mail-across-machines.md](../how-to/send-mail-across-machines.md) | `bash .config/claude/scripts/tests/claude_mail_test.sh` |
+| `mise run claude:wtload-test` | 再開 skill `wtload` の突き合わせのスクリプト `wtload.py` と、`/wt` と共通の名前の付け直し `commander_rename.sh` のテストを、一時ディレクトリの fixture(架空の行だけの atuin の履歴の DB を含む)と偽の `herdr`・`gh`・`atuin`・`ssh`・`git` だけで実行する(実物の vault・履歴・herdr・GitHub には触らない) | `python3 -I -B -m unittest discover -s .config/claude/skills/wtload/tests -p '*_test.py' -v` と `bash .config/claude/skills/wt/tests/commander_rename_test.sh` |
+| `mise run claude:wt-test` | `/wt` の同梱スクリプトのうち、CI の待ち受け `ci_wait.sh` と GPG の確認 `gpg_cache_check.sh` のテストを実行する。`ci_wait.sh` は偽の `gh`・`sleep`・`date` で、`gpg_cache_check.sh` は偽の `git`・`gpg` で試す(実物の GitHub は呼ばず、実物の鍵束と gpg-agent には触らない)。偽の `sleep` は偽の時計を進めるだけなので、数秒で終わる | `bash .config/claude/skills/wt/tests/ci_wait_test.sh` と `bash .config/claude/skills/wt/tests/gpg_cache_check_test.sh` |
 | `mise run claude:wtclean-test` | 掃除 skill `wtclean` の収穫ステップの検索スクリプトのテストを、一時ディレクトリのノートと偽の `gh` だけで実行する(実物の vault は読まない) | `bash .config/claude/skills/wtclean/tests/harvest_search_test.sh` |
 
 `ultracode` は effortLevel の値ではなく、独立した boolean 設定キーである。xhigh 相当の effort に加えて、常設の dynamic-workflow(マルチエージェント)オーケストレーションをセッション全体で有効にする。`mise run claude:effort ultracode` を実行すると `effortLevel = "xhigh"` と `ultracode = true` が書き込まれる。通常レベル(low/medium/high/xhigh)に戻すと `ultracode` キー自体を削除し、設定ファイルを最小に保つ。
@@ -148,6 +150,7 @@ SOPS age タスクは、hexhive の Secrets(SOPS + age)で使う鍵を管理す�
 | Task | Description | Equivalent Command |
 |------|-------------|---------------------|
 | `mise run hypr:pm-update` | Hyprland アップグレード後に hyprpm 管理プラグインを再ビルド(Nix ではなく Arch のツールチェーンを強制)。`hyprpm` は `hyprland` とは別の pacman パッケージ(`extra/hyprpm`)なので、事前に `sudo pacman -S hyprpm` で導入しておく(無ければタスクが案内して止まる) | `PATH="/usr/bin:$PATH" hyprpm update` |
+| `mise run hypr:monitor-profiles-test` | モニターのプロファイルの純粋なロジック (`.config/hypr/monitor_profiles.lua`) のテストを素の lua で走らせる。Hyprland にも実物の `~/.local/state` にも触らず、ファイルを書くテストは `mktemp -d` の一時ディレクトリだけを使う (Issue #848, #849) | `lua .config/hypr/tests/monitor_profiles_test.lua` |
 
 Nix プロファイルの cmake は純粋性パッチにより `/usr` を探索できず、システムの OpenGL/GLES3 が見つからずビルドに失敗する([#554](https://github.com/music-brain88/dotfiles/issues/554))。同じ理由で Nix の pkg-config は AUR のビルドも壊すため、[#740](https://github.com/music-brain88/dotfiles/issues/740) で Nix から外した。`/usr/bin` を先頭に置いて Arch のツールチェーンを強制する。sudo プロンプトが出るため対話ターミナルで実行すること。
 

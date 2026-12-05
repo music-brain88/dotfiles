@@ -54,11 +54,12 @@ bash ~/.claude/skills/wtclose/close_gate.sh --where project
 
 ## 連絡を読む(機械 B) / Read
 
-機械 B の司令塔は、次の 2 つの時点で、自分あての呼び鈴を自動で見ます。
+機械 B の司令塔は、次の 3 つの時点で、自分あての呼び鈴を自動で見ます。
 
 | 時点 | 仕組み | 見え方 |
 |---|---|---|
 | セッションの開始 | `settings.json` の SessionStart の hook が、`startup`・`resume`・`clear` のときに `claude_mail.sh list` を呼ぶ | 呼び鈴があれば、Claude の会話の文脈に入る。無ければ何も出ない |
+| `/wtload` の再開 | `wtload.py` が手順 6 で `claude_mail.sh list` を呼ぶ | 出力の「## 連絡」の節に 1 件 1 行で出る。無ければ節が出ない。司令塔は `wtload` の SKILL.md の手順 3 の順で扱う(文書を読む・利用者に伝えて対応するかを聞く・済んだら `ack` する・対応しない連絡は `ack` せずに残す)。`/wtload` は自動で `ack` しない |
 | `/wtclose` の検問 | `close_gate.sh` が `claude_mail.sh list --to commander-<project>` を呼ぶ | 「記録した注意」に出る。締めは止めない |
 
 司令塔は、`list` を手で実行して読むこともできます。`--to` を省くと、今いる場所の `commander-<project>` あての呼び鈴を読みます。

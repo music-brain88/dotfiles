@@ -35,7 +35,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-use watch::WatchOptions;
+use watch::{Thresholds, WatchOptions};
 
 /// herdr の応答を待つ上限。self は hook の timeout(5 秒)より短くして、1 行目を出す時間を残す。
 /// How long to wait for herdr. self stays under the 5 second hook timeout to still print its line.
@@ -63,7 +63,7 @@ const USAGE: &str = "\
   herdr-ctx list [--table]
   herdr-ctx self
   herdr-ctx reviews
-  herdr-ctx watch [--interval <秒>] [--thresholds <カンマ区切り>] [--reviews-interval <秒>]
+  herdr-ctx watch [--interval <秒>] [--thresholds <トークン数のカンマ区切り>] [--reviews-interval <秒>]
 ";
 
 #[derive(Debug, PartialEq)]
@@ -88,7 +88,7 @@ fn parse_secs(flag: &str, value: Option<&str>) -> Result<Duration, String> {
 fn parse_watch<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<WatchOptions, String> {
   let mut options = WatchOptions {
     interval: Duration::from_secs(watch::DEFAULT_INTERVAL_SECS),
-    thresholds: watch::DEFAULT_THRESHOLDS.to_vec(),
+    thresholds: Thresholds::ByRole,
     reviews_interval: Duration::from_secs(watch::DEFAULT_REVIEWS_INTERVAL_SECS),
   };
   while let Some(arg) = args.next() {
@@ -96,8 +96,9 @@ fn parse_watch<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<WatchOptio
       "--interval" => options.interval = parse_secs(arg, args.next())?,
       "--reviews-interval" => options.reviews_interval = parse_secs(arg, args.next())?,
       "--thresholds" => {
-        options.thresholds =
-          watch::parse_thresholds(args.next().ok_or("--thresholds に値が無い")?)?;
+        options.thresholds = Thresholds::Fixed(watch::parse_thresholds(
+          args.next().ok_or("--thresholds に値が無い")?,
+        )?);
       }
       other => return Err(format!("不明な引数: {other}")),
     }
@@ -283,12 +284,12 @@ mod tests {
   }
 
   #[test]
-  fn watch_defaults_to_thirty_seconds_fifty_sixty_eighty_and_five_minutes() {
+  fn watch_defaults_to_thirty_seconds_thresholds_by_role_and_five_minutes() {
     assert_eq!(
       parse(&["watch"]),
       Ok(Cmd::Watch(WatchOptions {
         interval: Duration::from_secs(30),
-        thresholds: vec![50, 60, 80],
+        thresholds: Thresholds::ByRole,
         reviews_interval: Duration::from_secs(300),
       }))
     );
@@ -302,13 +303,13 @@ mod tests {
         "--interval",
         "5",
         "--thresholds",
-        "1,2,3",
+        "300000,600000",
         "--reviews-interval",
         "60",
       ]),
       Ok(Cmd::Watch(WatchOptions {
         interval: Duration::from_secs(5),
-        thresholds: vec![1, 2, 3],
+        thresholds: Thresholds::Fixed(vec![300_000, 600_000]),
         reviews_interval: Duration::from_secs(60),
       }))
     );

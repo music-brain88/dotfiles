@@ -112,6 +112,28 @@ description = "Run the tests of the wtclean harvest search script (fixtures only
 # Exercises harvest_search.sh with temporary notes and a fake gh; the real vault is never read.
 run = "bash .config/claude/skills/wtclean/tests/harvest_search_test.sh"
 
+[tasks."claude:wtload-test"]
+description = "Run the tests of the wtload resume script and the shared commander_rename.sh (fixtures and fake herdr / gh / atuin / ssh / git only, never touches the real vault, history, herdr or GitHub)"
+# 一時ディレクトリの fixture(架空の履歴の DB を含む)と偽の herdr・gh・atuin・ssh・git だけで、再開の突き合わせ wtload.py と、
+# /wt と共通の名前の付け直し commander_rename.sh を試す。実物の vault・履歴・herdr・GitHub には触らない。-B で __pycache__ を作らない。
+# Exercises wtload.py and commander_rename.sh with temporary fixtures (a made-up history database included) and fakes;
+# the real vault, history, herdr and GitHub are never touched. -B keeps the tree clean.
+run = [
+  "python3 -I -B -m unittest discover -s .config/claude/skills/wtload/tests -p '*_test.py' -v",
+  "bash .config/claude/skills/wt/tests/commander_rename_test.sh",
+]
+
+[tasks."claude:wt-test"]
+description = "Run the tests of the /wt helper scripts ci_wait.sh and gpg_cache_check.sh (fake gh / sleep / date / git / gpg only, never calls the real GitHub or touches the real keyring)"
+# 偽の gh・sleep・date で CI の待ち受け ci_wait.sh を、偽の git・gpg で GPG の確認 gpg_cache_check.sh を試す。
+# 実物の GitHub は呼ばず、実物の鍵束と gpg-agent には触らない。偽の sleep は偽の時計を進めるだけなので、数秒で終わる。
+# Exercises ci_wait.sh with fake gh, sleep and date, and gpg_cache_check.sh with fake git and gpg;
+# the real GitHub, keyring and gpg-agent are never touched. The fake sleep only moves a fake clock, so it ends in seconds.
+run = [
+  "bash .config/claude/skills/wt/tests/ci_wait_test.sh",
+  "bash .config/claude/skills/wt/tests/gpg_cache_check_test.sh",
+]
+
 [tasks."memory:index"]
 description = "Build the AgentMemory indexes: index/*.md and the marked region of each root MEMORY.md from memory frontmatter, plus sessions/INDEX.md, sessions/YYYY-MM.md from the session notes and episodes/INDEX.md on a full run; after writing, exit 1 and list the longest lines when a root is over 200 lines / 25,000 bytes"
 # 各記憶の frontmatter から枝の索引(index/*.md)と root MEMORY.md のマーカー区間を作る。--project を付けない全体実行では、
@@ -401,3 +423,11 @@ fi
 # sudo プロンプトが出るため対話ターミナルで実行すること / run from an interactive terminal (needs a sudo prompt)
 PATH="/usr/bin:$PATH" hyprpm update
 """
+
+[tasks."hypr:monitor-profiles-test"]
+description = "Run the tests of monitor_profiles.lua, the monitor profile logic (plain lua, never touches hl or the real ~/.local/state)"
+# モニターのプロファイルの純粋なロジック(キー・役割の自動割り当て・書き出しと読み込み・役割の決定)を素の lua で試す。
+# Hyprland の中の Lua と同じ 5.5 で走らせる。ファイルを書くテストは mktemp -d の一時ディレクトリだけを使う(#848, #849)。
+# Exercises the pure monitor-profile logic (keys, automatic roles, writing/reading, role resolution) on plain lua,
+# the same 5.5 that Hyprland embeds. Tests that write files only use a temporary directory from mktemp -d (#848, #849).
+run = "lua .config/hypr/tests/monitor_profiles_test.lua"

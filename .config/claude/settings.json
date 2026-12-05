@@ -3,6 +3,7 @@
   "effortLevel": "xhigh",
   "autoMemoryDirectory": "~/Documents/Obsidian/AgentMemory/home",
   "idleCompaction": false,
+  "autoCompactWindow": 1000000,
   "attribution": {
     "commit": "",
     "pr": ""
@@ -107,7 +108,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "atuin hook claude-code"
+            "command": "ATUIN_AUTO_SYNC=false ATUIN_LOCAL_TIMEOUT=5 atuin hook claude-code",
+            "timeout": 15
           }
         ]
       }
@@ -118,7 +120,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "atuin hook claude-code"
+            "command": "ATUIN_AUTO_SYNC=false ATUIN_LOCAL_TIMEOUT=5 atuin hook claude-code",
+            "timeout": 15
           }
         ]
       }
@@ -129,7 +132,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "atuin hook claude-code"
+            "command": "ATUIN_AUTO_SYNC=false ATUIN_LOCAL_TIMEOUT=5 atuin hook claude-code",
+            "timeout": 15
           }
         ]
       }

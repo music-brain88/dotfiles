@@ -9,6 +9,8 @@
 
 -- ─── ワークスペース割り当て ───────────────────────────
 -- 3層構造の設計思想 / Three-layer workspace design:
+--   (モニターを複数つなぐ機械では、作業台と詰め所がそれぞれ別のモニターに乗る。割り当ては monitors.lua)
+--   (On multi-monitor setups the workbench and the depot each sit on their own monitor; see monitors.lua)
 --   作業台 (ws1〜3) / Workbench: タスクごとに自由に構成する場所。参照用ブラウザやエディタを
 --   意図せず連れ去らないよう、固定の windowrule を意図的に置いていない。
 --     Freely arranged per task. No fixed windowrule is placed here on purpose, so opening
@@ -51,6 +53,11 @@ hl.window_rule({
 })
 
 hl.window_rule({ match = { class = "^(nm-connection-editor)$" }, float = true })
+-- モニターの並びを動かす wdisplays(#848)。class は、wdisplays 1.3.0 を実機で開いて `hyprctl clients -j` で確かめた値
+-- (class も initialClass も wdisplays、xwayland は false)。GTK の application id(network.cycles.wdisplays)ではない
+-- wdisplays, which moves the monitor layout (#848). The class was checked with `hyprctl clients -j` on a running
+-- wdisplays 1.3.0 (class and initialClass are both wdisplays, not xwayland); it is not the GTK application id
+hl.window_rule({ match = { class = "^(wdisplays)$" }, float = true, center = true })
 hl.window_rule({ match = { class = "^(vlc)$" }, float = true })
 hl.window_rule({ match = { class = "^(org.kde.polkit-kde-authentication-agent-1)$" }, float = true })
 hl.window_rule({ match = { class = "^(file-roller)$" }, float = true })

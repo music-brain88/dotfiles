@@ -5,6 +5,11 @@
 -- hyprland.start は起動時に 1 回だけ発火する(`hyprctl reload` では発火しない)。
 -- Ported from the exec-once lines of the former startup.conf onto the hyprland.start event (Hyprland 0.57+).
 -- hyprland.start fires once at startup only; `hyprctl reload` does not fire it again.
+
+-- 機械ごとの機能表(#843)。どの機械で何を起動するかは machine.lua で決める
+-- Per-machine feature table (#843); machine.lua decides what starts on which machine
+local machine = require("machine")
+
 hl.on("hyprland.start", function ()
   -- systemd に Wayland 環境変数を渡す（session target の起動より先に実行すること）
   -- import env vars into systemd BEFORE starting the session target
@@ -16,6 +21,16 @@ hl.on("hyprland.start", function ()
 
   -- 自動起動するアプリケーション
   hl.exec_cmd("hyprpaper")
+
+  -- 動く壁紙(#843)。機能表で有効な機械だけで起動し、ほかの機械は hyprpaper の静止画のままにする。
+  -- hyprpaper は止めずに下に残す。スクリプトは hyprpaper の層が出るのを待ってから、その上に kitty の panel を作る。
+  -- kitty や絵柄のコマンドが無い機械では、スクリプトは何もせずに終わる。
+  -- Animated wallpaper (#843): starts only on machines whose feature table enables it; others keep hyprpaper's still image.
+  -- hyprpaper keeps running underneath; the script waits for its layer and then puts the kitty panel on top of it.
+  -- On machines without kitty or the scene's command the script exits without doing anything.
+  if machine.enabled("animated_wallpaper") then
+    hl.exec_cmd("~/.config/hypr/scripts/animated_wallpaper.sh start")
+  end
   hl.exec_cmd("wl-paste --type text --watch cliphist store")
   hl.exec_cmd("wl-paste --type image --watch cliphist store")
 

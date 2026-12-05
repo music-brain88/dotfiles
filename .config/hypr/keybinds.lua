@@ -98,6 +98,41 @@ hl.bind(mainMod .. " + SHIFT + right", hl.dsp.window.move({ direction = "right" 
 hl.bind(mainMod .. " + SHIFT + up", hl.dsp.window.move({ direction = "up" }))
 hl.bind(mainMod .. " + SHIFT + down", hl.dsp.window.move({ direction = "down" }))
 
+---- モニター間の移動 (#836) ----
+-- 上の矢印キーの bind はウィンドウ単位で動き、端まで行くと隣のモニターへ渡る。
+-- こちらはモニター単位で動く: CTRL を足すとフォーカス、CTRL + SHIFT でウィンドウ、ALT でワークスペースを隣のモニターへ移す。
+-- 向きはモニターの配置(hl.monitor の position)に従う。その向きにモニターが無ければ何も起きない。
+-- The arrow binds above work per window and cross to the next monitor at the edge.
+-- These work per monitor: add CTRL to move focus, CTRL + SHIFT to move the window, ALT to move the workspace.
+-- Directions follow the monitor layout (position in hl.monitor); nothing happens when no monitor lies that way.
+for _, dir in ipairs({ "left", "right", "up", "down" }) do
+  -- 隣のモニターへフォーカスを移す / focus the monitor in that direction
+  hl.bind(mainMod .. " + CTRL + " .. dir, hl.dsp.focus({ monitor = dir }))
+  -- アクティブウィンドウを隣のモニターへ送る(フォーカスも付いていく) / send the active window there (focus follows)
+  hl.bind(mainMod .. " + CTRL + SHIFT + " .. dir, hl.dsp.window.move({ monitor = dir }))
+  -- 今のワークスペースを丸ごと隣のモニターへ移す / move the whole current workspace there
+  hl.bind(mainMod .. " + ALT + " .. dir, hl.dsp.workspace.move({ monitor = dir }))
+end
+
+---- モニターの並び (#848) ----
+-- wdisplays でライブの配置を動かし(wdisplays はファイルを書かない)、保存のキーでいまの組の並びをプロファイルに書く。
+-- 保存の処理は monitors.lua にある。require は押した時点で呼ぶので、hyprland.lua が読む順序は変わらない
+-- (monitors.lua は hyprland.lua が先に読み込み済みで、require はその結果を返すだけ)。
+-- Move the live layout with wdisplays (which writes no file), then write the current set's layout to the profile
+-- with the save key. Saving lives in monitors.lua; require runs at key-press time, so the load order in
+-- hyprland.lua is unchanged (hyprland.lua has already loaded monitors.lua, and require just returns it).
+hl.bind(mainMod .. " + CTRL + M", hl.dsp.exec_cmd("wdisplays"))
+hl.bind(mainMod .. " + CTRL + SHIFT + M", function () require("monitors").save_profile() end)
+-- 救出のキー。画面が映らなくなったときに、見えないまま押す。wdisplays を閉じ、全部の出力を有効にして、
+-- 並びを当て直す(処理と順序は monitors.lua の「救出」の節)。ロック画面でも押せるように locked を付ける。
+-- 最後の 1 枚を無効にしたときは monitors.lua が自動で救出するので、このキーは、映っているはずなのに
+-- 真っ暗なとき(映らないモードを選んだ、など)のためにある。
+-- The rescue key, pressed blind when the screen goes dark: closes wdisplays, enables every output and re-applies
+-- the layout (see the rescue section in monitors.lua). locked keeps it usable on the lock screen. Disabling the
+-- last monitor is rescued automatically by monitors.lua, so this key is for a screen that should be on but is
+-- dark (an unsupported mode, say).
+hl.bind(mainMod .. " + CTRL + ALT + M", function () require("monitors").request_rescue() end, { locked = true })
+
 ---- マウス操作 ----
 -- Super+左ドラッグでウィンドウ移動、Super+右ドラッグでリサイズ
 -- Super + left drag moves a window, Super + right drag resizes it
@@ -111,6 +146,9 @@ hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
 -- Toggle the hyprtasking overview (#549); Tab/Space suggested upstream are already taken.
 -- If the plugin is not loaded, pressing the key only shows a notification (the check lives in plugins.lua)
 hl.bind(mainMod .. " + grave", plugins.action("hyprtasking", function (ht) ht.toggle("cursor") end))
+-- SHIFT を足すと、つないでいる全部のモニターを同時に俯瞰にする(#836)。"cursor" はカーソルのあるモニターだけ。
+-- With SHIFT the overview opens on every connected monitor at once (#836); "cursor" is the monitor under the cursor only.
+hl.bind(mainMod .. " + SHIFT + grave", plugins.action("hyprtasking", function (ht) ht.toggle("all") end))
 
 -- ワークスペースへの移動
 hl.bind(mainMod .. " + 1", hl.dsp.focus({ workspace = 1 }))

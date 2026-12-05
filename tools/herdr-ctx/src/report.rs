@@ -15,11 +15,88 @@ use std::path::Path;
 const STALE_AFTER_MINUTES: i64 = 10;
 
 const COMMANDER_PREFIX: &str = "commander-";
-const COMMANDER_LIMIT: u32 = 60;
-const WORKER_LIMIT: u32 = 50;
-const COMMANDER_ADVICE: &str = "context が 60% を超えた。次の worker の報告の節目で /wtclose を呼び、新しいセッション(commander-<repo>-2)に交代する(Issue #784 の交代の規則)";
-const WORKER_ADVICE: &str =
-  "context が 50% を超えた。差し戻しのラウンドを受ける前に司令塔へ引き継ぎの準備を相談する";
+/// 歯止めはすべてトークン数で持ち、sidecar の `total_input_tokens`(今の context の量)と比べる。
+/// 割合(`used_percentage`)で持たないのは、Claude Code が分母の定義を変えると、知らせなしで歯止めの
+/// 位置がずれるからである。Claude Code 2.1.336 では、`--autocompact 400k` の worker の分母が
+/// 約 400k になり、30% の歯止めが約 120k トークンで発火した(Issue #875)。
+/// Every limit is kept in tokens and compared with the sidecar's `total_input_tokens` (the current
+/// context). Not in percent: when Claude Code redefines the denominator, a percent limit moves
+/// silently. With Claude Code 2.1.336 a `--autocompact 400k` worker's denominator became about 400k
+/// and its 30% limit fired at about 120k tokens (Issue #875).
+///
+/// 司令塔の上限。自動の要約(約 967k)まで、交代に要る量の約 3 倍の余白を残す。性能の根拠は持たない
+/// (Issue #890)。
+/// The commander limit. It leaves about three times the tokens a handover needs before compaction
+/// (about 967k). It has no performance basis (Issue #890).
+const COMMANDER_LIMIT_TOKENS: u64 = 600_000;
+/// 司令塔が上限で交代しないまま進んだときに、watch が 2 度目に知らせる段。司令塔の窓は設定で 1M なので、
+/// 要約は約 967k まで走らず、800k でも約 167k の余白が残る。
+/// The second watch notice for a commander that went past its limit without handing over. Its
+/// window is 1M by the user setting, so compaction waits until about 967k and 800k still leaves
+/// about 167k.
+const COMMANDER_OVERDUE_TOKENS: u64 = 800_000;
+/// worker の上限。worker は自動の要約の窓 400k で動き、要約は約 367k で走るので、差し戻しの
+/// 1 ラウンド分(約 67k)の余白を残して 300k にする(Issue #865・#875)。
+/// The worker limit. Workers run with a 400k auto-compact window, which compacts at about 367k,
+/// so 300k leaves about 67k, one review round (Issue #865, #875).
+const WORKER_LIMIT_TOKENS: u64 = 300_000;
+/// worker の自動の要約の窓(`--autocompact 400k`)。窓 400k の worker の context は、約 367k で要約に
+/// 入るので、400k トークンを超えない。超えた worker は、窓が 400k ではない(起動のフラグが外れている。
+/// herdr が `claude --resume <id>` で復元した pane など。Issue #868)。sidecar のトークン数と直接比べる。
+/// 窓が 400k 以下のモデルでは、context がこの境界を超えないので、ずれも知らせない。
+/// The worker's auto-compact window (`--autocompact 400k`). Such a worker compacts at about 367k,
+/// so its context never passes 400k tokens; one that does has lost the flag (for example a pane
+/// herdr restored with `claude --resume <id>`, Issue #868). Compared directly with the sidecar's
+/// tokens. A model whose window is 400k or less never passes the bound, so no drift is reported.
+const WORKER_WINDOW_TOKENS: u64 = 400_000;
+const COMMANDER_ADVICE: &str = "context が 600,000 トークンに達した。次の worker の報告の節目で /wtclose を呼び、新しいセッション(commander-<repo>-2)に交代する(Issue #784 の交代の規則)";
+const WORKER_ADVICE: &str = "context が 300,000 トークンに達した。差し戻しのラウンドを受ける前に司令塔へ引き継ぎの準備を相談する";
+const WINDOW_DRIFT_ADVICE: &str = "context が 400k トークンを超えたので、自動の要約の窓が 400k でない(起動の --autocompact 400k が外れている。herdr の復元の後など)。300,000 トークンの歯止めの根拠が当てはまらないことを司令塔へ知らせる(Issue #868)";
+
+/// agent の役割。名前が `commander-` で始まれば司令塔、それ以外(名前が無い agent を含む)は worker。
+/// self の助言と watch の既定の閾値は、この 1 つの判定を使う。
+/// An agent's role: a name starting with `commander-` is a commander, anything else (unnamed
+/// agents included) a worker. self's advice and watch's default thresholds share this one test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+  Commander,
+  Worker,
+}
+
+impl Role {
+  pub fn of(name: Option<&str>) -> Self {
+    if name.is_some_and(|name| name.starts_with(COMMANDER_PREFIX)) {
+      Self::Commander
+    } else {
+      Self::Worker
+    }
+  }
+
+  /// watch が引数なしで起動したときの通知の閾値(トークン数)。self の上限と同じ定数から作るので、
+  /// 上限を変えると watch も変わる。
+  /// watch's notice thresholds in tokens when started without arguments. They come from the same
+  /// constants as self's limits, so changing a limit moves watch too.
+  pub fn thresholds(self) -> &'static [u64] {
+    match self {
+      Self::Commander => &[COMMANDER_LIMIT_TOKENS, COMMANDER_OVERDUE_TOKENS],
+      Self::Worker => &[WORKER_LIMIT_TOKENS],
+    }
+  }
+}
+
+/// worker の context が、窓 400k では届かないトークン数かを判定する。
+/// Whether a worker's context is a token count a 400k window cannot reach.
+pub fn window_drift(role: Role, tokens: u64) -> bool {
+  role == Role::Worker && beyond_worker_window(tokens)
+}
+
+/// context が 400k トークンを超えているか。窓 400k の worker は約 367k で要約に入るので、境界ちょうどは
+/// 超えたと数えない。
+/// Whether the context is past 400k tokens. A 400k-window worker compacts at about 367k, so the
+/// bound itself does not count.
+fn beyond_worker_window(tokens: u64) -> bool {
+  tokens > WORKER_WINDOW_TOKENS
+}
 
 /// list の 1 行。鍵の順はこの宣言の順で、値が無い鍵も null で出す。
 /// One list line. Keys follow this declaration order, and absent values are emitted as null.
@@ -241,13 +318,27 @@ fn belongs_to(sidecar: &Sidecar, hook: &HookInput) -> bool {
     )
 }
 
-fn advice(name: Option<&str>, pct: u32) -> Option<&'static str> {
-  let is_commander = name.is_some_and(|name| name.starts_with(COMMANDER_PREFIX));
-  if is_commander {
-    (pct >= COMMANDER_LIMIT).then_some(COMMANDER_ADVICE)
-  } else {
-    (pct >= WORKER_LIMIT).then_some(WORKER_ADVICE)
+/// 使用率の 1 行の後に足す助言。窓のずれの行は、上限の助言の後に足す。
+/// The advice lines after the usage line. The window drift line follows the limit advice.
+fn advice(name: Option<&str>, tokens: u64) -> Vec<&'static str> {
+  let role = Role::of(name);
+  let mut lines = Vec::new();
+  match role {
+    Role::Commander if tokens >= COMMANDER_LIMIT_TOKENS => lines.push(COMMANDER_ADVICE),
+    Role::Worker if tokens >= WORKER_LIMIT_TOKENS => lines.push(WORKER_ADVICE),
+    _ => {}
   }
+  if window_drift(role, tokens) {
+    lines.push(WINDOW_DRIFT_ADVICE);
+  }
+  lines
+}
+
+/// 1 行目のトークン数。千の位で切り捨てるので、上限に届く前に上限の値を表示しない。
+/// The token count on the usage line. It is truncated to thousands, so the limit never shows
+/// before it is reached.
+pub fn kilo(tokens: u64) -> String {
+  format!("{}k", tokens / 1_000)
 }
 
 /// self の出力。None は「何も出さない」を表す。hook の主の価値は 1 行目の使用率で、助言は従なので、
@@ -280,14 +371,30 @@ where
     .as_deref()
     .and_then(|text| clock(text, tz))
     .unwrap_or_else(|| "?".to_string());
-  let mut text = format!("context {pct}% (pane {pane_id}, model {model}, as of {as_of})\n");
+  // トークン数が無い sidecar(古い版が書いたものなど)では、1 行目をトークン数なしで出し、助言は
+  // 出さない。割合とモデルの窓からの逆算には戻さない。分母の定義が変わると、逆算も黙って外れるから
+  // A sidecar without a token count (one written by an older version, say) gets the line without
+  // tokens and no advice. No falling back to percent times window: it breaks just as silently
+  // when the denominator is redefined
+  let Some(tokens) = sidecar.total_input_tokens else {
+    return Some(format!(
+      "context {pct}% (pane {pane_id}, model {model}, as of {as_of})\n"
+    ));
+  };
+  let mut text = format!(
+    "context {pct}% ({} tokens, pane {pane_id}, model {model}, as of {as_of})\n",
+    kilo(tokens)
+  );
 
-  // 役割が要るのは助言を足す可能性があるときだけ。hook は毎ターン走るので、下回る間は herdr を呼ばない
-  // The role only matters when advice may follow. The hook runs every turn, so skip herdr below it
-  if pct >= WORKER_LIMIT.min(COMMANDER_LIMIT) {
+  // 役割が要るのは助言を足す可能性があるときだけ。hook は毎ターン走るので、下回る間は herdr を呼ばない。
+  // 窓のずれの境界は worker の上限より上にあるが、定数を変えても取りこぼさないように条件に入れる
+  // The role only matters when advice may follow. The hook runs every turn, so skip herdr below it.
+  // The drift bound sits above the worker limit; it is in the test anyway so a changed constant
+  // cannot hide it
+  if tokens >= WORKER_LIMIT_TOKENS.min(COMMANDER_LIMIT_TOKENS) || beyond_worker_window(tokens) {
     match get_agent(herdr, pane_id) {
       Ok(agent) => {
-        if let Some(line) = advice(agent.name.as_deref(), pct) {
+        for line in advice(agent.name.as_deref(), tokens) {
           text.push_str(line);
           text.push('\n');
         }
@@ -507,44 +614,190 @@ mod tests {
     assert_eq!(self_report(&herdr, &dir, Some("w1:p1"), None, &Utc), None);
   }
 
-  #[test]
-  fn self_prints_one_line_below_the_limit_without_calling_herdr() {
-    let dir = temp_dir("self-line");
-    write_sidecar(&dir, "w3C:p1W", 49);
+  /// トークン数と分母(1M)を持つ sidecar を書く。
+  /// Writes a sidecar that carries a token count and a 1M denominator.
+  fn write_counted(dir: &Path, pane_id: &str, pct: u32, tokens: u64) {
+    let text = format!(
+      r#"{{"pane_id":"{pane_id}","used_percentage":{pct},"context_window_size":1000000,"total_input_tokens":{tokens},"model_name":"Fable 5.1","updated_at":"2026-11-05T12:34:56Z"}}"#
+    );
+    fs::write(sidecar_path(dir, pane_id), text).unwrap();
+  }
+
+  /// 上限より下では herdr を呼ばないことを確かめるために、herdr の get を失敗させて self を走らせる。
+  /// Runs self with a failing herdr get, to show herdr is not called below the limits.
+  fn report_without_herdr(pct: u32, tokens: Option<u64>) -> String {
+    let dir = temp_dir(&format!("self-line-{pct}-{tokens:?}"));
+    match tokens {
+      Some(tokens) => write_counted(&dir, "w3C:p1W", pct, tokens),
+      None => write_sidecar(&dir, "w3C:p1W", pct),
+    }
     let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     herdr.get = Err("must not be called".to_string());
-    let text = self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap();
+    self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap()
+  }
+
+  #[test]
+  fn self_prints_one_line_with_tokens_below_the_limit_without_calling_herdr() {
     assert_eq!(
-      text,
-      "context 49% (pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
+      report_without_herdr(49, Some(196_000)),
+      "context 49% (196k tokens, pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
     );
   }
 
-  fn report_for(name: &str, pct: u32) -> String {
-    let dir = temp_dir(&format!("self-{name}-{pct}"));
-    write_sidecar(&dir, "w3C:p1W", pct);
+  /// Claude Code 2.1.336 の worker の pct は、分母が約 400k になった。pct は 30 を超えても、
+  /// トークン数が上限に届かなければ助言を出さない(Issue #875 の表の 1 行目と 3 行目)。
+  /// A Claude Code 2.1.336 worker's pct has a denominator of about 400k. A pct past 30 gets no
+  /// advice while the tokens are below the limit (rows 1 and 3 of the table in Issue #875).
+  #[test]
+  fn a_worker_with_a_400k_denominator_gets_no_advice_from_its_pct() {
+    assert_eq!(
+      report_without_herdr(32, Some(128_338)),
+      "context 32% (128k tokens, pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
+    );
+    assert_eq!(report_without_herdr(51, Some(205_817)).lines().count(), 1);
+    assert_eq!(
+      report_for("claude-herdr-ctx-gauge", 51, 205_817)
+        .lines()
+        .count(),
+      1
+    );
+    assert!(!window_drift(Role::Worker, 205_817));
+  }
+
+  /// トークン数が無い sidecar は、割合が高くても、1 行目をトークン数なしで出して助言を出さない。
+  /// A sidecar without a token count gets the line without tokens and no advice, however high the pct.
+  #[test]
+  fn a_sidecar_without_tokens_gets_the_line_without_tokens_and_no_advice() {
+    assert_eq!(
+      report_without_herdr(95, None),
+      "context 95% (pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
+    );
+  }
+
+  fn report_for(name: &str, pct: u32, tokens: u64) -> String {
+    let dir = temp_dir(&format!("self-{name}-{tokens}"));
+    write_counted(&dir, "w3C:p1W", pct, tokens);
     let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     herdr.get = Ok(AGENT_GET_JSON.replace("commander-dotfiles", name));
     self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap()
   }
 
   #[test]
-  fn commander_gets_the_handover_line_from_sixty() {
-    assert_eq!(report_for("commander-dotfiles", 59).lines().count(), 1);
-    let text = report_for("commander-dotfiles", 60);
+  fn the_usage_line_shows_the_tokens_as_the_issue_does() {
+    let text = report_for("claude-herdr-ctx-gauge", 75, 300_000);
+    assert_eq!(
+      text.lines().next(),
+      Some("context 75% (300k tokens, pane w3C:p1W, model Fable 5.1, as of 12:34)")
+    );
+  }
+
+  #[test]
+  fn a_worker_past_400k_tokens_is_told_its_window_is_not_400k() {
+    let at = report_for("claude-herdr-ctx-gauge", 40, 400_000);
+    assert_eq!(at.lines().skip(1).collect::<Vec<_>>(), [WORKER_ADVICE]);
+    let above = report_for("claude-herdr-ctx-gauge", 40, 400_001);
+    assert_eq!(
+      above.lines().skip(1).collect::<Vec<_>>(),
+      [WORKER_ADVICE, WINDOW_DRIFT_ADVICE]
+    );
+  }
+
+  /// 数を、3 桁ごとの区切りのカンマを入れて書く。
+  /// Writes a number with comma digit grouping.
+  fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+      if index > 0 && (digits.len() - index).is_multiple_of(3) {
+        text.push(',');
+      }
+      text.push(digit);
+    }
+    text
+  }
+
+  /// 助言の文は、上限の定数と同じトークン数を言い、割合を言わない(手順書と同じ数字を言う。Issue #808)。
+  /// The advice says the same token counts as the constants and no percent (Issue #808).
+  #[test]
+  fn the_advice_says_the_limits_in_tokens() {
+    assert_eq!(grouped(WORKER_LIMIT_TOKENS), "300,000");
+    assert!(WORKER_ADVICE.contains(&grouped(WORKER_LIMIT_TOKENS)));
+    assert!(COMMANDER_ADVICE.contains(&grouped(COMMANDER_LIMIT_TOKENS)));
+    assert!(WINDOW_DRIFT_ADVICE.contains(&grouped(WORKER_LIMIT_TOKENS)));
+    for advice in [WORKER_ADVICE, COMMANDER_ADVICE, WINDOW_DRIFT_ADVICE] {
+      assert!(!advice.contains('%'), "{advice}");
+    }
+  }
+
+  #[test]
+  fn the_drift_line_differs_from_the_worker_limit_line() {
+    assert_ne!(WINDOW_DRIFT_ADVICE, WORKER_ADVICE);
+    assert!(WINDOW_DRIFT_ADVICE.contains("400k"));
+    assert!(!WORKER_ADVICE.contains("400k"));
+  }
+
+  #[test]
+  fn a_commander_is_never_told_about_the_worker_window() {
+    let text = report_for("commander-dotfiles", 70, 700_000);
+    assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), [COMMANDER_ADVICE]);
+    assert!(!window_drift(Role::Commander, 990_000));
+  }
+
+  #[test]
+  fn the_drift_bound_is_400k_tokens() {
+    assert!(!window_drift(Role::Worker, 400_000));
+    assert!(window_drift(Role::Worker, 400_001));
+  }
+
+  #[test]
+  fn roles_get_their_default_notice_thresholds_from_the_limits() {
+    assert_eq!(Role::of(Some("commander-dotfiles")), Role::Commander);
+    assert_eq!(Role::of(Some("claude-herdr-ctx-gauge")), Role::Worker);
+    assert_eq!(Role::of(None), Role::Worker);
+    assert_eq!(
+      Role::Commander.thresholds(),
+      [COMMANDER_LIMIT_TOKENS, COMMANDER_OVERDUE_TOKENS]
+    );
+    assert_eq!(Role::Commander.thresholds(), [600_000, 800_000]);
+    assert_eq!(Role::Worker.thresholds(), [WORKER_LIMIT_TOKENS]);
+    assert_eq!(Role::Worker.thresholds(), [300_000]);
+  }
+
+  #[test]
+  fn commander_gets_the_handover_line_from_600k_tokens() {
+    assert_eq!(
+      report_for("commander-dotfiles", 59, 599_999)
+        .lines()
+        .count(),
+      1
+    );
+    // 司令塔は worker の上限では助言を受けない / a commander gets nothing at the worker limit
+    assert_eq!(
+      report_for("commander-dotfiles", 30, 300_000)
+        .lines()
+        .count(),
+      1
+    );
+    let text = report_for("commander-dotfiles", 60, 600_000);
     assert_eq!(text.lines().nth(1), Some(COMMANDER_ADVICE));
   }
 
   #[test]
-  fn worker_gets_the_consult_line_from_fifty() {
-    let text = report_for("claude-herdr-ctx-gauge", 50);
+  fn worker_gets_the_consult_line_from_300k_tokens() {
+    assert_eq!(
+      report_for("claude-herdr-ctx-gauge", 74, 299_999)
+        .lines()
+        .count(),
+      1
+    );
+    let text = report_for("claude-herdr-ctx-gauge", 75, 300_000);
     assert_eq!(text.lines().nth(1), Some(WORKER_ADVICE));
   }
 
   #[test]
   fn an_unnamed_agent_counts_as_a_worker() {
-    assert_eq!(advice(None, 50), Some(WORKER_ADVICE));
-    assert_eq!(advice(None, 49), None);
+    assert_eq!(advice(None, 300_000), [WORKER_ADVICE]);
+    assert!(advice(None, 299_999).is_empty());
   }
 
   fn identified(session_id: Option<&str>, transcript_path: Option<&str>) -> Sidecar {
@@ -648,13 +901,13 @@ mod tests {
   #[test]
   fn self_keeps_the_usage_line_when_herdr_fails_above_the_limit() {
     let dir = temp_dir("self-herdr-fails");
-    write_sidecar(&dir, "w3C:p1W", 62);
+    write_counted(&dir, "w3C:p1W", 62, 620_000);
     let mut herdr = FakeHerdr::with_list(AGENT_LIST_JSON);
     herdr.get = Err("no herdr server is running".to_string());
     let text = self_report(&herdr, &dir, Some("w3C:p1W"), None, &Utc).unwrap();
     assert_eq!(
       text,
-      "context 62% (pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
+      "context 62% (620k tokens, pane w3C:p1W, model Fable 5.1, as of 12:34)\n"
     );
   }
 }

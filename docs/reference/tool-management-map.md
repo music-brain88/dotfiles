@@ -27,6 +27,8 @@
 | terminal-browser                                                   | Nix (overlay)        | `flake.nix`(導入は native 機だけ: `nix/modules/terminal-browser.nix`)                                     |
 | mise 本体                                                          | Nix                  | `nix/modules/dev-tools.nix`(`programs.mise`)                                                              |
 | Hyprland / Waybar / WezTerm / Alacritty / Obsidian                 | OS (pacman)          | 設定のみ Nix が symlink                                                                                   |
+| wdisplays                                                          | OS (pacman)          | モニターのライブの配置を動かす GUI。並びの保存は `.config/hypr/monitors.lua` が受け持ち、wdisplays はファイルを書かない([hyprland-config.md](./hyprland-config.md#モニターのプロファイル--monitor-profiles)、#848) |
+| kitty / cava / cmatrix                                             | OS (pacman)          | hexagon の動く壁紙のためだけに入れる。設定は `.config/hypr/animated_wallpaper/` を Nix が symlink する([hyprland-config.md](./hyprland-config.md)、#843) |
 | paru                                                               | OS (pacman)          | AUR ヘルパー。ビルドは devtools の chroot(`.config/paru/paru.conf` を Nix が native 機だけ symlink、#743) |
 | tailscale                                                          | OS (pacman) **暫定** | PoC 中。dotfiles 統合の設計が固まるまで OS 層                                                             |
 | node(グローバル)                                                   | mise                 | `.config/mise/config.toml`(claude 以外の npm ツール用に維持 — 経緯は #486)                                |
