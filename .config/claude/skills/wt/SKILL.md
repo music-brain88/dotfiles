@@ -389,12 +389,13 @@ worker の歯止めの既定値は 300,000 トークンである。作業指示�
 <ユーザー入力を司令塔が具体化したタスク説明>
 
 ## 背景
-<司令塔が把握している文脈・関連ファイルのパス・調査済みの事実>
+<司令塔が把握している文脈・関連ファイルのパス・調査済みの事実。事実には根拠の file:line を添え、確かめていないものは「未確認の前提」と書く>
 
 ## 完了条件
 - <具体的な完了条件を箇条書き>
 - bash(`*.sh` や、タスク定義の中のシェル)を変えた PR では、ShellCheck をローカルで実行し、info 級を含めて指摘ゼロを確認する。dotfiles では `mise run lint:shellcheck` を使う(ほかのリポジトリでは、司令塔が指示書を書くときにこの行を対象リポジトリに合った検証コマンドへ書き換える)
-- 変更をコミットし、gh pr create で main 向け PR を作成する（タイトル・本文は日本語）
+- push の前に、ワークスペース全体のテストを、最初の失敗で止まらない形で流す(cargo なら `cargo test --workspace --no-fail-fast`。ほかのリポジトリでは、司令塔が指示書を書くときに対象リポジトリの検査に書き換える)。落ちた回のテストの本数を PR の本文に写さない
+- 変更をコミットし、gh pr create で main 向け PR を作成する（タイトル・本文は日本語）。作った PR の番号と URL は、`gh pr create` の出力でなく、`gh pr view --json number,url` で読む(出力の末尾が `gh event listen` の案内になり、URL が出ないことがある)
 - 関連 Issue があれば PR 本文に Closes #<番号> を入れる
 
 ## 制約
@@ -417,7 +418,8 @@ worker の歯止めの既定値は 300,000 トークンである。作業指示�
 - 1 行が長い docs は、行数でなく字数で区切って読む。探すときは `cut -c1-300` で各行の先頭 300 字だけを見る。要る行が見つかったら、その行の続きを `sed -n '<行>p' <ファイル> | cut -c301-600` のように範囲をずらして読む。先頭だけを見て、行の全体を読んだことにしない
 - 裏の処理(CI・テスト・ビルド)を待つ間は、返答を 1〜2 文で終えてターンを閉じる。空の行やタグで返答を埋めない
 - 指示書と前任の申し送りに書かれた前提と期待のうち、根拠の file:line が無いものと、「未確認」と書かれたものは、使う前に main の現物と照らす。食い違ったら、その前提と期待を使わずに「## 相談」の手順で司令塔に知らせる。自分が後任や司令塔に渡す期待にも根拠の file:line を書き、照らしていない期待は「未確認の期待」と書く(理由は `/wt` の SKILL.md の「指示書と申し送りを file:line で書く」参照)
-- CI 待ちは `gh pr checks <PR番号> --watch` を run_in_background で仕掛ける(`sleep N && gh pr checks` はハーネスに blocked されうる)。**push 直後は GitHub 側の check 登録に数秒〜十数秒のラグがあり、`--watch` が「no checks reported」で即座に失敗することがある**。その場合は失敗扱いにせず 15〜20 秒後に同じコマンドを再実行する(`gh pr checks` の exit code 8 は「pending あり」で失敗ではない)
+- 裏(run_in_background)で流したコマンドの成否は、完了の通知の exit code で決めない。通知の exit code はコマンドの全体の最後のコマンドのもので、後ろに `echo` を置いたり、パイプで `tail` などに渡したりすると、テストや CI の成否を表さない。裏で流すコマンドは、出力をログに書き、末尾で終了コードもログに書く(例: `<コマンド> > <ログ> 2>&1; echo "EXIT $?" >> <ログ>`)。成否は、ログの終了コードと結果の行(cargo なら `test result:` の行、CI なら次の行の `ci_wait.sh` の最後の 1 行 `result=…`)を読んで決める
+- CI 待ちは `bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼ぶ(パイプで `tail` などに渡さない)。成否は、stdout の最後の 1 行 `result=<pass|fail|no_checks|timeout|api_error> passed=<n> failed=<n> pending=<n> head=<sha>` と終了コード(0 が pass、1 が fail、2 がスクリプトが動けない(結果の行なし)、3 が no_checks、4 が timeout、5 が api_error)で読む。`head=` が自分の push したコミットの先頭 7 桁と合うことも確かめる。push の直後に check がまだ登録されていない間と、check が pending の間は、スクリプトが待ち続けるので、「no checks reported」を見て自分で再実行する手順は要らない。`sleep N && gh pr checks` は使わない(ハーネスに blocked されうる。待ちはスクリプトが受け持つ)。pass 以外は通ったと扱わない。fail なら、結果の行の前の `failed:` の行で落ちた check の名前を読んで直す。no_checks・timeout・api_error は成否が決まっていない結果なので、結果の行をそのまま報告に書く(契約の全文は `ci_wait.sh` の先頭のコメント参照)
 
 ## 相談
 実装の方向を左右する判断で確信が持てないときは、最終報告まで抱え込まず、その場で司令塔へ相談を push する。判断に迷う点のうち、実装の方向を左右しない小さなものは上記「## 制約」の通り最終報告に書けばよい。
@@ -596,7 +598,7 @@ Copilot などのレビュー指摘を作業者に差し戻すとき、司令塔
 
 **Constraints:**
 - **MUST**: 未解決の review thread を作業者へ差し戻すときは、司令塔が各 thread を読んで判定(直す・一部直す・直さない)を決め、判定表を作業記憶に `<YYYYMMDD>-verdict-<branch-slug>.md`(frontmatter の `kind: verdict`。ファイル名と frontmatter の規約は手順4「作業物の置き場」に従う)として書く。表の列は、場所・thread id・判定・やること(足すテストを含む)にする。thread id は `reviewThreads(first:100){nodes{id isResolved line}}` の GraphQL で引ける。判定表に載せると作業者が引き直さずに済む
-- **MUST**: 判定表の「手順」に、返信と resolve のコマンド(`gh api graphql` の `addPullRequestReviewThreadReply` と `resolveReviewThread`)、新しいコミットを積む(amend しない)こと、PR 本文の更新、CI 待ちと【報告】の push を書く
+- **MUST**: 判定表の「手順」に、返信と resolve のコマンド(`gh api graphql` の `addPullRequestReviewThreadReply` と `resolveReviewThread`)、新しいコミットを積む(amend しない)こと、PR 本文の更新、CI 待ち(テンプレートの `## 制約` の CI 待ちの行と同じく、`ci_wait.sh` を run_in_background で呼び、最後の 1 行と終了コードで成否を読む形)と【報告】の push を書く
 - **MUST**: 差し戻しは手順5(1) の手順で送る(context 300,000 トークンの確認を含む)。起動プロンプトは「<判定表の絶対パス> をあなた自身が読み(サブエージェントに委任しない)、PR #<番号> のレビュー対応として忠実に実行してください。」の 1 行にする
 - **SHOULD**: 「直さない」判定は、thread に理由を返信して resolve させる。仕様の読み違いによる指摘は、コードではなく docstring や docs の明文化で応える
 
@@ -643,7 +645,7 @@ worktree ルートに以下の6点セットで書く:
 - (b) 未完了項目と残作業のファイル単位リスト
 - (c) 実装中に下した判断と計画からの差分
 - (d) ハマった点・回避策・次の作業者への注意。後任に見てほしい場面の期待を書くときは、期待ごとに根拠の file:line を書き、根拠の無い期待は「未確認の期待」と書く
-- (e) 検証状態(何が通っていて何が未実行か)
+- (e) 検証状態: 検査の名前ごとに 1 行で書く。流した検査には成否(通った・落ちた。途中で止まったなら、どこで止まったか)を書き、流していない検査には「流していない」と書く。流していない検査も省かない(後任が「通った」と読み違えないため)。例: `全体のテスト: 落ちた(<テストの名前> の 1 本)`
 - (f) 読んだ範囲の要点: 後任が要る file:line と、そこから読み取った規則の要点。後任が同じファイルを読み直さずに済むように書く
 
 **Constraints:**
@@ -898,6 +900,8 @@ Nerd Font の PUA グリフ等をツール呼び出しで直接タイプする�
 
 ### push 直後の `gh pr checks --watch` が即失敗する
 2026-09-23、業務リポジトリ A の並行 worktree 運用(PR #179 / #180)で、force-push・push の直後に仕掛けた `gh pr checks <n> --watch` が「no checks reported」で exit 1 になり、CI 監視が空振りした(worker 2 体で同時に発生)。GitHub 側の check 登録に数秒〜十数秒のラグがあるため。対処は「15〜20 秒待ってから再実行」で、失敗扱いにしない。`sleep N && gh pr checks` に逃げるとハーネスに blocked されうるので、待ちは run_in_background の watch の再武装で行う。
+
+今の標準の待ち受けは、`bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼び、stdout の最後の 1 行(`result=…`)と終了コードで成否を読む形である(手順4のテンプレートの `## 制約` の CI 待ちの行と同じ形。#876)。`ci_wait.sh` は check が登録されるまで待ってから結果の行を出すので、上の空振りは起きない。この節の対処(15〜20 秒待って watch を再武装する)は、`ci_wait.sh` が使えないとき(終了コード 2 で動けないときなど)の手順である。その場合、`gh pr checks` の exit code 8 は「pending あり」で、失敗ではない。
 
 ### dynamic workflow のオプトインキーワードが作業指示経由で誤発火する
 Claude Code は、ユーザープロンプト中に `ultra` と `code` を連結した1語のキーワードを見つけると、multi-agent orchestration(dynamic workflow)へのオプトインとして扱う(Claude Code 2.1.160 で旧キーワードから改名)。作業指示プロンプト経由で worker に渡った文字列も「ユーザープロンプト」として発火するため、worker が意図しない「Run a dynamic workflow?」ダイアログで `blocked` になる。2026-07-24、claude:effort のこのキーワード対応(#487 / PR #488)を委任した際に実発生し、worker は司令塔の介入指示で workflow を辞退して逐次実装に切り替えた(成果物への影響なし、#489)。司令塔は代理承認できない(手順4)ため、発火のたびに人間へのエスカレーションが必要になる。
