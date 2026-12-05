@@ -123,9 +123,17 @@ if M.loaded("hyprtasking") ~= nil then
         },
 
         jump = {
-          -- 俯瞰中にラベルキーで一発でワープできる
-          -- jump to a workspace with a single label key while in the overview
-          enabled = true,
+          -- 俯瞰中にラベルキーで一発でワープする機能。切ってある(#904)。
+          -- 設定の読み直しのときに、プラグインは開いていない俯瞰にも hide() を呼び、俯瞰が「閉じている途中」
+          -- のまま固まる。固まっている間、プラグインはラベルに当たるキー(1 から順に、そのモニターの
+          -- ワークスペースの数だけ)をどのアプリにも渡さないので、起動の直後から数字の 1〜4 が打てなくなる。
+          -- 戻すのは、プラグインがこの固まり方をしなくなってから。
+          -- Jump to a workspace with a single label key while in the overview. Turned off (#904).
+          -- On a config reload the plugin calls hide() even on an overview that was never opened, which leaves
+          -- it stuck "closing". While stuck, the plugin swallows the label keys (1 upward, one per workspace
+          -- on that monitor), so the digits 1-4 stop reaching any app right after startup.
+          -- Turn it back on only once the plugin no longer gets stuck this way.
+          enabled = false,
         },
       },
     },
