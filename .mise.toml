@@ -123,6 +123,17 @@ run = [
   "bash .config/claude/skills/wt/tests/commander_rename_test.sh",
 ]
 
+[tasks."claude:wt-test"]
+description = "Run the tests of the /wt helper scripts ci_wait.sh and gpg_cache_check.sh (fake gh / sleep / date / git / gpg only, never calls the real GitHub or touches the real keyring)"
+# 偽の gh・sleep・date で CI の待ち受け ci_wait.sh を、偽の git・gpg で GPG の確認 gpg_cache_check.sh を試す。
+# 実物の GitHub は呼ばず、実物の鍵束と gpg-agent には触らない。偽の sleep は偽の時計を進めるだけなので、数秒で終わる。
+# Exercises ci_wait.sh with fake gh, sleep and date, and gpg_cache_check.sh with fake git and gpg;
+# the real GitHub, keyring and gpg-agent are never touched. The fake sleep only moves a fake clock, so it ends in seconds.
+run = [
+  "bash .config/claude/skills/wt/tests/ci_wait_test.sh",
+  "bash .config/claude/skills/wt/tests/gpg_cache_check_test.sh",
+]
+
 [tasks."memory:index"]
 description = "Build the AgentMemory indexes: index/*.md and the marked region of each root MEMORY.md from memory frontmatter, plus sessions/INDEX.md, sessions/YYYY-MM.md from the session notes and episodes/INDEX.md on a full run; after writing, exit 1 and list the longest lines when a root is over 200 lines / 25,000 bytes"
 # 各記憶の frontmatter から枝の索引(index/*.md)と root MEMORY.md のマーカー区間を作る。--project を付けない全体実行では、
