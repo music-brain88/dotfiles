@@ -1,6 +1,48 @@
 # /wt の Troubleshooting
 
-このファイルは、`/wt` の運用で起きた異常と、その対処をまとめたものである。司令塔と worker は、`/wt` の SKILL.md の「Troubleshooting」の一覧にある状況に出会ったときに、同じ名前の節を読む。本文の中の「下記」「上記」「手順4」のような指し方は、移す前の `/wt` の SKILL.md の中の位置を指す。
+このファイルは、`/wt` の運用で起きた異常と、その対処をまとめたものである。司令塔と worker は、異常に出会ったら、`/wt` の SKILL.md の「Troubleshooting」にある分類と同じ分類を次の目次で引き、そこに並ぶ見出しと同じ名前の節を読む。目次の項目は、節の見出しの字面のままである。本文の中の「下記」「上記」「手順4」のような指し方は、移す前の `/wt` の SKILL.md の中の位置を指す。
+
+- 起動と名前
+  - mise trust 忘れ
+  - allowlist テンプレートの cp 失敗
+  - auto mode 起動の拒否
+  - 新規 worker に出る「Teach auto mode about your environment?」ダイアログで blocked になる
+  - 長文プロンプトの inline 渡しが拒否される
+  - pane split 直後の agent start が agent_pane_busy で拒否される
+  - 起動プロンプト付きの agent start が 0.9.1 でタイムアウトし worker に名前が付かない
+  - 起動プロンプトのファイル読みを fork サブエージェントに委任して初手で止まる
+  - commander-<repo名> の名前衝突
+- herdr の入力と pane
+  - send-text は単体では実行されない
+  - AskUserQuestion メニュー表示中の誤確定事故
+  - send-keys Enter が chat 入力を submit できないことがある
+  - agent prompt がユーザー由来の pending テキストを置換で消しうる
+  - pane-id は非永続
+- 監視と状態の判別
+  - 利用上限とアカウントの切り替えで worker が止まる
+  - wait の即時解決
+  - herdr agent wait の done 受理(0.7.5)
+  - 旧 agent wait 構文の移行漏れが「blocked 誤判定」として表面化した
+  - SendMessage は司令塔に届かない(構造的理由)
+  - 相談待ち idle と完了 idle の判別
+  - sleep 主体フェーズで idle が完了前に一時発火する
+  - レビュー差し戻しラウンドによる worker context の逼迫
+  - ステータスライン切り詰めで 💭 が読めない
+- PR・CI・マージ
+  - BLOCKED は複合ステータス
+  - push 直後の CLEAN は仮 CLEAN
+  - push 直後の `gh pr checks --watch` が即失敗する
+  - 同一ファイルを 2 worker で区画分けして並列編集した(merge-tree で事前確認)
+- git と GPG
+  - GPG 署名コミットは worker pane から pinentry を出せない
+  - keygrip 特定の awk が [E] サブキーを拾ってキャッシュを誤判定する
+  - worktree に残った index.lock で git commit が失敗する
+- 検証と作業の注意
+  - ライブセッション検証時の誤 kill 事故
+  - worktree での headless nvim 起動の成否は検証シグナルにならない
+  - worktree での headless nvim 隔離検証は XDG_* 5点セット必須
+  - 非ASCII・不可視文字(PUA グリフ等)をファイルに書く場合
+  - dynamic workflow のオプトインキーワードが作業指示経由で誤発火する
 
 ## mise trust 忘れ
 mise trust は絶対パス単位で管理されるため、新規 worktree は毎回 untrusted で始まる。忘れると `mise run` が「no tasks defined」で失敗する — #335。

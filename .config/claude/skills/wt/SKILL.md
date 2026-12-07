@@ -6,7 +6,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 # Worktree 作成 (herdr)
 
 ## Overview
-ブランチ名を作り、herdr の worktree + workspace を立ち上げ、必要なら作業担当エージェントに委任する。続きは `wtload` から、締めは `wtclose` で行う。
+ブランチ名を作り、herdr の worktree + workspace を立ち上げ、必要ならエージェントに委任する。続きは `wtload`、締めは `wtclose` で行う。
 
 ## Parameters
 - **タスク説明**(必須): `/wt` に続く自然文(ブランチ名と作業指示の元)
@@ -188,9 +188,9 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 #### (1) 下り=指示
 追加の指示と【相談】への回答は `herdr agent prompt <agent-name> "<追加指示のテキスト>"` で送る。
 - MUST: 宛先は手順4のユニーク名で、実行前に確かめる[W-082][W-083]
-- MUST: 送信前に `herdr agent read` で見て、メニュー表示中は `agent prompt` を使わず `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)で確定し、ダイアログの操作後は数秒置いて消えたのを確かめる[W-084]
+- MUST: 送信前に `herdr agent read` で見る。メニュー表示中は `agent prompt` を使わない。選択肢を確定するときは `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)を使い、ダイアログの操作後は数秒置いて消えたのを確かめてから次を送る[W-084]
 - MUST: 入力欄の【相談】【報告】の無い未送信テキストは置換で消さず、placeholder か実入力かを判別して扱う[W-085]
-- MUST: placeholder((a) ターン終了直後の最終出力の続き、(b)【相談】【報告】が無い、(c) 取り直すと変わる)は置換してよく、実入力(ターンをまたいで残る・ユーザー在席)はユーザーに確かめるか送達を待つ。判別できず不在なら消える文言を会話に残して送る[W-086]
+- MUST: placeholder((a) ターン終了直後の最終出力の続き、(b)【相談】【報告】が無い、(c) 取り直すと変わる)は置換してよく、実入力(ターンをまたいで残る・ユーザー在席)はユーザーに確かめるか送達を待つ。判別に迷えばユーザーに確かめ、不在なら消える文言を会話に残して送る[W-086]
 - SHOULD: 判別はまず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で、`❯` の後が `^[[0m^[[2m` の薄字だけなら placeholder とする[W-087]
 - MUST: 送信後は `herdr agent get` で `working` を確かめ、テキストが残れば、メニューが無いのを確かめて `herdr pane send-keys <pane-id> Enter` で submit する[W-088]
 - MUST: 追加の作業ラウンドの前に、`herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` の `ctx_tokens` が 300000 未満かを確かめ、以上なら送らず (a) 直接対応か (b) 引き継ぎ(手順8)を選んで報告する[W-089]
@@ -212,7 +212,7 @@ herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドデ
 - MUST NOT: 定期ポーリング(`herdr pane list` 等のループ)をしない[W-096]
 - MUST: wait と read は手順4のユニーク名を直接指し、`herdr wait agent-status` でなく `herdr agent wait <agent-name>` を使う[W-095][W-098]
 - MAY: `--timeout`(ミリ秒)は省いてよい(無期限)[W-099]
-- MUST: 特定のステータスだけを待つときは `--until <STATUS>` を明示し、タイムアウトしたら同じ wait を仕掛け直す[W-097][W-100]
+- MUST: 特定のステータスだけを待つときは `--until <STATUS>` を明示する。wait がタイムアウトしたら同じ wait を仕掛け直す[W-097][W-100]
 - SHOULD: 作業者が裏の処理を仕掛けてターンを終えた直後(`done` か `idle` で最終報告が無い)は、`--until working` と既定の wait を `&&` でつないで裏で流す[W-101]:
   ```bash
   herdr agent wait "$AGENT_NAME" --until working > "<司令塔自身のスクラッチパッドディレクトリ>/wait-working-${AGENT_NAME}.json" \
@@ -270,7 +270,6 @@ herdr pane read "$HERDR_PANE_ID" --source visible
 ## Examples
 ```
 /wt CIのキャッシュが壊れてるのを直したい
-/wt nvimにcopilot連携を追加する
 ```
 
 ## Troubleshooting
