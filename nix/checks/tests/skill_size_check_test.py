@@ -46,8 +46,8 @@ class SkillSizeCheckTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
 
-    def write(self, rel, text):
-        path = os.path.join(self.root, rel)
+    def write(self, rel, text, root=None):
+        path = os.path.join(root or self.root, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="") as handle:
             handle.write(text)
@@ -210,6 +210,24 @@ class SkillSizeCheckTest(unittest.TestCase):
         result = self.run_check()
         self.assert_passes_quietly(result)
         self.assertIn("SKILL.md を 1 本検査した", result.stdout)
+
+    # --- a root whose name glob would read as a pattern / glob がパターンと読む文字を名前に含むルート ---
+
+    def test_root_with_brackets_passes_inside_the_limit(self):
+        """`[` and `]` in the root are taken literally / ルートの `[` と `]` は文字どおりに扱う"""
+        root = os.path.join(self.root, "dotfiles[review]")
+        self.write(SHARED.format("ok"), exact(filler(10), 1000), root)
+        result = self.run_check(root)
+        self.assert_passes_quietly(result)
+        self.assertIn("SKILL.md を 1 本検査した", result.stdout)
+
+    def test_root_with_brackets_fails_over_the_limit(self):
+        """Over the limit under a bracketed root still fails / `[` と `]` を含むルートでも上限超えは落ちる"""
+        root = os.path.join(self.root, "dotfiles[review]")
+        self.write(CLAUDE.format("big"), exact(filler(10), 25001), root)
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("error: .config/claude/skills/big/SKILL.md: 10 行 / 25001 バイト", result.stderr)
 
     def test_no_skill_found_stops_with_2(self):
         """No SKILL.md under the root is exit 2, never a pass / ルートの下に SKILL.md が無ければ終了コード 2 で、通さない"""

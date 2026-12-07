@@ -61,8 +61,13 @@ def default_root():
 def find_targets(root):
     """Every SKILL.md the patterns match, as paths relative to root / パターンに合う全 SKILL.md(root からの相対パス)"""
     found = set()
+    # Escape the root so `[`, `]`, `*` and `?` in its name are taken literally; only the pattern part is a pattern.
+    # relpath and open below take root as a plain path, so they need no escaping.
+    # ルートの名前の `[`・`]`・`*`・`?` を文字どおりに扱うため、ルートの部分だけを escape する。パターンとして読むのは後ろの部分だけ。
+    # 下の relpath と open はルートを普通のパスとして扱うので、escape は要らない。
+    pattern_root = glob.escape(root)
     for pattern in PATTERNS:
-        for path in glob.glob(os.path.join(root, pattern)):
+        for path in glob.glob(os.path.join(pattern_root, pattern)):
             if os.path.isfile(path):
                 found.add(os.path.relpath(path, root))
     return sorted(found)
