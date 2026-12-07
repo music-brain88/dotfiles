@@ -162,7 +162,7 @@ keygrip で判定していた時期の手順は、2026-08-31 に WSL2 + ed25519 
 2026-11-14 には、keygrip を正しく選んでいても判定がずれる事例が起きた(#814)。機械の再起動の後、ユーザーが SSH の認証でパスフレーズを入れた状態で、スクリプトは `cached=0` を返し続けたが、`gpg --batch --pinentry-mode error --clearsign` による試しの署名は終了コード 0 で通った。gpg-agent の KEYINFO 行では、cached の列が `1` だったのは `[A]`(認証用)サブキーだけで、`[S]` サブキーの列は `-` のままだった。`[S]` の列が `-` のまま署名が通る理由は確かめていない(同じパスフレーズを持つ別の鍵のキャッシュを gpg-agent が試している、という推測は未検証である)。この事例で、司令塔はユーザーに不要なキャッシュの温めを 1 回頼んだ。KEYINFO の列は署名の可否を表す保証が無いので、スクリプトは判定を、pinentry を出さない設定の試しの署名に変えた(手順4)。awk を都度手書きせず、手順4の `bash ~/.claude/skills/wt/gpg_cache_check.sh` を使う。
 
 ## pane-id は非永続
-pane-id はセッション中に compact されうる非永続 ID(詳細は `.config/skills/herdr/SKILL.md` 参照)。
+herdr 0.9.5 では、閉じた tab と pane の ID は使い回されない。pane を別の workspace へ移すと、その pane には workspace を含む新しい pane ID が付く(`.config/skills/herdr/SKILL.md:72`。`herdr --skill` が出す 0.9.5 同梱の文書にも同じ文がある)。そのため、司令塔が前に引いた pane-id は、pane が閉じられた後や移された後には同じ pane を指さない。`pane move` の後は、司令塔は `.result.move_result.pane.pane_id` かエージェントの名前で続ける。古い ID は `.result.move_result.previous_pane_id` に出るが、古い ID を解決し続けるのは移された pane のプロセス自身だけなので、司令塔はそれを宛先に使わない。司令塔が pane-id を送るたびに `herdr agent get` で引き直すのは、この理由による。`herdr pane --help`・`herdr pane move --help`・`herdr pane close --help` には ID の振る舞いの説明が無いので、help では確かめていない(未確認)。生きている pane を閉じたり移したりする実験もしていない。
 
 ## wait の即時解決
 gotcha(実機確認済み): `herdr agent wait` は対象が既に指定ステータスだと即座に解決する。作業者がまだ `working` に遷移していない段階で `idle` 待ちを仕掛けると、起動直後の未初期化状態を完了と誤検知しかねない。
