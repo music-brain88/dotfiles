@@ -122,8 +122,8 @@ dotfiles/
 
 スキルは、配線経路によって次の 2 層に分かれる。
 
-- **tool-neutral 層**(`skills/`): エージェント横断の共有 SOP を置く(例: `learn`、`session-log`、`distill`)。`home.nix` で `.claude/skills/<name>` と `.copilot/skills/<name>` の両方へのマウントに解決され、単一ソースからドリフトしない(Issue #404)。
-- **Claude 専用層**(`claude/skills/`): harness 固有の運用スキルを置く(例: `wt`、`wtclean`、`wtclose`、`wtload`、`herdr`、`browser-acceptance`)。これらは `.claude` 全体の recursive マウント(`home.nix` の `".claude"` エントリ)でそのまま配布され、tool-neutral 層のような個別スキル単位の上書きマウントは持たない(個別の `.claude/skills/<name>` エントリが `home.nix` に存在するのは、あくまで tool-neutral 層の共有スキルを上書きするためである)。
+- **tool-neutral 層**(`skills/`): エージェント横断の共有 SOP と、Claude 以外のエージェントも使う道具の操作手順を置く(例: `learn`、`session-log`、`distill`、`herdr`)。`home.nix` は `.config/skills/` 直下のディレクトリを `builtins.readDir` で拾い、`.claude/skills/<name>` と `.copilot/skills/<name>` の両方へのマウントを生成する。そのため、スキルを足すときも消すときも `home.nix` を直す必要はなく、単一ソースからドリフトしない(Issue #404、#914)。
+- **Claude 専用層**(`claude/skills/`): harness 固有の運用スキルを置く(例: `wt`、`wtclean`、`wtclose`、`wtload`、`browser-acceptance`)。これらは `.claude` 全体の recursive マウント(`home.nix` の `".claude"` エントリ)でそのまま配布され、tool-neutral 層のような個別スキル単位の上書きマウントは持たない(`home.nix` が `.claude/skills/<name>` の項目を持つのは、あくまで tool-neutral 層の共有スキル(`.config/skills/` から生成する項目)と yomiyasu を上書きで張るためである)。
 
 新しいスキルを追加する際は、「特定 harness(Claude Code)の機能に依存するか」で配置を判断する。依存しなければ tool-neutral 層に置き、依存すれば Claude 専用層に置く。
 
@@ -132,7 +132,7 @@ dotfiles/
 | Directory | Description |
 |-----------|-------------|
 | `skills/` | ツール中立な共有スキル層。各サブディレクトリに `SKILL.md`(frontmatter は `name`/`description` を基本とし、`~/.claude/scripts/` のスクリプトを確認なしで呼ぶ `session-log` は `allowed-tools` も持つ)。`home.nix` で `.claude/skills/<name>` と `.copilot/skills/<name>` の両方にマウントし、単一ソースからのドリフトを構造的に防ぐ(Issue #404)。スキルの一覧は `.config/skills/` 配下が正(列挙は追加のたびに腐るためここには書かない)。例外は yomiyasu で、`.config/skills/` に置かず、`flake.nix` の flake input でタグを固定した上流を同じ 2 か所にマウントする([how-to/update-yomiyasu.md](../how-to/update-yomiyasu.md)) |
-| `claude/skills/` | Claude Code 専用スキル。`herdr`(環境固有)、`wt`/`wtclean`/`wtclose`/`wtload`(Claude の人格・herdr 前提。`wt` は司令塔の名前の付け直しの共通スクリプト `commander_rename.sh` を、`wtclose` は Stop hook が呼ぶ検問スクリプト `close_gate.sh` を、`wtload` は再開の突き合わせのスクリプト `wtload.py` を、それぞれのテストとともに同梱する)、`browser-acceptance`(Chrome の代行で dev の画面を検収するときの道具のクセと回避・設定を直した後の検収の順・fetch の包みの決まり。スクリプトは同梱しない)。旧 `claude/commands/` はスキル形式に統合済み(Claude Code はスキルをスラッシュコマンドとしても呼べる) |
+| `claude/skills/` | Claude Code 専用スキル。`wt`/`wtclean`/`wtclose`/`wtload`(Claude の人格・herdr 前提。`wt` は司令塔の名前の付け直しの共通スクリプト `commander_rename.sh` を、`wtclose` は Stop hook が呼ぶ検問スクリプト `close_gate.sh` を、`wtload` は再開の突き合わせのスクリプト `wtload.py` を、それぞれのテストとともに同梱する)、`browser-acceptance`(Chrome の代行で dev の画面を検収するときの道具のクセと回避・設定を直した後の検収の順・fetch の包みの決まり。スクリプトは同梱しない)。旧 `claude/commands/` はスキル形式に統合済み(Claude Code はスキルをスラッシュコマンドとしても呼べる) |
 | `claude/agents/` | Claude Code のユーザー階層のサブエージェント。`.claude` 全体の recursive マウントで `~/.claude/agents/` に配布される。`secretary.md` は /wt の司令塔の手足の仕事を引き受ける秘書エージェントで、司令塔が `subagent_type: secretary` で呼ぶ(Issue #784) |
 | `copilot/` | GitHub Copilot CLI 設定。実体は `~/.copilot/`(`~/.config/copilot` ではない)。スキルは `skills/` からマウントされる共有分のみで、Copilot 固有のスキルディレクトリは持たない |
 

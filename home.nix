@@ -1,5 +1,22 @@
 { config, pkgs, lib, inputs, profile, ... }:
 
+let
+  # Tool-neutral shared skills (single source of truth, see .config/skills/, Issue #404).
+  # Every directory directly under .config/skills/ is mounted to both
+  # ~/.claude/skills/<name> and ~/.copilot/skills/<name>, so adding or removing a
+  # shared skill needs no edit here (Issue #914).
+  # Claude / Copilot 共有スキル(単一ソース。ドリフト防止 — Issue #404)。
+  # .config/skills/ 直下のディレクトリを 1 本ずつ拾い、~/.claude/skills/<name> と
+  # ~/.copilot/skills/<name> の両方に張る。スキルを足すときも消すときも、ここは直さない(Issue #914)。
+  sharedSkillDirs = lib.filterAttrs (_name: type: type == "directory") (builtins.readDir ./.config/skills);
+  mkSharedSkillFiles = prefix: lib.mapAttrs'
+    (name: _type: lib.nameValuePair "${prefix}/${name}" {
+      source = ./.config/skills + "/${name}";
+      recursive = true;
+    })
+    sharedSkillDirs;
+  sharedSkillFiles = mkSharedSkillFiles ".claude/skills" // mkSharedSkillFiles ".copilot/skills";
+in
 {
   # Home Manager needs a bit of information about you and the paths it should manage
   home.username = "archie";
@@ -81,7 +98,9 @@
 
   # Manage dotfiles with Home Manager
   # Symlinks matching deploy.sh
-  home.file = {
+  # The generated shared skills come first, so an entry written below (e.g. yomiyasu) wins on a name clash.
+  # 生成した共有スキルを左に置くので、名前がぶつかったときは下に書いた個別の定義(yomiyasu など)が勝つ。
+  home.file = sharedSkillFiles // {
     # Bash
     ".bashrc".source = ./.config/bash/bashrc;
     ".bash_profile".source = ./.config/bash/bash_profile;
@@ -103,30 +122,11 @@
       executable = true;
     };
 
-    # Tool-neutral shared skills (single source of truth, see .config/skills/)
-    # Claude / Copilot 共有スキル(単一ソース。ドリフト防止 — Issue #404)
-    # Individual per-skill entries override the recursive ".claude" mount above,
-    # same pattern as statusline-command.sh. There is no recursive ".copilot/skills"
-    # mount to override below — Copilot has no skills of its own, so each shared
-    # skill is mounted directly (see the ".copilot/skills/*" entries further down).
-    # 上記の ".claude" recursive マウントを個別スキルごとに上書きする(statusline-command.sh と同じパターン)。
-    # ".copilot/skills" 側は上書き対象となる recursive マウント自体が存在しない
-    # (Copilot 固有のスキルを持たないため、共有スキルを個別に直接マウントするのみ。後述の ".copilot/skills/*" 参照)
-    ".claude/skills/context" = { source = ./.config/skills/context; recursive = true; };
-    ".claude/skills/create-issue" = { source = ./.config/skills/create-issue; recursive = true; };
-    ".claude/skills/pr" = { source = ./.config/skills/pr; recursive = true; };
-    ".claude/skills/release-note" = { source = ./.config/skills/release-note; recursive = true; };
-    ".claude/skills/formal" = { source = ./.config/skills/formal; recursive = true; };
-    ".claude/skills/daily" = { source = ./.config/skills/daily; recursive = true; };
-    ".claude/skills/session-log" = { source = ./.config/skills/session-log; recursive = true; };
-    ".claude/skills/herdr-chat" = { source = ./.config/skills/herdr-chat; recursive = true; };
-    ".claude/skills/qbq" = { source = ./.config/skills/qbq; recursive = true; };
-    ".claude/skills/learn" = { source = ./.config/skills/learn; recursive = true; };
-    ".claude/skills/distill" = { source = ./.config/skills/distill; recursive = true; };
-    ".claude/skills/digest" = { source = ./.config/skills/digest; recursive = true; };
-    ".claude/skills/cognitive-rhythm-writing" = { source = ./.config/skills/cognitive-rhythm-writing; recursive = true; };
-    ".claude/skills/japanese-tech-writing" = { source = ./.config/skills/japanese-tech-writing; recursive = true; };
-    ".claude/skills/standalone-report-writing" = { source = ./.config/skills/standalone-report-writing; recursive = true; };
+    # Tool-neutral shared skills: the ".claude/skills/<name>" entries are generated
+    # by sharedSkillFiles (see the let block at the top). They are mounted on top of
+    # the recursive ".claude" mount above, same pattern as statusline-command.sh.
+    # 共有スキルの ".claude/skills/<name>" は先頭の let の sharedSkillFiles が生成する。
+    # 上記の ".claude" recursive マウントの上に個別スキル単位で重ねて張る(statusline-command.sh と同じパターン)。
     # yomiyasu はリポジトリにコピーせず、flake input (flake.nix の inputs.yomiyasu) で上流をタグ固定で参照する。
     # 上げ方は docs/how-to/update-yomiyasu.md
     # yomiyasu is not vendored: it comes from the tag-pinned upstream flake input (inputs.yomiyasu).
@@ -148,23 +148,11 @@
     # config.json は CLI の自動管理ファイル、settings.json は /model や /settings が
     # 書き換えるユーザー設定のため、どちらも Nix 管理外(CLI 任せ)とする
     ".copilot/copilot-instructions.md".source = ./.config/copilot/copilot-instructions.md;
-    # Tool-neutral shared skills, same source as ".claude/skills/*" above (Issue #404)
-    # Claude 側と同じソースを共有(単一ソース化)
-    ".copilot/skills/context" = { source = ./.config/skills/context; recursive = true; };
-    ".copilot/skills/create-issue" = { source = ./.config/skills/create-issue; recursive = true; };
-    ".copilot/skills/pr" = { source = ./.config/skills/pr; recursive = true; };
-    ".copilot/skills/release-note" = { source = ./.config/skills/release-note; recursive = true; };
-    ".copilot/skills/formal" = { source = ./.config/skills/formal; recursive = true; };
-    ".copilot/skills/daily" = { source = ./.config/skills/daily; recursive = true; };
-    ".copilot/skills/session-log" = { source = ./.config/skills/session-log; recursive = true; };
-    ".copilot/skills/herdr-chat" = { source = ./.config/skills/herdr-chat; recursive = true; };
-    ".copilot/skills/qbq" = { source = ./.config/skills/qbq; recursive = true; };
-    ".copilot/skills/learn" = { source = ./.config/skills/learn; recursive = true; };
-    ".copilot/skills/distill" = { source = ./.config/skills/distill; recursive = true; };
-    ".copilot/skills/digest" = { source = ./.config/skills/digest; recursive = true; };
-    ".copilot/skills/cognitive-rhythm-writing" = { source = ./.config/skills/cognitive-rhythm-writing; recursive = true; };
-    ".copilot/skills/japanese-tech-writing" = { source = ./.config/skills/japanese-tech-writing; recursive = true; };
-    ".copilot/skills/standalone-report-writing" = { source = ./.config/skills/standalone-report-writing; recursive = true; };
+    # Tool-neutral shared skills: the ".copilot/skills/<name>" entries come from the
+    # same sharedSkillFiles as the Claude side (Issue #404, #914). There is no recursive
+    # ".copilot/skills" mount — Copilot has no skills of its own.
+    # 共有スキルの ".copilot/skills/<name>" も Claude 側と同じ sharedSkillFiles が生成する(単一ソース化)。
+    # ".copilot/skills" には recursive マウントが無い(Copilot 固有のスキルを持たないため)。
     # Claude 側と同じく、タグ固定の上流 (inputs.yomiyasu) を参照する
     # Same tag-pinned upstream as ".claude/skills/yomiyasu" above
     ".copilot/skills/yomiyasu" = { source = "${inputs.yomiyasu}/skills/yomiyasu"; recursive = true; };
