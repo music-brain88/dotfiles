@@ -1,8 +1,11 @@
-//! 保存先。AgentMemory のルートの下だけを、Markdown だけ、読ませる。
-//! Storage. Serves Markdown files, and only those under the AgentMemory root.
+//! 保存先。AgentMemory のルートの下だけを、Markdown だけ、読み書きさせる。
+//! どの層に書いてよいかは、ここでは決めない (write が決める)。ここが守るのは、パスの形と、ルートの外へ出ないことである。
+//! Storage. Reads and writes Markdown files, and only those under the AgentMemory root.
+//! Which layer may be written is decided elsewhere (in write); this module guards path shape and the root boundary.
 
 use std::fmt;
 use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 /// 1 ファイルの上限。索引と記憶は数 KB〜数十 KB なので、これを超えるものは読ませない。
@@ -27,7 +30,11 @@ pub enum StoreError {
   Forbidden(String),
   /// 大きすぎる。 / Too large.
   TooLarge(String),
-  /// 読めなかった。 / Could not be read.
+  /// 同じパスのファイルが既にある。 / A file already exists at the path.
+  AlreadyExists(String),
+  /// この保存先は書き込みを受け付けない。 / This store does not accept writes.
+  ReadOnly,
+  /// 読み書きできなかった。 / Could not be read or written.
   Io(String),
 }
 
@@ -39,7 +46,9 @@ impl fmt::Display for StoreError {
       StoreError::OutsideRoot(p) => write!(f, "AgentMemory の外を指している: {p}"),
       StoreError::Forbidden(p) => write!(f, "辿った先が、読ませない場所にある: {p}"),
       StoreError::TooLarge(p) => write!(f, "ファイルが大きすぎる: {p}"),
-      StoreError::Io(m) => write!(f, "読めなかった: {m}"),
+      StoreError::AlreadyExists(p) => write!(f, "同じパスのファイルが既にある: {p}"),
+      StoreError::ReadOnly => write!(f, "この保存先は書き込みを受け付けない"),
+      StoreError::Io(m) => write!(f, "読み書きできなかった: {m}"),
     }
   }
 }
@@ -124,6 +133,22 @@ pub trait Store {
   /// Lists every servable Markdown file under the root, in a stable order with core/ first.
   /// This walks the storage, so callers invoke it at most once per recall.
   fn markdown_files(&self) -> Vec<RelPath>;
+
+  /// 新しいファイルを作る。同じパスに何かがあれば、上書きせずに `AlreadyExists` を返す。
+  /// Creates a new file; returns `AlreadyExists`, overwriting nothing, when the path is taken.
+  fn create(&self, _path: &RelPath, _body: &str) -> Result<(), StoreError> {
+    Err(StoreError::ReadOnly)
+  }
+
+  /// 既にあるファイルの中身を置き換える。無ければ `NotFound` を返す。
+  /// Replaces the content of an existing file; returns `NotFound` when there is none.
+  fn replace(&self, _path: &RelPath, _body: &str) -> Result<(), StoreError> {
+    Err(StoreError::ReadOnly)
+  }
+
+  /// 直前の `create` を取り消す。2 つのファイルを続けて書く途中で失敗したときの後始末にだけ使う。
+  /// Undoes the `create` that just happened; only for cleaning up when a two-file write fails midway.
+  fn undo_create(&self, _path: &RelPath) {}
 }
 
 /// 手元のフォルダを保存先にする。 / A store backed by a local folder.
@@ -165,6 +190,39 @@ impl FsStore {
       return Err(StoreError::Forbidden(path.to_string()));
     }
     Ok(real)
+  }
+
+  /// 新しく作るファイルの実体のパス。親フォルダは実在し、辿った先がルートの下の、隠しでない場所でなければならない。
+  /// 親フォルダは作らない。枝を増やすのは、サーバーの仕事ではないためである。
+  /// The real path of a file about to be created. Its parent must exist and, after following symlinks,
+  /// be a non-hidden place under the root. Parents are never created: adding a branch is not the server's job.
+  fn new_file_path(&self, path: &RelPath) -> Result<PathBuf, StoreError> {
+    let joined = self.root.join(path.as_str());
+    let (Some(parent), Some(file_name)) = (joined.parent(), joined.file_name()) else {
+      return Err(StoreError::BadPath(path.to_string()));
+    };
+    let real_parent = fs::canonicalize(parent)
+      .map_err(|_| StoreError::NotFound(format!("{} (書き込み先のフォルダ)", path.dir())))?;
+    let Ok(inside) = real_parent.strip_prefix(&self.root) else {
+      return Err(StoreError::OutsideRoot(path.to_string()));
+    };
+    let hidden = inside.components().any(|c| {
+      c.as_os_str()
+        .to_str()
+        .map(|s| s.starts_with('.'))
+        .unwrap_or(true)
+    });
+    if hidden || !real_parent.is_dir() {
+      return Err(StoreError::Forbidden(path.to_string()));
+    }
+    Ok(real_parent.join(file_name))
+  }
+
+  fn check_size(path: &RelPath, body: &str) -> Result<(), StoreError> {
+    if body.len() as u64 > MAX_FILE_BYTES {
+      return Err(StoreError::TooLarge(path.to_string()));
+    }
+    Ok(())
   }
 
   fn walk(&self, dir: &Path, depth: usize, found: &mut Vec<RelPath>) {
@@ -226,6 +284,53 @@ impl Store for FsStore {
     // Put core/ first so that it wins when several files share a name.
     found.sort_by_key(|p| (!p.as_str().starts_with("core/"), p.as_str().to_string()));
     found
+  }
+
+  fn create(&self, path: &RelPath, body: &str) -> Result<(), StoreError> {
+    Self::check_size(path, body)?;
+    let target = self.new_file_path(path)?;
+    // create_new は、同じ名前のものがあれば (切れたシンボリックリンクでも) 失敗する。リンクを辿って書くことはない。
+    // create_new fails when anything has that name, a dangling symlink included; it never writes through a link.
+    let mut file = fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .open(&target)
+      .map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => StoreError::AlreadyExists(path.to_string()),
+        _ => StoreError::Io(format!("{path}: {e}")),
+      })?;
+    file.write_all(body.as_bytes()).map_err(|e| {
+      let _ = fs::remove_file(&target);
+      StoreError::Io(format!("{path}: {e}"))
+    })
+  }
+
+  fn replace(&self, path: &RelPath, body: &str) -> Result<(), StoreError> {
+    Self::check_size(path, body)?;
+    let real = self.real_path(path)?;
+    if !real.is_file() {
+      return Err(StoreError::NotFound(path.to_string()));
+    }
+    // 同じフォルダの一時ファイルに書いてから名前を付け替える。途中で止まっても、半分だけ書かれたファイルは残らない。
+    // 一時ファイルは隠しファイルなので、読み出しの対象にならない。
+    // Write a temp file in the same folder, then rename over the target, so a crash never leaves a half-written
+    // file. The temp file is hidden, so it is never served.
+    let file_name = real
+      .file_name()
+      .and_then(|n| n.to_str())
+      .ok_or_else(|| StoreError::BadPath(path.to_string()))?;
+    let temp = real.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    let written = fs::write(&temp, body).and_then(|()| fs::rename(&temp, &real));
+    written.map_err(|e| {
+      let _ = fs::remove_file(&temp);
+      StoreError::Io(format!("{path}: {e}"))
+    })
+  }
+
+  fn undo_create(&self, path: &RelPath) {
+    if let Ok(target) = self.new_file_path(path) {
+      let _ = fs::remove_file(target);
+    }
   }
 }
 

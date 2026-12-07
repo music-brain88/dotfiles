@@ -1,10 +1,10 @@
 # claudia-memory
 
-An MCP server (stdio) that serves the AgentMemory vault, so that MCP clients without Claude Code's memory wiring can read the same memory
+An MCP server (stdio) that reads and writes the AgentMemory vault, so that MCP clients without Claude Code's memory wiring can use the same memory
 
-claudia-memory は、AgentMemory(Obsidian vault の中に置いた、エージェントの記憶)を MCP で読ませる関所である。Claude Code は、記憶のフォルダを毎セッション自動で読む。Claude デスクトップ版の Chat やプロジェクトは、この配線を持たない。claudia-memory は、そういうクライアントが同じ記憶を読むための口になる。
+claudia-memory は、AgentMemory(Obsidian vault の中に置いた、エージェントの記憶)を MCP で読み書きさせる関所である。Claude Code は、記憶のフォルダを毎セッション自動で読む。Claude デスクトップ版の Chat やプロジェクトは、この配線を持たない。claudia-memory は、そういうクライアントが同じ記憶を読み、同じ規則で書くための口になる。
 
-この版が持つのは、読み出しのツール 1 つだけである。書き込みのツールは、後の版で足す(「これから足すもの」を参照)。
+ツールは 4 つある。読み出しが 1 つで、書き込みが 3 つ(記憶を足す、記憶を直す、人格の憲法への起案を置く)である。
 
 ## 何を保証するか
 
@@ -13,11 +13,16 @@ claudia-memory は、次のことを機械で保証する。
 - AgentMemory のルートの下にある Markdown(`.md`)だけを返す。ルートの外を指すパス、絶対パス、隠しファイルは、拒否する。この規則は、渡されたパスの文字列だけでなく、シンボリックリンクを辿り着いた先にも当てる。リンクの先がルートの外にあるときも、ルートの中の隠しファイルや `.md` でないファイルであるときも、拒否する。
 - 1 回の呼び出しで、正しい読み方の入口を返す。引数なしで呼ぶと、人格の索引(`core/MEMORY.md`)と、配線していない場所の「家」の索引(`home/MEMORY.md`)が返る。
 - 返すファイルごとに、そこから辿れる記憶を、AgentMemory のルートからのパスに直して添える。索引の中のリンクは、そのファイルのあるフォルダからの相対パス(`../core/MEMORY.md` など)や wikilink(`[[values]]`)で書かれている。呼び出し側は、添えられたパスをそのまま次の呼び出しに渡せばよい。
+- 書き込みは、次の 4 つの規則を通ったものだけを行う(「書き込みの規則」を参照)。層のゲート、スキーマの検査、黙って上書きしないこと、索引の整合である。
+- 書き込みも、AgentMemory のルートの下の Markdown だけを対象にする。フォルダがルートの外や隠しフォルダを指すシンボリックリンクであるときは、その下に新しいファイルを作らない。フォルダは作らない。
 
 claudia-memory は、次のことを保証しない。
 
 - 会話の最初に呼ばれること。MCP サーバーは、クライアントのモデルがツールを呼ばないかぎり何もできない。合図はクライアント側の指示文に置く(「クライアントの設定」を参照)。
-- 記憶の中身が正しいこと。claudia-memory が検査するのは、パスの形だけである。
+- 記憶の中身が正しいこと。claudia-memory が検査するのは、パスと frontmatter の形だけである。
+- git のコミット。claudia-memory はファイルを書くだけである。
+- 索引の作り直し。記憶を足したときに、枝の索引の受信箱に 1 行足すだけである。枝への振り分けは、索引を作るスクリプト(`build_memory_index.py`)が行う。
+- 記憶の削除。削除のツールは無い。
 
 ## ツール
 
@@ -42,6 +47,69 @@ claudia-memory は、次のことを保証しない。
 読めなかったときは、JSON-RPC のエラーではなく、`isError: true` を付けたテキストで理由を返す。モデルが理由を読んで、パスを直せるようにするためである。
 
 ツールの名前に `claudia_memory` を入れてあるのは、名前だけで役割が分かるようにするためである。Claude デスクトップ版(2026-11 時点)は、ローカルの MCP サーバーのツールを遅延ロードする。会話の最初からモデルに見えているのはツールの名前だけで、説明とスキーマは、モデルが検索して読み込むまで見えない。
+
+### 書き込みのツール
+
+書き込みのツールは次の 3 つである。
+
+| ツール名 | 引数 | 返すもの |
+|---|---|---|
+| `claudia_memory_remember` | `name`、`description`、`type`、`kind`、`subject`、`scope`、`authority`、`body`。省ける引数は `branch`(省くと `home`)と `status`(省くと `tentative`) | 書いたファイルのパスと `version` |
+| `claudia_memory_revise` | `path` と、直前に読んだ `version`。変えたい項目だけを `body`・`description`・`kind`・`subject`・`scope`・`authority`・`status` で渡す | 直したファイルのパスと、新しい `version` |
+| `claudia_memory_propose_core_change` | `target`(`core/` の下のファイル名から `.md` を除いたもの)、`change`(変えたい内容)、`reason`(理由) | 置いた起案のパスと `version` |
+
+`claudia_memory_remember` が書くファイルは `<branch>/<name>.md` で、frontmatter は次の形である。軸は最上位に書く。`modified` は、サーバーが端末のタイムゾーンでの今日の日付を付ける。
+
+```yaml
+---
+name: cafe-wifi-is-slow
+description: "駅前のカフェの wifi は遅いので、テザリングを使う"
+type: agent-memory
+kind: fact
+subject: tool
+scope: global
+authority: observed
+status: tentative
+modified: 2026-12-08
+metadata:
+  type: reference
+---
+```
+
+`claudia_memory_propose_core_change` は、`core/` に書かない。`workbench/obsidian/` に、`YYYYMMDD-core-proposal-<target>.md` という名前のファイルを 1 つ作る。同じ日に同じ対象への起案が既にあれば、名前の末尾に `-2` から `-9` の番号を付ける。
+
+### 書き込みの規則
+
+サーバーは、書き込みを次の 4 つの規則で検査し、通らないものを理由を添えて拒否する。拒否したときは、ファイルを 1 つも変えない。
+
+| 規則 | 守ること | 拒否する書き込み |
+|---|---|---|
+| 層のゲート | 書ける場所を、層ごとに決める | `core/`(人格の憲法)への書き込み。`episodes/`(私記)の既存のファイルの書き換え。索引(`MEMORY.md`・`INDEX.md`・`index/` の下)の書き換え |
+| スキーマの検査 | サーバーが新しく書く frontmatter を、決まった形にする | 軸の値が決まった値でない記憶。`name` が英小文字・数字・ハイフン以外を含む記憶。`description` が複数行か、`"` か `\` を含むか、600 バイトを超える記憶 |
+| 黙って上書きしない | 呼び出し側が読んだ版を直すときだけ通す | 渡された `version` が、いまのファイルの `version` と違う `claudia_memory_revise`。同じパスのファイルが既にある `claudia_memory_remember` |
+| 索引の整合 | 足した記憶を、索引から辿れるようにする | 枝に `MEMORY.md` が無いか、`MEMORY.md` に「受信箱」の見出しが無い `claudia_memory_remember` |
+
+軸が取れる値は次のとおりである。値はコードに書いてある(`src/write.rs`)。
+
+| 軸 | 値 |
+|---|---|
+| `kind` | `disposition`・`preference`・`fact`・`decision`・`procedure`・`goal`・`state`・`episode` |
+| `subject` | `agent`・`user`・`project`・`tool` |
+| `scope` | `global`・`project` |
+| `authority` | `user-explicit`・`repository`・`observed`・`inferred` |
+| `status` | `tentative`・`active`・`stale`・`superseded` |
+| `type` | `user`・`feedback`・`project`・`reference`(`metadata.type` に書く。索引を作るスクリプトが、記憶を振り分けるのに使う) |
+
+`claudia_memory_revise` は、変える箇所だけを検査する。既存の記憶には、軸を `metadata:` の下に書いたものや、軸が無いもの、`name` とファイル名が一致しないものがある。サーバーは、これらを拒否しない。
+
+- 本文だけを直すときは、frontmatter の行を 1 文字も変えずに保ち、`modified` だけを更新する。
+- 軸を変えるときは、その軸の行が既にある場所(最上位か `metadata:` の下)で値を置き換える。行が無ければ、最上位に足す。
+- frontmatter が無い記憶は、本文だけを直せる。`modified` は付かない。
+- `name` は変えられない。ほかの記憶からの wikilink(`[[name]]`)が、`name` で解決されるためである。
+
+`version` が違って拒否したときは、いまの中身を、`claudia_memory_recall` と同じ形で付けて返す。呼び出し側は、読み直さずに直し直せる。
+
+`claudia_memory_remember` は、記憶のファイルを書いた後で索引を書けなかったときに、書いた記憶のファイルを消す。足す前の状態に戻すためである。
 
 ## 起動のしかた
 
@@ -95,19 +163,12 @@ claudia-memory は、標準入力から 1 行に 1 つの JSON-RPC メッセー�
 
 | ファイル | 役目 |
 |---|---|
-| `src/store.rs` | 保存先。パスの検査(`RelPath`)と、手元のフォルダを読む `FsStore`。保存先は `Store` トレイトの後ろにある |
+| `src/store.rs` | 保存先。パスの検査(`RelPath`)と、手元のフォルダを読み書きする `FsStore`。保存先は `Store` トレイトの後ろにある |
 | `src/recall.rs` | 読み出し。本文・版の印・辿れる記憶の一覧を作る |
+| `src/frontmatter.rs` | frontmatter の最小の読み書き。索引を作るスクリプトと同じ読み方で、触らない行をそのまま書き戻す |
+| `src/write.rs` | 書き込み。記憶を足す・直す・起案を置く、の 3 つと、4 つの規則を持つ。時刻を知らない(今日の日付は引数で受け取る) |
 | `src/mcp.rs` | MCP の口。JSON-RPC の 1 メッセージを受けて、返事を作る。運び方を知らない |
-| `src/main.rs` | 標準入出力の口。引数を読み、1 行ずつ `mcp` に渡す |
-
-## これから足すもの
-
-書き込みのツールは、次の規則を機械で守る形で足す予定である。
-
-- 人格の憲法(`core/`)には書かせない。変えたいときは、起案を別の場所に置く。
-- 記憶の frontmatter が、決まった形(スキーマ)に合っているかを検査する。
-- 既存の記憶を直すときは、呼び出し側が読んだ `version` と、いまのファイルが一致するときだけ通す。
-- 新しい記憶を足したら、その枝の索引の受信箱に 1 行足す。
+| `src/main.rs` | 標準入出力の口。引数を読み、1 行ずつ `mcp` に渡す。今日の日付を端末の時計から決める |
 
 ## 開発
 
