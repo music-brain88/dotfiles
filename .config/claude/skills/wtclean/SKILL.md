@@ -78,6 +78,7 @@ done
 
 **Constraints:**
 - **MUST**: 未コミット変更がないこと(worktree 内で `git status --short` が空であること)を確認する
+- **MUST**: worktree のルートに `HANDOFF.md` が無いことを、ファイルの有無で直接確かめる(`test -e <worktree のパス>/HANDOFF.md` が偽であること)。`HANDOFF.md` はグローバルの ignore(`~/.config/git/ignore`)で除外されるので、上の `git status --short` には出ない。在れば、その worktree をスキップし、「引き継ぎ文書の `HANDOFF.md` が残っている(作業記憶へのアーカイブと削除が済んでいない)」を理由として報告リストに回す。
 - **MUST**: エージェントが稼働中でないこと(`herdr agent list` で、その workspace のエージェントが `working` / `blocked` 状態でないこと)を確認する
 - **MUST**: open PR が紐づいていないこと(`gh pr list --state open --head <branch>` が空であること)を確認する
 - **SHOULD**: 同一リポジトリに他の司令塔 pane(`commander-<repo名>*` の別名義)が存在するか `herdr agent list` で確認し、存在する場合は「並行 /wtclean のレースがありうる」旨を dry-run の提示に含める
