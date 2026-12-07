@@ -44,11 +44,17 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 1. `gh pr view <n> --json mergeStateStatus,mergeable,isDraft,headRefOid` で状態を取る。
 2. `mergeStateStatus` が `CLEAN` でないときは、理由ごとに分けて扱う。
    - `BEHIND` のときは、対象リストにある PR に `gh pr update-branch <n>` を実行する。
-   - `BLOCKED` のときは、未解決の review thread を GraphQL で数える。
-   - `UNKNOWN` のときは、数秒おいて取り直す。
+   - `BLOCKED` のときは、未解決の review thread を GraphQL で数える。`BLOCKED` は単体では判別不能な複合ステータスなので、CI実行中と conversation 未解決を区別するために数える(詳細: `~/.claude/skills/wt/references/troubleshooting.md` の「BLOCKED は複合ステータス」)。
+   - `UNKNOWN` のときは、数秒おいて取り直す。`UNKNOWN` は base 更新の直後に GitHub が非同期で再計算している間の値である。1本マージした直後に残りの PR の `mergeStateStatus` を取ると、GitHub が再計算を終えるまで `UNKNOWN` が返ることがある(2026-10-04〜05 に 2 回確認。数秒後に取り直すと `BEHIND` になった)。`UNKNOWN` の間は値を判定に使わず、数秒おいて取り直す。取り直しは、`UNKNOWN` でなくなるまで数回に限って繰り返す(観測した 2 回はどちらも数秒で解けた。上限は確かめていない)。`UNKNOWN` を `BEHIND` でも `CLEAN` でもない値として素通りさせると、追随が 1 手遅れる。
+   - `DIRTY` のときは、コンフリクトありとして関所を通さず、司令塔に返す。
 3. 未解決の review thread を `gh api graphql` で数える。問い合わせは `reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }` を使う。`hasNextPage` が true のときは、続きのページを辿らずに「未解決の数は未確認」として関所を通さず、司令塔に返す。
 4. `gh pr view <n> --json statusCheckRollup` で check の結果を読む。
 5. 最新のレビューの本文に「No open issues」の行があるかを確かめる。
+
+マージ可能なのは以下の3条件が揃った(AND)ときだけ:
+- required checks がすべて通過している
+- base ブランチに追随できている(BEHIND でない)
+- conversation がすべて解決している(未解決の review thread がない)
 
 返す値は PR ごとの番号、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、「No open issues」の行の有無である。
 
@@ -56,12 +62,12 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 
 入力は対象の PR の一覧と、「決定者の OK を取った」という司令塔の明示である。どちらか一方でも欠けていたら、あなたはマージせずに司令塔に返す。
 
-1. 定型 2 の関所を直前に取り直す。
+1. 定型 2 の関所を直前に取り直す。マージ実行の直前に `mergeStateStatus` を再取得し、`CLEAN` であることを確かめてから `gh pr merge` を実行する。判定時点の `CLEAN` を使い回さない(CLEAN 確認とマージ実行の間に Copilot レビューが割り込む TOCTOU がある — #542、#388。詳細: `~/.claude/skills/wt/references/troubleshooting.md` の「push 直後の CLEAN は仮 CLEAN」)。
 2. 通った PR にだけ `gh pr merge <n> --squash --match-head-commit <関所で取った headRefOid>` を実行する。head の不一致で拒否されたら、マージせず、関所を取り直さずに司令塔に返す。
 3. `gh pr view <n> --json state` を `timeout` 付きの until ループで読み、`MERGED` になるまで待つ。
 4. 関所を通らなかった PR は、理由を添えて司令塔に返す。
 
-対象が複数の PR のときは、1 本ずつキューに入れ、`MERGED` を確かめてから次の PR の関所(定型 2)を取り直す。
+対象が複数の PR のときは、1 本ずつキューに入れ、`MERGED` を確かめてから次の PR の関所(定型 2)を取り直す。複数 PR を直列にマージする場合、1本マージするたびに残りの PR が base 更新で BEHIND に戻る玉突きを前提にループを設計する(全PRを一度に判定してから順にマージ、ではなく「1本マージ→残りのステータスを再取得→次を判定」を繰り返す)。
 
 返す値は PR の番号、状態、マージの sha(`gh pr view <n> --json mergeCommit`)、時刻である。
 
@@ -109,6 +115,8 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 - あなたは `git push`、`git reset --hard`、`git clean`、`git rebase`、`rm -rf` を実行しない。
 - あなたは一覧の外の worktree に `herdr worktree remove` を実行しない。
 - あなたは `git branch -D` を使わない。
+- あなたは `mergeStateStatus` が `CLEAN` になる前にマージを実行しない。
+- あなたはマージ時に `--delete-branch` を付けない。worktree が生存中はローカルブランチ削除が必ず失敗して紛らわしいため、ブランチ削除(リモート含む)は `/wtclean` の領分とする。
 - あなたは `aws` で書き込む操作を実行しない。
 - あなたは `gh pr ready` が止められたときに再試行しない。
 
@@ -132,6 +140,9 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 
 - Copilot のレビューは、thread を付けずに概要の本文だけに指摘を書くことがある。thread の数がゼロでも合格とせず、最新のレビューの本文に「No open issues」の行があることを合格の条件にする。
 - Copilot の自動レビューは push から着くまで 1〜2 分かかる。最後の push から 2 分以上あけてから関所を取り直す。
+- push(`gh pr update-branch` を含む)から間もない `CLEAN` は、Copilot 自動レビュー未着弾の暫定値(仮 CLEAN)とみなす。Copilot の自動レビューは push から着弾まで1〜2分かかるため、最新 push から少なくとも2分待ってから reviewThreads の未解決数(定型 2 の GraphQL)を最終チェックする。15秒待ちでは着弾が間に合わず防げなかった実例がある(#388)。
+- 着弾の手がかりとして `gh pr view <n> --json headRefOid,reviews --jq '{head: .headRefOid, reviewed: [.reviews[] | select(.author.login == "copilot-pull-request-reviewer") | .commit.oid]}'` で Copilot レビューが最新コミットに付いたかを見てよい。ただし Copilot は push ごとに必ず再レビューするとは限らないため、「最新コミットへのレビュー着弾」をマージの必須条件にはしない(来ないレビューを待ち続けることになる)。
+- マージが「base branch policy prohibits the merge」で拒否されたら、`CLEAN` 表示を信用せず reviewThreads を再取得する(この拒否は conversation 割り込みのシグナル)。未解決 thread があれば、マージせずに司令塔に返す。
 - `gh pr view --json statusCheckRollup` の `conclusion` は、実行中の check では空文字 `""` になる(null にはならない)。失敗を数えるときは `.status == "COMPLETED"` で絞ってから `conclusion` を見る。
 - main がマージキュー運用のリポジトリでは、`gh pr merge` はキューに入れる命令として働く。「merge strategy for main is set by the merge queue」の警告は正常である。同じファイルの同じ場所を触る PR を続けてキューに入れると、先に入った PR によって後の PR が CONFLICTING になり、キューから外れる。そのため PR は 1 本ずつキューに入れる。
 - GitHub が 502 を返したときの再試行は、PR が mergeable でなくなっていると auto-merge を黙って有効にする。再試行の前に `gh pr view <n> --json mergeable,mergeStateStatus` を取り直す。timeline に `auto_merge_enabled` が出ていたら、`gh pr merge <n> --disable-auto` で戻す。
