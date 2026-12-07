@@ -5,14 +5,16 @@ description: |
   ユーザーが「セッションをまとめて」「記録して」「/session-log」と言ったときに使う。
   また、設計判断・アーキテクチャ決定・重要な学びが生まれたセッションの区切り(タスク完了時・終了間際)には、こちらから記録を提案してよい。
   生ログの全転写ではなく、対話で生まれた判断・設計・学びの厳選記録。
-allowed-tools: Bash(python3 -I ~/.claude/scripts/build_memory_index.py*)
+allowed-tools:
+  - Bash(python3 -I ~/.claude/scripts/build_memory_index.py*)
+  - Bash(python3 -I ~/.claude/scripts/suggest_distill.py*)
 ---
 
 # セッションログを ResearchNotes へ昇格
 
 エージェントセッションでの意思決定・洞察・成果物を Obsidian の ResearchNotes に昇格させる。
 生ログの全転写ではなく、対話で生まれた判断・設計・学びを厳選して記録する層(層1)を担う。
-層2(Permanent Notes への蒸留)はユーザー自身が週次レビューで行うため、このスキルは踏み込まない。
+層2(ResearchNotes / LiteratureNotes から Permanent Notes への蒸留)は `/distill` が担い、`/digest` が週次のダイジェストで蒸留キューを押し出す。このスキルは層2に踏み込まず、手順 8 で `/distill` を提案するところまでを行う。
 ResearchNotes は Zenn 下書きの供給源でもある。週次レビューで「外に出せる知見」を1本選ぶ。
 
 ## 起動方法
@@ -173,7 +175,13 @@ dotfiles リポジトリの中では `mise run memory:index` と同じ処理に�
 
 索引を更新したら、エージェントは今日書いたノートと話題の重なる未蒸留のセッションノートを列挙し、`/distill` で蒸留するかをユーザーに提案する。未蒸留のノートは、セッションノートの月別索引 `/home/archie/Documents/Obsidian/AgentMemory/sessions/YYYY-MM.md` で、行末に ` · ⏳` が付いている行である。⏳ は、そのノートの frontmatter が `triage: candidate` のままで、`distilled_to` が空であることを表す。この手順は、記録を書いた直後で文脈が残っているうちに、蒸留の候補をユーザーに見せるためにある。
 
-エージェントは、今月と前月の月別索引を読み、行末に ` · ⏳` が付いた行を拾う。各行の tags は、行末の ` · ⏳` の手前にあり、その直前の ` · ` の後にカンマ区切りで並んでいる。エージェントは、今日書いたノートの frontmatter の `tags` と各行の tags を比べ、1 つ以上が一致した行を候補にする。提案は次の形で会話に出す。
+エージェントは、今日書いたノートの frontmatter の `tags` を 1 つずつ `--query` に、今日書いたノートの名前を `--exclude` に渡して、配備済みのスクリプト `~/.claude/scripts/suggest_distill.py` を呼ぶ。スクリプトは、今月と前月の月別索引から行末に ` · ⏳` が付いた行を読み、タイトルか tags の文字列のどこかに語が 1 つ以上現れる行を、新しい順に提案の形で出す。古いノートには階層の無いタグ(例: `dotfiles`)が、新しいノートには階層タグ(例: `project/dotfiles`)が付いているので、スクリプトは最後の階層が同じタグも一致とみなす。月のファイルが無い月は飛ばし、候補が無いときは「蒸留の候補: 該当なし」の 1 行を出す。候補の件数に上限を設けないので、エージェントは `--limit` を付けない。
+
+```bash
+python3 -I ~/.claude/scripts/suggest_distill.py --query project/dotfiles --query tech/agent-memory --exclude ClaudeCodeSession-20261207-ExampleTopic
+```
+
+エージェントは、スクリプトの出力をそのまま会話に出し、候補があれば最後に 1 行を添える。提案は次の形になる。
 
 ```markdown
 - ⏳ [[ClaudeCodeSession-20261019-ExampleTopic]](2026-10-19) — 重なり: project/dotfiles, tech/agent-memory
@@ -181,16 +189,17 @@ dotfiles リポジトリの中では `mise run memory:index` と同じ処理に�
 ```
 
 **Constraints:**
-- **MUST**: 候補 1 件を 1 行で書き、`- ⏳ [[ノート名]](日付) — 重なり: <重なった tag>` の形にする。最後に「`/distill <ノート名>` で蒸留する?」の 1 行を添える
+- **MUST**: 候補は `suggest_distill.py` で出す。月別索引を読んで手で候補を選ばない(`/wtclose` の「蒸留を提案する」と一致の条件をそろえるため)
+- **MUST**: 候補 1 件を 1 行で書き、`- ⏳ [[ノート名]](日付) — 重なり: <重なった tag>` の形にする(スクリプトが出す形)。最後に「`/distill <ノート名>` で蒸留する?」の 1 行を添える
 - **MUST**: 候補が無いときは「蒸留の候補: 該当なし」と 1 行書く
-- **MUST**: 今日書いたノート自身は候補から外す。月のファイルが無い月は飛ばす
+- **MUST**: 今日書いたノート自身は `--exclude` で候補から外す
 - **MUST**: 手順 7 で索引の更新が失敗しても、エージェントはこの手順を月別索引にある既存の ⏳ 行で行う
-- **SHOULD**: 古いノートには階層の無いタグ(例: `dotfiles`)が、新しいノートには階層タグ(例: `project/dotfiles`)が付いている。エージェントは、最後の階層が同じタグも一致とみなす
+- **MUST**: スクリプトが終了コード 2 で止まったとき(月別索引の置き場が無い・引数が正しくない)は、提案を飛ばし、stderr の理由を 1 行で完了報告に書く
 - **MUST NOT**: 候補のノートの本文を読んで、要約を提案に添えない。索引はノートへのポインタであって知識の置き場ではなく、LLM が書いた要約を知識として残さないためである
 - **MUST NOT**: 提案したことや断られたことを、ノートの frontmatter・ファイル・索引に記録しない。以前に提案したノートでも、重なれば再び提案する
 - **MUST NOT**: 候補の件数に上限を設けない
 - **MUST NOT**: ユーザーの返事を待たずに `/distill` を呼ばない。蒸留するかどうかはユーザーが決める
-- **MUST**: シェルもファイルの読み取りも使えない環境(Claude Desktop・claude.ai・モバイル)では、この手順を飛ばし、蒸留を提案していないことを完了報告に書く
+- **MUST**: シェルを実行できない環境(Claude Desktop・claude.ai・モバイル)では、この手順を飛ばし、蒸留を提案していないことを完了報告に書く
 
 ### 9. 完了報告
 
