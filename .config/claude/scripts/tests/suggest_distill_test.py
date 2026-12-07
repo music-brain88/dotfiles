@@ -116,9 +116,22 @@ class SuggestDistillTest(unittest.TestCase):
         self.assertEqual(out[0], line("ClaudeCodeSession-20261025-Dot", "2026-10-25", "project/dotfiles"))
         self.assertIn(line("ClaudeCodeSession-20261003-Nix", "2026-10-03", "project/dotfiles", "tech/nix"), out)
 
-    def test_tag_does_not_match_a_part_of_a_level(self):
+    def test_word_inside_a_tag_matches(self):
+        # The whole text after " — " is searched, tags included / 「 — 」の後ろ全体を探すので tags の一部にも当たる
         self.write_month("2026-10", OCTOBER)
-        self.assertEqual(self.suggest("--month", "2026-10", "--query", "tech"), [NONE_LINE])
+        self.assertEqual(
+            self.suggest("--month", "2026-10", "--query", "tech"),
+            [
+                line("ClaudeCodeSession-20261019-Herdr", "2026-10-19", "tech"),
+                line("ClaudeCodeSession-20261003-Nix", "2026-10-03", "tech"),
+            ],
+        )
+
+    def test_title_with_middle_dot_and_no_tags_is_not_cut_short(self):
+        # "flakes" after " · " reads like a tag, yet the title keeps it / 「 · 」の後ろの「flakes」もタイトルとして当たる
+        self.write_month("2026-10", "- 2026-10-28 [[ClaudeCodeSession-20261028-Flakes]] — Nix · flakes · ⏳\n")
+        out = self.suggest("--month", "2026-10", "--query", "flake")
+        self.assertEqual(out, [line("ClaudeCodeSession-20261028-Flakes", "2026-10-28", "flake")])
 
     def test_overlap_lists_each_word_once_in_query_order(self):
         self.write_month("2026-10", OCTOBER)

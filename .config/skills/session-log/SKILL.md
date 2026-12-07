@@ -175,7 +175,7 @@ dotfiles リポジトリの中では `mise run memory:index` と同じ処理に�
 
 索引を更新したら、エージェントは今日書いたノートと話題の重なる未蒸留のセッションノートを列挙し、`/distill` で蒸留するかをユーザーに提案する。未蒸留のノートは、セッションノートの月別索引 `/home/archie/Documents/Obsidian/AgentMemory/sessions/YYYY-MM.md` で、行末に ` · ⏳` が付いている行である。⏳ は、そのノートの frontmatter が `triage: candidate` のままで、`distilled_to` が空であることを表す。この手順は、記録を書いた直後で文脈が残っているうちに、蒸留の候補をユーザーに見せるためにある。
 
-エージェントは、今日書いたノートの frontmatter の `tags` を 1 つずつ `--query` に、今日書いたノートの名前を `--exclude` に渡して、配備済みのスクリプト `~/.claude/scripts/suggest_distill.py` を呼ぶ。スクリプトは、今月と前月の月別索引から行末に ` · ⏳` が付いた行を読み、タイトルか tags に語が 1 つ以上現れる行を、新しい順に提案の形で出す。古いノートには階層の無いタグ(例: `dotfiles`)が、新しいノートには階層タグ(例: `project/dotfiles`)が付いているので、スクリプトは最後の階層が同じタグも一致とみなす。月のファイルが無い月は飛ばし、候補が無いときは「蒸留の候補: 該当なし」の 1 行を出す。候補の件数に上限を設けないので、エージェントは `--limit` を付けない。
+エージェントは、今日書いたノートの frontmatter の `tags` を 1 つずつ `--query` に、今日書いたノートの名前を `--exclude` に渡して、配備済みのスクリプト `~/.claude/scripts/suggest_distill.py` を呼ぶ。スクリプトは、今月と前月の月別索引から行末に ` · ⏳` が付いた行を読み、タイトルか tags の文字列のどこかに語が 1 つ以上現れる行を、新しい順に提案の形で出す。古いノートには階層の無いタグ(例: `dotfiles`)が、新しいノートには階層タグ(例: `project/dotfiles`)が付いているので、スクリプトは最後の階層が同じタグも一致とみなす。月のファイルが無い月は飛ばし、候補が無いときは「蒸留の候補: 該当なし」の 1 行を出す。候補の件数に上限を設けないので、エージェントは `--limit` を付けない。
 
 ```bash
 python3 -I ~/.claude/scripts/suggest_distill.py --query project/dotfiles --query tech/agent-memory --exclude ClaudeCodeSession-20261207-ExampleTopic

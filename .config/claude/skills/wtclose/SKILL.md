@@ -103,7 +103,7 @@ dotfiles リポジトリの中では `mise run memory:index` と同じ処理に�
 
 索引を作り直したら、司令塔はこのセッションの話題と重なる未蒸留のセッションノートを列挙し、`/distill` で蒸留するかをユーザーに提案する。未蒸留のノートは、セッションノートの月別索引 `~/Documents/Obsidian/AgentMemory/sessions/YYYY-MM.md` で、行末に ` · ⏳` が付いている行である。⏳ は、そのノートの frontmatter が `triage: candidate` のままで、`distilled_to` が空であることを表す。
 
-司令塔は、状態ファイルに書いた今の状態から語(リポジトリ名・Issue 番号・ツール名・話題の語)を拾い、1 語を 1 つの `--query` にして、配備済みのスクリプト `~/.claude/scripts/suggest_distill.py` を呼ぶ。スクリプトは、今月と前月の月別索引から行末に ` · ⏳` が付いた行を読み、タイトルか tags に語が 1 つ以上現れる行を、新しい順に提案の形で出す。tags は最後の階層が同じなら一致とみなす(`dotfiles` と `project/dotfiles` は一致する)。候補が無いときは「蒸留の候補: 該当なし」の 1 行を出す。
+司令塔は、状態ファイルに書いた今の状態から語(リポジトリ名・Issue 番号・ツール名・話題の語)を拾い、1 語を 1 つの `--query` にして、配備済みのスクリプト `~/.claude/scripts/suggest_distill.py` を呼ぶ。スクリプトは、今月と前月の月別索引から行末に ` · ⏳` が付いた行を読み、タイトルか tags の文字列のどこかに語が 1 つ以上現れる行を、新しい順に提案の形で出す。tags は最後の階層が同じなら一致とみなす(`dotfiles` と `project/dotfiles` は一致する)。候補が無いときは「蒸留の候補: 該当なし」の 1 行を出す。
 
 ```bash
 python3 -I ~/.claude/scripts/suggest_distill.py --query dotfiles --query '#729'

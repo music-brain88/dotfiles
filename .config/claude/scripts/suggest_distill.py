@@ -12,9 +12,12 @@ notes whose title or tags contain at least one --query word, newest first:
 
   - ⏳ [[ClaudeCodeSession-20261019-ExampleTopic]](2026-10-19) — 重なり: dotfiles, #729
 
-A word matches the title when it appears in it (case-insensitive). A word matches a
-tag when the last level of both is the same (case-insensitive), so "dotfiles" and
-"project/dotfiles" match each other: older notes carry tags without levels.
+A word matches when it appears anywhere in the text after " — ", which holds both the
+title and the tags (case-insensitive). The line has no marker between the title and
+the tags, so the script does not try to tell them apart for this: a title holding
+" · " is never cut short. A word also matches a tag when the last level of both is
+the same (case-insensitive), so "dotfiles" and "project/dotfiles" match each other:
+older notes carry tags without levels.
 When nothing matches, the script prints "蒸留の候補: 該当なし".
 /wtclose and /session-log call this script to suggest /distill. It only reads the
 month indexes and never opens the notes themselves.
@@ -22,8 +25,10 @@ month indexes and never opens the notes themselves.
 build_memory_index.py が書く月別索引 sessions/YYYY-MM.md は、セッションノート 1 本を 1 行に載せる。
 行末が「 · ⏳」の行は未蒸留(triage: candidate のまま distilled_to が空)のノートである。
 このスクリプトは、指定した月の ⏳ の行を読み、--query の語がタイトルか tags に 1 つ以上
-含まれるノートを、新しい順に上の形で出す。タイトルは語を含めば一致とする(大文字小文字は
-区別しない)。tags は最後の階層どうしが同じなら一致とする。古いノートには階層の無いタグが
+含まれるノートを、新しい順に上の形で出す。「 — 」の後ろの文字列(タイトルと tags)の
+どこかに語が現れれば一致とする(大文字小文字は区別しない)。行にはタイトルと tags の境目の
+印が無いので、この一致では両者を分けない。そのため「 · 」を含むタイトルも切り詰めずに探す。
+加えて、tags は最後の階層どうしが同じなら一致とする。古いノートには階層の無いタグが
 付いているので、「dotfiles」と「project/dotfiles」は一致する。候補が無いときは
 「蒸留の候補: 該当なし」と出す。/wtclose と /session-log が /distill を提案するために呼ぶ。
 読むのは月別索引だけで、ノートの本文は開かない。
@@ -85,40 +90,47 @@ def note_name(value):
     return name
 
 
-def split_title_tags(rest):
-    """Split "<title> · <tags>"; the part after the last " · " is tags only when it reads as a tag list.
-    「<タイトル> · <tags>」を分ける。最後の「 · 」の後ろがタグの並びに読めるときだけ tags とみなす。
+def trailing_tags(text):
+    """Tags after the last " · " of "<title> · <tags>", when that part reads as a tag list.
+    The line has no marker between the title and the tags, so a title holding " · " can
+    be misread here; overlaps() therefore searches the whole text and uses these tags
+    only for the last-level rule.
+    「<タイトル> · <tags>」の最後の「 · 」の後ろがタグの並びに読めるとき、その tags を返す。
+    行にはタイトルと tags の境目の印が無く、「 · 」を含むタイトルはここで読み違えうる。
+    そのため overlaps() は文字列の全体を探し、この tags は最後の階層の決まりにだけ使う。
     """
-    if SEPARATOR in rest:
-        title, tail = rest.rsplit(SEPARATOR, 1)
-        tags = tail.split(", ")
+    if SEPARATOR in text:
+        tags = text.rsplit(SEPARATOR, 1)[1].split(", ")
         if all(tag and not any(ch.isspace() for ch in tag) for tag in tags):
-            return title, tags
-    return rest, []
+            return tags
+    return []
 
 
 def parse_pending(line):
-    """Return (date, note, title, tags) for a line with ⏳, else None / ⏳ の行なら組を返す"""
+    """Return (date, note, text, tags) for a line with ⏳, else None; text is everything after " — ".
+    ⏳ の行なら組を返す。text は「 — 」の後ろの全体(タイトルと tags)。
+    """
     line = line.rstrip()
     if not line.endswith(PENDING_SUFFIX):
         return None
     match = ENTRY.match(line[: -len(PENDING_SUFFIX)])
     if not match:
         return None
-    date, note, rest = match.groups()
-    title, tags = split_title_tags(rest)
-    return date, note, title, tags
+    date, note, text = match.groups()
+    return date, note, text, trailing_tags(text)
 
 
 def last_level(word):
     return word.rstrip("/").rsplit("/", 1)[-1].casefold()
 
 
-def overlaps(queries, title, tags):
-    """Query words found in the title or matching a tag, in query order / タイトルか tags に当たった語"""
-    folded_title = title.casefold()
+def overlaps(queries, text, tags):
+    """Query words found anywhere in the title and tags, or matching the last level of a tag,
+    in query order / タイトルと tags の文字列のどこかに現れるか、tag と最後の階層が同じ語
+    """
+    folded_text = text.casefold()
     tag_levels = {last_level(tag) for tag in tags}
-    return [word for word in queries if word.casefold() in folded_title or last_level(word) in tag_levels]
+    return [word for word in queries if word.casefold() in folded_text or last_level(word) in tag_levels]
 
 
 def read_month(path):
@@ -139,10 +151,10 @@ def candidates(sessions_dir, months, queries, excluded):
             entry = parse_pending(line)
             if entry is None:
                 continue
-            date, note, title, tags = entry
+            date, note, text, tags = entry
             if note in excluded or note in found:
                 continue
-            words = overlaps(queries, title, tags)
+            words = overlaps(queries, text, tags)
             if words:
                 found[note] = (date, note, words)
     return sorted(found.values(), key=lambda item: (item[0], item[1]), reverse=True)
