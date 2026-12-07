@@ -499,6 +499,45 @@ check "previous commit, CI_WAIT_HEAD, then a new push: reports both moves" \
 check "previous commit, CI_WAIT_HEAD, then a new push: the last move is from CI_WAIT_HEAD" \
   [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
 
+# 14h. Without CI_WAIT_HEAD, the checks of the base commit cannot be read at
+#      the first poll, and the head moves at the next one. The move is still
+#      reported from the base commit, and the counts are all 0 (review of
+#      #935).
+#      CI_WAIT_HEAD が無く、最初の回で基準のコミットの check を読めず、次の回
+#      で head が動く。移動は基準のコミットからとして示し、数はすべて 0 にする
+#      (#935 のレビュー)。
+new_case
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull
+echo '!err gh: Server Error (HTTP 502)' | put check-runs.1
+check_runs "Detect Changes|completed|failure|1" | put check-runs
+run_wait "base checks unread, then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=0 head=bbbbbbb" 7
+check "base checks unread, then a new push: reports the move from the base commit" \
+  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+check "base checks unread, then a new push: no failed line" absent '^failed:' "$root/stdout"
+check "base checks unread, then a new push: does not read the new commit's checks" \
+  absent "commits/$sha_b/" "$FAKE_DIR/calls"
+
+# 14i. With CI_WAIT_HEAD, the PR shows the previous commit, then CI_WAIT_HEAD,
+#      whose checks cannot be read, then another commit. The move is reported
+#      from CI_WAIT_HEAD, not from the previous commit (review of #935).
+#      CI_WAIT_HEAD があり、PR が前のコミット、CI_WAIT_HEAD(その check を読め
+#      ない)、別のコミットの順に返す。移動元は前のコミットでなく CI_WAIT_HEAD
+#      で示す(#935 のレビュー)。
+new_case
+export CI_WAIT_HEAD="$sha_b"
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull.2
+pull "$sha_c" | put pull
+echo '!err gh: Server Error (HTTP 502)' | put check-runs.1
+run_wait "CI_WAIT_HEAD checks unread, then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=0 head=ccccccc" 7
+check "CI_WAIT_HEAD checks unread, then a new push: reports the move from CI_WAIT_HEAD" \
+  [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
+check "CI_WAIT_HEAD checks unread, then a new push: one move line" \
+  [ "$(grep -c '^head moved: ' "$root/stdout")" = 1 ]
+
 # 15. Bad arguments and settings end with exit 2, no stdout and no gh call.
 #     引数と設定の誤りは、stdout を出さず gh も呼ばずに終了コード 2 で終わる。
 bad_run() {

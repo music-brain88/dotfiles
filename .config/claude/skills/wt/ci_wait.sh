@@ -137,15 +137,19 @@
 #   that succeeded. On head_changed, head= is the PR's new latest commit, the
 #   "head moved:" line just before the result names the base commit and the
 #   new one, and the counts and the failed line are those of the last poll on
-#   the base commit; the new commit's checks are not read. Each API error is
-#   reported on stderr in one line.
+#   the base commit that succeeded; the new commit's checks are not read. When
+#   no poll on the base commit succeeded (its checks could not be read), the
+#   counts are all 0 and no failed line is written. Each API error is reported
+#   on stderr in one line.
 #   head= は判定したコミットの先頭 7 桁で、古いコミットを判定したときに読み手が
 #   気づけるように出す(問い合わせが 1 度も成功しなければ "unknown")。
 #   api_error と timeout の数と head は、最後に成功した問い合わせのもの。
 #   head_changed のときの head= は PR の新しい最新のコミットで、結果の行の前の
 #   "head moved:" の行が基準のコミットと新しいコミットを示す。数と failed: の行
-#   は基準のコミットへの最後の問い合わせのもので、新しいコミットの check は
-#   読まない。API の誤りは 1 回ごとに stderr に 1 行書く。
+#   は基準のコミットへの最後に成功した問い合わせのもので、新しいコミットの
+#   check は読まない。基準のコミットへの問い合わせが 1 度も成功していない(その
+#   check を読めなかった)ときは、数はすべて 0 で、failed: の行は出さない。
+#   API の誤りは 1 回ごとに stderr に 1 行書く。
 #
 # Exit codes / 終了コード:
 #   | code | result       | meaning / 意味                                          |
@@ -399,6 +403,21 @@ while :; do
   if poll; then
     tick
     errors=0
+    # The PR's latest commit left base: stop instead of following it (#924).
+    # The move is reported from base, not from sha: when the checks of base
+    # could not be read, sha is still unknown or the stale commit before it.
+    # The counts are those of the last count, which is on base, or all 0 when
+    # no poll on base succeeded (only the empty stale items were counted).
+    # PR の最新のコミットが base から動いたら、追従せずに止まる(#924)。
+    # 移動元は sha でなく base で示す。base の check を読めなかった回の後は、
+    # sha が unknown か、その前の stale のコミットのままだからである。数は最後
+    # の count のもので、base への問い合わせが 1 度も成功していなければ 0 に
+    # なる(それまでに数えたのは stale の空の items だけ)。
+    if [ "$moved" = 1 ]; then
+      echo "head moved: ${base:0:7} -> ${head:0:7}"
+      sha=$head
+      finish head_changed 6
+    fi
     if [ "$head" != "$sha" ]; then
       if [ "$sha" != unknown ]; then
         echo "head moved: ${sha:0:7} -> ${head:0:7}"
@@ -407,9 +426,6 @@ while :; do
       fi
       sha=$head
     fi
-    # The PR's latest commit left base: stop instead of following it (#924).
-    # PR の最新のコミットが base から動いたら、追従せずに止まる(#924)。
-    [ "$moved" = 0 ] || finish head_changed 6
     count
     empty=0
     if [ $((passed + failed + pending)) -eq 0 ]; then
