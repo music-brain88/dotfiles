@@ -136,6 +136,23 @@ dotfiles/
 | `claude/agents/` | Claude Code のユーザー階層のサブエージェント。`.claude` 全体の recursive マウントで `~/.claude/agents/` に配布される。`secretary.md` は /wt の司令塔の手足の仕事を引き受ける秘書エージェントで、司令塔が `subagent_type: secretary` で呼ぶ(Issue #784) |
 | `copilot/` | GitHub Copilot CLI 設定。実体は `~/.copilot/`(`~/.config/copilot` ではない)。スキルは `skills/` からマウントされる共有分のみで、Copilot 固有のスキルディレクトリは持たない |
 
+各スキルのディレクトリには、本体の `SKILL.md` のほかに、必要な場面でだけ開くファイルの置き場を 2 つ置ける。本体には毎回たどる判断の分岐だけを書き、根拠や異常の対処や雛形はこの 2 つの置き場に分ける。次の表は、2 つの置き場の役割と実例を示す。
+
+| Directory | Role | Example |
+|-----------|------|---------|
+| `<skill>/references/` | 本体から指す参照資料を置く。エージェントは、本体が指す場面でだけ開いて読む | `claude/skills/wt/references/` は、決まりの全文(`constraints.md`)と根拠と採らなかった案(`rationale.md`)と異常の対処(`troubleshooting.md`)と引き継ぎの手順(`handoff.md`)を持つ。`wt` の本体の決まりの末尾にある `[W-nnn]` は、`constraints.md` の同じ番号の全文を指す。`wtload`・`wtclose`・`wtclean`・`formal` も `references/` を持つ |
+| `<skill>/templates/` | スキルの手順の中で書く文書の雛形を置く | `claude/skills/wt/templates/worker-brief.md` は、司令塔が作業者に渡す作業指示書の雛形である |
+
+`skills/` と `claude/skills/` の下の全 `SKILL.md` には、同じ容量の上限が掛かる。上限は 25,000 バイト以下かつ 300 行以下で、目標は 15,000 バイト以下である。どのスキルにも特例は設けず、検問は特例の一覧も除外の引数も持たない。`references/` と `templates/` の下のファイルには上限を掛けない。flake input から張る yomiyasu は `.config/skills/` に無いので、検問の対象に入らない。バイト数は `wc -c` と同じ UTF-8 のバイト数で数え、行数は `wc -l` と同じ改行の数で数える。次の表は、`SKILL.md` の大きさに応じて検問がどう振る舞うかを示す。
+
+| `SKILL.md` の大きさ | 検問の振る舞い |
+|---------------------|----------------|
+| 15,000 バイト以下に収まる | 何も出さずに通す |
+| 15,000 バイトを超えるが、上限の内側に収まる | 標準エラーに警告を出し、終了コード 0 で通す |
+| 25,000 バイトか 300 行のどちらかを超える | パスと行数とバイト数に加えて、バイト数の大きい節(`##` か `###` の単位)の上位 3 件を標準エラーに並べ、終了コード 1 で止める |
+
+検問のスクリプトは `nix/checks/skill_size_check.py` である。手元では `mise run lint:skills` が検問と単体テストを流し、`mise run nix:check` も flake の `checks.skill-size` として同じ検問を流す。CI では、`nix.yml` の `Skill Size Check` ジョブが PR ごとに検問と単体テストを流す。上限の値を決めた理由と採らなかった案は、[explanation/architecture.md の「AI Skills and Agent Layers」](../explanation/architecture.md#-ai-skills-and-agent-layers) に書いてある。
+
 ### Security
 
 | Directory | Description |
@@ -187,6 +204,7 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 | File | Description |
 |------|-------------|
 | `herdr_claude_hook_entries.sh` | herdr の Claude Code 用フックを呼ぶ hooks のエントリを、herdr のインストーラが生成した `settings.json` と `.config/claude/settings.json` とで比べる (`checks.herdr-claude-hook-entries`、Issue #755)。詳細は [nix-modules.md の「Claude Code の pane の復元」](./nix-modules.md#claude-code-の-pane-の復元) |
+| `skill_size_check.py` | `.config/skills/` と `.config/claude/skills/` の下の全 `SKILL.md` を、25,000 バイト・300 行の上限で検問する (`checks.skill-size`、Issue #919)。単体テストは `tests/skill_size_check_test.py` にある。CI では、`check` ジョブとは別の `Skill Size Check` ジョブがこのスクリプトを直接実行する。上限と目標は「AI Assistant Skills」節に書いてある |
 
 ---
 

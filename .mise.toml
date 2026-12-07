@@ -49,6 +49,19 @@ description = "Run shellcheck (locked nixpkgs version) over every tracked *.sh, 
 # The definition lives in flake.nix (apps.shellcheck); CI runs the same app, so version and targets match CI.
 run = "nix run .#shellcheck"
 
+[tasks."lint:skills"]
+description = "Gate every SKILL.md at 25,000 bytes / 300 lines (warn over 15,000 bytes, no exceptions) and run the gate's tests, same as CI"
+# .config/skills/*/SKILL.md と .config/claude/skills/*/SKILL.md の全部を検問する。上限を超えたら大きい節の上位 3 件を標準エラーに並べて終了コード 1。
+# 目標(15,000 バイト)を超えたものは警告だけで通す。references/ と templates/ には上限を掛けない。CI の Skill Size Check ジョブも同じ 2 行を流す (#919)。
+# テストは一時ディレクトリの fixture だけを使い、リポジトリの SKILL.md は読まない。-B で __pycache__ を作らない。
+# Gates every SKILL.md under .config/skills/ and .config/claude/skills/; over the limit lists the three largest sections and exits 1.
+# Over the target only warns; references/ and templates/ carry no limit. The CI Skill Size Check job runs the same two lines.
+# The tests use temporary fixtures only and never read the repository's SKILL.md files. -B keeps the tree clean.
+run = [
+  "python3 -I -B nix/checks/skill_size_check.py",
+  "python3 -I -B -m unittest discover -s nix/checks/tests -p 'skill_size_check_test.py' -v",
+]
+
 # =============================================================================
 # Claude Code Tasks
 # =============================================================================

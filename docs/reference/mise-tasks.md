@@ -44,6 +44,7 @@ CI の `check` ジョブは `nix flake check --no-build` なのでこれらの�
 | Task | Description | Equivalent Command |
 |------|-------------|---------------------|
 | `mise run lint:shellcheck` | 追跡済みの `*.sh` をすべて shellcheck にかける。版は `flake.lock` の nixpkgs が固定する版で、CI の `check` ジョブと同じ版・同じ対象になる | `nix run .#shellcheck` |
+| `mise run lint:skills` | `.config/skills/` と `.config/claude/skills/` の下の全 `SKILL.md` を 25,000 バイト・300 行の上限で検問し、検問の単体テストを流す。15,000 バイトの目標を超えたものは警告だけで通す。CI の `Skill Size Check` ジョブも同じ 2 つのコマンドを流す | `python3 -I -B nix/checks/skill_size_check.py` と `python3 -I -B -m unittest discover -s nix/checks/tests -p 'skill_size_check_test.py' -v` |
 
 shellcheck の定義の正は `flake.nix` の `apps.${system}.shellcheck` である。CI の `check` ジョブも同じ app を呼ぶので、手元で通れば CI でも通る。mise が無い環境では、等価コマンドの `nix run .#shellcheck` を直接実行する。シェルの PATH の `shellcheck` は版が異なりうるので、CI と揃えたいときは使わない（[#665](https://github.com/music-brain88/dotfiles/issues/665)）。
 

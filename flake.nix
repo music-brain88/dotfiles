@@ -339,6 +339,32 @@
           touch "$out"
         '';
 
+        # 全 SKILL.md を 25,000 バイト・300 行の上限で検問し、検問の単体テストも走らせる (Issue #919)。
+        # 目標の 15,000 バイトを超えたものは警告だけで通す。どのスキルにも特例を設けない。
+        # 入力は SKILL.md の置き場と検問のファイルだけに絞るので、ほかのファイルを変えても作り直さない。
+        # CI では、changes ジョブに左右されない Skill Size Check ジョブが同じスクリプトを直接走らせる。
+        # Gate every SKILL.md at 25,000 bytes / 300 lines and run the gate's unit tests (Issue #919).
+        # Over the 15,000-byte target only warns. No skill is exempt.
+        # The inputs are only the skill directories and the gate's files, so other edits do not rebuild it.
+        # In CI the Skill Size Check job, which does not depend on the changes job, runs the same script directly.
+        skill-size = pkgs.runCommand "skill-size"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./.config/skills
+                ./.config/claude/skills
+                ./nix/checks/skill_size_check.py
+                ./nix/checks/tests/skill_size_check_test.py
+              ];
+            };
+          } ''
+          python3 -I -B "$src/nix/checks/skill_size_check.py" --root "$src"
+          python3 -I -B -m unittest discover -s "$src/nix/checks/tests" -p 'skill_size_check_test.py' -v
+          touch "$out"
+        '';
+
         # herdr-ctx をビルドして、package.nix の doCheck = true の cargo test を Nix のサンドボックスの中で走らせる。
         # `packages` だけでは `nix flake check` が評価しかしないので、手元の `mise run nix:check` ではテストが走らない (Issue #807)。
         # tools/ の下に道具を足すときは、同じ形でここにも足す。
