@@ -220,7 +220,9 @@ herdr worktree remove --workspace <worktree-workspace-id>
 - `create` creates a Git worktree and opens it as a workspace. `--path <PATH>` chooses the checkout location and `--label <TEXT>` names the workspace.
 - `open` opens an existing Git worktree, chosen with `--path` or `--branch`.
 - `remove` removes a worktree checkout. Add `--force` only when the user explicitly asks for it.
-- Each subcommand also accepts `--workspace <ID>` and `--cwd <PATH>`. Check `herdr worktree <subcommand> --help` before relying on other options, and read IDs from the JSON response.
+- `list`, `create`, and `open` accept both `--workspace <ID>` and `--cwd <PATH>`.
+- `remove` takes its target only through `--workspace <ID>` (plus `--force` and `--trust-repository`). It has no `--cwd`, so passing `--cwd` to `remove` fails as an unknown option.
+- Check `herdr worktree <subcommand> --help` before relying on other options, and read IDs from the JSON response.
 
 ## Tabs and workspaces
 
