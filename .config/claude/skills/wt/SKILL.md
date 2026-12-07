@@ -12,7 +12,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 - タスク説明(必須): `/wt` に続く自然文
 
 ## Steps
-末尾の `[W-nnn]` は `~/.claude/skills/wt/references/constraints.md` の同じ番号の全文(理由・実測・経緯)を指す。根拠は同じ場所の `rationale.md` に在る。
+末尾の `[W-nnn]` は `~/.claude/skills/wt/references/constraints.md` の同じ番号の全文を指す。根拠は同じ場所の `rationale.md` に在る。
 
 ### 1. リポジトリの確認
 - MUST: `git rev-parse --show-toplevel` でルートを確かめ、git リポジトリでなければ中断して知らせる[W-001][W-002]
@@ -194,7 +194,7 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - SHOULD: 判別はまず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で、`❯` の後が `^[[0m^[[2m` の薄字だけなら placeholder とし、`^[[2m` が見当たらなければ (a)〜(c) に戻る[W-087]
 - MUST: 送信後は `herdr agent get` で `working` を確かめ、`working` にならずテキストが残れば、メニューが無いのを確かめて `herdr pane send-keys <pane-id> Enter` で submit する[W-088]
 - MUST: 追加の作業ラウンドの前に、`herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` の `ctx_tokens` が 300000 未満かを確かめ、以上なら送らず (a) 直接対応か (b) 引き継ぎ(手順8)を選んで報告する[W-089]
-- MUST: `pct` か `ctx_tokens` が null・`note` が付いている・`session_match` が false のどれかか、`herdr-ctx` が無いか対象の worker の行が無ければ、pane のステータスラインの 💭(`herdr agent get` で pane-id を引き `herdr pane read <pane-id> --source visible` の末尾行。トークン数に換算しない)が 30% 未満なら送り、30% 以上か読めなければ (a) か (b) にする[W-090]
+- MUST: `pct` か `ctx_tokens` が null・`note` が付いている・`session_match` が false のどれかか、`herdr-ctx` が無いか対象の worker の行が無ければ、ステータスラインの 💭(`herdr agent get` で pane-id を引き `herdr pane read <pane-id> --source visible` の末尾行。トークン数に換算しない)が 30% 未満なら送り、30% 以上か読めなければ (a) か (b) にする[W-090]
 - MUST: `stale` が true なだけでは値を疑わない[W-091]
 - MAY: `--wait` / `--until <STATUS>` / `--timeout <MS>` で送信と待ちを畳んでよい[W-092]
 
@@ -267,7 +267,9 @@ herdr pane read "$HERDR_PANE_ID" --source visible
 - MUST: 締めるときは `wtclose` を呼ぶ(途中の書き出しは代わりにならない)[W-127]
 
 ## Examples
-`/wt CI のキャッシュを直したい`
+```
+/wt CIのキャッシュが壊れてるのを直したい
+```
 
 ## Troubleshooting
 異常のときは `references/troubleshooting.md` の冒頭の目次から該当の見出しを引いて読む。
