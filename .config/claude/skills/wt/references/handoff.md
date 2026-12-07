@@ -32,7 +32,7 @@ worktree ルートに以下の6点セットで書く:
 
 **Constraints:**
 - **MUST**: 6点とも省略しない((c)(d) は特に後任の手戻りを防ぐ。(d) と (f) を file:line で書く理由は、手順4の「指示書と申し送りを file:line で書く」参照)
-- **MUST**: HANDOFF.md はコミットに含めない(untracked のまま置く。理由は下記「HANDOFF.md のライフサイクル」参照)
+- **MUST**: HANDOFF.md はコミットに含めない(dotfiles を配備した機械では、グローバルの ignore が HANDOFF.md を除外する。仕組みは下記「HANDOFF.md のライフサイクル」参照)。
 
 ## 後任ブリーフ(新 worker へ)
 
@@ -50,7 +50,9 @@ worktree ルートに以下の6点セットで書く:
 
 ## HANDOFF.md のライフサイクル
 
-1. **untracked のまま置く**: `/wtclean` の未コミット変更チェックが、引き継ぎ文書の残る worktree を誤って削除しない安全弁として偶然機能する(`/wtclean` 側の複数 worker 対応は #552 参照)
+HANDOFF.md の扱いは、次の 3 段からなる。
+
+1. **グローバルの ignore で除外する**: dotfiles の `.config/git/ignore` の `/HANDOFF.md` の行が、どのリポジトリでも worktree のルートの HANDOFF.md を除外する。`git add -A` や `git add .` を打っても、HANDOFF.md はコミットに混ざらない。このファイルは `nix/modules/git.nix` が `~/.config/git/ignore` へ配備するので、除外が効くのは `mise run nix:switch` で配備した機械だけである。配備していない機械では、HANDOFF.md は今までどおり untracked に見え、`git add -A` で混ざりうる。除外された HANDOFF.md は `git status --short` に出ないので、`/wtclean` の未コミット変更チェックは、引き継ぎ文書の残る worktree を止めない。代わりに `/wtclean` の手順 4 が、worktree のルートの HANDOFF.md の有無を直接確かめ、在ればその worktree を削除の対象から外す(`/wtclean` 側の複数 worker 対応は #552 参照)。
 2. **削除前に作業記憶へアーカイブする**: `cp` で作業記憶(手順4「作業物の置き場」参照)へ `<YYYYMMDD>-handoff-<branch-slug>.md` としてコピーし、先頭に `kind: handoff` の frontmatter を付ける。HANDOFF.md は `/wtclean` の供養の素材で、供養は別のセッションで行われることがある。セッションが終わると消えるスクラッチパッドに置くと、供養の前に失われうる。削除後は worktree 側に実体が残らないため、アーカイブを削除より先に行う
 3. **PR 作成前に削除する**: アーカイブ済みであることを確認したうえで削除する
 
