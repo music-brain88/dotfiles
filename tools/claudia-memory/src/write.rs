@@ -245,6 +245,11 @@ fn with_inbox_line(index: &str, line: &str) -> Option<String> {
 
 /// 記憶を足す。 / Adds a memory.
 pub fn remember(store: &dyn Store, today: &str, memory: &NewMemory) -> Result<Written, WriteError> {
+  // 索引を読んでから書き戻すまでの間に、別のプロセスが同じ索引に行を足すと、その行が消える。
+  // 読む前から書き終えるまで、保存先を独り占めする。
+  // Another process adding a line between this read of the index and its write-back would lose that line,
+  // so the store is held from before the read until the write is done.
+  let _lock = store.lock()?;
   if !is_slug(memory.branch, true) {
     return Err(WriteError::Input(format!(
       "branch は枝のフォルダ名 1 つで渡す (例: home、dotfiles): {:?}",
@@ -348,6 +353,9 @@ pub fn revise(
       "{path} は索引である。索引は直せない (記憶の description を直すと、次に索引を作り直したときに反映される)"
     )));
   }
+  // 版を確かめてから書くまでの間に、別のプロセスが同じ記憶を直すと、その変更を黙って上書きしてしまう。
+  // The version check and the write must not be separated by another process's revision of the same memory.
+  let _lock = store.lock()?;
   if revision.body.is_none() && revision.description.is_none() && revision.axes.is_empty() {
     return Err(WriteError::Input(
       "変える項目が 1 つも無い。body・description・軸のどれかを渡す".into(),
@@ -384,11 +392,21 @@ pub fn revise(
   }
   if let Some(body) = revision.body {
     check_body(body)?;
-    document.set_body(if document.has_frontmatter() {
-      body_after_frontmatter(body)
+    if document.has_frontmatter() {
+      document.set_body(body_after_frontmatter(body));
     } else {
-      format!("{}\n", body.trim())
-    });
+      // frontmatter の無い記憶では、本文がファイルの全文になる。本文が frontmatter の形で始まると、
+      // 検査していない軸の値が、そのまま記憶の frontmatter になる。
+      // In a memory without frontmatter the body is the whole file, so a body opening with a frontmatter
+      // block would install axis values that were never checked.
+      let text = format!("{}\n", body.trim());
+      if Document::parse(&text).has_frontmatter() {
+        return Err(WriteError::Schema(format!(
+          "{path} には frontmatter が無い。本文を frontmatter (--- で囲んだ部分) で始めることはできない"
+        )));
+      }
+      document.set_body(text);
+    }
   }
   let unchanged_except_date = document.render() == current;
   if unchanged_except_date {
@@ -431,6 +449,7 @@ pub fn propose_core_change(
       "change (変えたい内容) と reason (理由) の両方が要る".into(),
     ));
   }
+  let _lock = store.lock()?;
   let text = format!(
     "---\ntype: agent-workbench\nkind: core-proposal\ntarget: {target_path}\ncreated: {today}\n---\n\n# core への起案: {target_path}\n\n## 変えたい内容\n\n{}\n\n## 理由\n\n{}\n",
     change.trim(),
@@ -796,6 +815,42 @@ mod tests {
     };
     revise(&store, TODAY, &rel("home/plain.md"), &version, &revision).unwrap();
     assert_eq!(store.get("home/plain.md").unwrap(), "直した本文。\n");
+  }
+
+  #[test]
+  fn revise_refuses_a_body_that_would_give_a_plain_memory_a_frontmatter() {
+    let store = MemStore::standard();
+    let version = version_in(&store, "home/plain.md");
+    let revision = Revision {
+      body: Some("---\nname: arbitrary\nstatus: draft\n---\n\n本文。"),
+      ..Revision::default()
+    };
+    assert!(matches!(
+      revise(&store, TODAY, &rel("home/plain.md"), &version, &revision),
+      Err(WriteError::Schema(_))
+    ));
+    assert_eq!(
+      store.get("home/plain.md").unwrap(),
+      "frontmatter の無い古い記憶。\n"
+    );
+  }
+
+  #[test]
+  fn revise_body_of_a_crlf_memory_leaves_the_frontmatter_bytes_alone() {
+    let store = MemStore::with(&[(
+      "home/crlf.md",
+      "---\r\nname: crlf\r\nstatus: active\r\n---\r\n\r\n本文。\r\n",
+    )]);
+    let version = version_in(&store, "home/crlf.md");
+    let revision = Revision {
+      body: Some("直した本文。"),
+      ..Revision::default()
+    };
+    revise(&store, TODAY, &rel("home/crlf.md"), &version, &revision).unwrap();
+    assert!(store
+      .get("home/crlf.md")
+      .unwrap()
+      .starts_with("---\r\nname: crlf\r\nstatus: active\r\nmodified: 2026-12-08\r\n---\r\n"));
   }
 
   #[test]

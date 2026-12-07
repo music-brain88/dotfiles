@@ -141,8 +141,23 @@ fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, St
   }
 }
 
+/// 書き込みのツールの、文字列の引数を読む。無いか null なら None にする。空文字は拒否する。
+/// 空文字を「省いた」と読むと、決まった値でないものが検査を通らずに既定値に化けるか、黙って捨てられる。
+/// Reads a string argument of a write tool: absent or null becomes None, and a blank string is refused.
+/// Reading blank as "omitted" would let a value outside the schema turn into the default, or vanish, unchecked.
+fn write_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+  match arguments.get(key) {
+    None | Some(Value::Null) => Ok(None),
+    Some(Value::String(s)) if s.trim().is_empty() => Err(format!(
+      "{key} が空である。省くときは、引数ごと渡さないこと。"
+    )),
+    Some(Value::String(s)) => Ok(Some(s.as_str())),
+    Some(_) => Err(format!("{key} は文字列で渡すこと。")),
+  }
+}
+
 fn required_arg<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
-  string_arg(arguments, key)?.ok_or_else(|| format!("{key} が要る。"))
+  write_arg(arguments, key)?.ok_or_else(|| format!("{key} が要る。"))
 }
 
 /// 知らない引数を拒否する。黙って捨てると、呼び出し側は変わったと思い込むためである。
@@ -195,7 +210,7 @@ fn call_remember(ctx: &Context, id: &Value, arguments: &Value) -> Value {
       ],
     )?;
     Ok::<_, String>(NewMemory {
-      branch: string_arg(arguments, "branch")?.unwrap_or(write::DEFAULT_BRANCH),
+      branch: write_arg(arguments, "branch")?.unwrap_or(write::DEFAULT_BRANCH),
       name: required_arg(arguments, "name")?,
       description: required_arg(arguments, "description")?,
       memory_type: required_arg(arguments, "type")?,
@@ -203,7 +218,7 @@ fn call_remember(ctx: &Context, id: &Value, arguments: &Value) -> Value {
       subject: required_arg(arguments, "subject")?,
       scope: required_arg(arguments, "scope")?,
       authority: required_arg(arguments, "authority")?,
-      status: string_arg(arguments, "status")?.unwrap_or(write::DEFAULT_STATUS),
+      status: write_arg(arguments, "status")?.unwrap_or(write::DEFAULT_STATUS),
       body: required_arg(arguments, "body")?,
     })
   })();
@@ -239,12 +254,12 @@ fn call_revise(ctx: &Context, id: &Value, arguments: &Value) -> Value {
     let path = RelPath::parse(required_arg(arguments, "path")?).map_err(|e| e.to_string())?;
     let version = required_arg(arguments, "version")?;
     let mut revision = Revision {
-      body: string_arg(arguments, "body")?,
-      description: string_arg(arguments, "description")?,
+      body: write_arg(arguments, "body")?,
+      description: write_arg(arguments, "description")?,
       axes: Vec::new(),
     };
     for (axis, _) in write::AXES {
-      if let Some(value) = string_arg(arguments, axis)? {
+      if let Some(value) = write_arg(arguments, axis)? {
         revision.axes.push((*axis, value));
       }
     }

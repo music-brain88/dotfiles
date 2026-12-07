@@ -10,12 +10,30 @@
 /// A memory file split into its frontmatter lines and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
-  /// frontmatter の行 (前後の `---` を除く)。frontmatter が無いファイルでは None。
-  /// The frontmatter lines without the `---` fences; None when the file has no frontmatter.
-  lines: Option<Vec<String>>,
+  /// frontmatter。無いファイルでは None。 / The frontmatter; None when the file has none.
+  front: Option<Front>,
   /// 閉じの `---` の行より後ろ。frontmatter が無いファイルでは全文。
   /// Everything after the closing `---` line; the whole text when there is no frontmatter.
   body: String,
+}
+
+/// frontmatter の中身。行は、改行の文字 (LF か CRLF) を元のまま持つ。触らない行を 1 バイトも変えずに書き戻すためである。
+/// The frontmatter. Each line keeps its own line ending (LF or CRLF), so untouched lines are written back
+/// byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Front {
+  /// 開きの `---` の行 (改行を含む)。 / The opening fence line, line ending included.
+  open: String,
+  lines: Vec<Line>,
+  /// 閉じの `---` の行 (改行を含む。ファイルの末尾なら改行が無いこともある)。
+  /// The closing fence line, with its line ending (absent when the file ends there).
+  close: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+  text: String,
+  eol: String,
 }
 
 /// 行が属する場所。 / Where a frontmatter line sits.
@@ -36,6 +54,12 @@ fn unquote(value: &str) -> &str {
   } else {
     value
   }
+}
+
+/// 1 行を、中身と改行の文字に分ける。 / Splits a line into its text and its line ending.
+fn split_eol(piece: &str) -> (&str, &str) {
+  let text = piece.trim_end_matches(['\n', '\r']);
+  (text, &piece[text.len()..])
 }
 
 /// `prefix` + `key:` で始まる行なら、値 (コロンの後ろ) を返す。
@@ -65,26 +89,34 @@ impl Document {
   pub fn parse(text: &str) -> Document {
     let mut pieces = text.split_inclusive('\n');
     let without_frontmatter = || Document {
-      lines: None,
+      front: None,
       body: text.to_string(),
     };
-    let Some(first) = pieces.next() else {
+    let Some(open) = pieces.next() else {
       return without_frontmatter();
     };
-    if first.trim_end() != "---" {
+    if open.trim_end() != "---" {
       return without_frontmatter();
     }
-    let mut offset = first.len();
+    let mut offset = open.len();
     let mut lines = Vec::new();
     for piece in pieces {
       offset += piece.len();
       if piece.trim_end() == "---" {
         return Document {
-          lines: Some(lines),
+          front: Some(Front {
+            open: open.to_string(),
+            lines,
+            close: piece.to_string(),
+          }),
           body: text[offset..].to_string(),
         };
       }
-      lines.push(piece.trim_end_matches(['\n', '\r']).to_string());
+      let (line, eol) = split_eol(piece);
+      lines.push(Line {
+        text: line.to_string(),
+        eol: eol.to_string(),
+      });
     }
     // 閉じの `---` が無いものは、frontmatter として扱わない。
     // Without a closing fence the file is treated as having no frontmatter.
@@ -92,7 +124,7 @@ impl Document {
   }
 
   pub fn has_frontmatter(&self) -> bool {
-    self.lines.is_some()
+    self.front.is_some()
   }
 
   pub fn body(&self) -> &str {
@@ -106,20 +138,20 @@ impl Document {
   /// `key` の行の位置と場所。最上位を先に探し、無ければ `metadata:` の下を探す。
   /// The index and place of the line for `key`: top level first, then under `metadata:`.
   fn find(&self, key: &str) -> Option<(usize, Place)> {
-    let lines = self.lines.as_ref()?;
+    let lines = &self.front.as_ref()?.lines;
     if let Some(i) = lines
       .iter()
-      .position(|line| value_of(line, "", key).is_some())
+      .position(|line| value_of(&line.text, "", key).is_some())
     {
       return Some((i, Place::Top));
     }
     let mut in_metadata = false;
     for (i, line) in lines.iter().enumerate() {
-      if is_top_level_key(line) {
-        in_metadata = value_of(line, "", "metadata")
+      if is_top_level_key(&line.text) {
+        in_metadata = value_of(&line.text, "", "metadata")
           .map(|v| v.trim().is_empty())
           .unwrap_or(false);
-      } else if in_metadata && value_of(line, "  ", key).is_some() {
+      } else if in_metadata && value_of(&line.text, "  ", key).is_some() {
         return Some((i, Place::Metadata));
       }
     }
@@ -130,7 +162,7 @@ impl Document {
   /// The value of `key`, from the top level or else from under `metadata:`; empty values count as absent.
   pub fn get(&self, key: &str) -> Option<&str> {
     let (i, place) = self.find(key)?;
-    let line = &self.lines.as_ref()?[i];
+    let line = &self.front.as_ref()?.lines[i].text;
     let prefix = match place {
       Place::Top => "",
       Place::Metadata => "  ",
@@ -143,46 +175,56 @@ impl Document {
     }
   }
 
-  /// `key` の値を書く。行が既にあれば、その場所 (最上位か `metadata:` の下) で置き換える。
-  /// 無ければ最上位に足す。`metadata:` の行があるときは、その手前に足す。
+  /// `key` の値を書く。行が既にあれば、その場所 (最上位か `metadata:` の下) で置き換え、その行の改行の文字は保つ。
+  /// 無ければ最上位に足す。`metadata:` の行があるときは、その手前に足す。足す行の改行の文字は、開きの `---` の行に合わせる。
   /// frontmatter が無いファイルには何もしないで false を返す。
   ///
-  /// Writes the value of `key`, replacing the line where it already is (top level or under `metadata:`).
-  /// A missing key is added at the top level, before the `metadata:` line when there is one.
+  /// Writes the value of `key`, replacing the line where it already is (top level or under `metadata:`) and
+  /// keeping that line's ending. A missing key is added at the top level, before the `metadata:` line when
+  /// there is one, with the line ending of the opening fence.
   /// Returns false, changing nothing, when the file has no frontmatter.
   pub fn set(&mut self, key: &str, value: &str) -> bool {
     let found = self.find(key);
-    let Some(lines) = self.lines.as_mut() else {
+    let Some(front) = self.front.as_mut() else {
       return false;
     };
     match found {
-      Some((i, Place::Top)) => lines[i] = format!("{key}: {value}"),
-      Some((i, Place::Metadata)) => lines[i] = format!("  {key}: {value}"),
+      Some((i, Place::Top)) => front.lines[i].text = format!("{key}: {value}"),
+      Some((i, Place::Metadata)) => front.lines[i].text = format!("  {key}: {value}"),
       None => {
-        let at = lines
+        let at = front
+          .lines
           .iter()
-          .position(|line| value_of(line, "", "metadata").is_some())
-          .unwrap_or(lines.len());
-        lines.insert(at, format!("{key}: {value}"));
+          .position(|line| value_of(&line.text, "", "metadata").is_some())
+          .unwrap_or(front.lines.len());
+        let eol = match split_eol(&front.open).1 {
+          "" => "\n",
+          eol => eol,
+        };
+        front.lines.insert(
+          at,
+          Line {
+            text: format!("{key}: {value}"),
+            eol: eol.to_string(),
+          },
+        );
       }
     }
     true
   }
 
   pub fn render(&self) -> String {
-    match &self.lines {
-      None => self.body.clone(),
-      Some(lines) => {
-        let mut out = String::from("---\n");
-        for line in lines {
-          out.push_str(line);
-          out.push('\n');
-        }
-        out.push_str("---\n");
-        out.push_str(&self.body);
-        out
-      }
+    let Some(front) = &self.front else {
+      return self.body.clone();
+    };
+    let mut out = front.open.clone();
+    for line in &front.lines {
+      out.push_str(&line.text);
+      out.push_str(&line.eol);
     }
+    out.push_str(&front.close);
+    out.push_str(&self.body);
+    out
   }
 }
 
@@ -241,6 +283,20 @@ mod tests {
     assert!(!plain.has_frontmatter());
     assert!(!plain.set("status", "active"));
     assert_eq!(plain.render(), "本文だけ。\n");
+  }
+
+  #[test]
+  fn crlf_line_endings_survive_untouched_and_new_lines_follow_them() {
+    let text = "---\r\nname: sudo\r\nmetadata:\r\n  status: active\r\n---\r\n\r\n本文。\r\n";
+    let mut doc = Document::parse(text);
+    assert_eq!(doc.render(), text);
+    assert_eq!(doc.get("status"), Some("active"));
+    assert!(doc.set("status", "stale"));
+    assert!(doc.set("modified", "2026-12-08"));
+    assert_eq!(
+      doc.render(),
+      "---\r\nname: sudo\r\nmodified: 2026-12-08\r\nmetadata:\r\n  status: stale\r\n---\r\n\r\n本文。\r\n"
+    );
   }
 
   #[test]

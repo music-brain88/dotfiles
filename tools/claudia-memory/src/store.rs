@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// Per-file cap. Indexes and memories are a few KB to tens of KB; anything larger is refused.
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
+/// 置き換えのときに、一時ファイルの名前を変えて試す回数。
+/// How many temp-file names a replace tries.
+const TEMP_FILE_ATTEMPTS: usize = 16;
+
 /// ファイル名で探すときに下りる深さの上限。
 /// How deep the file-name search descends.
 const MAX_WALK_DEPTH: usize = 6;
@@ -30,6 +34,8 @@ pub enum StoreError {
   Forbidden(String),
   /// 大きすぎる。 / Too large.
   TooLarge(String),
+  /// 書き込み先が、シンボリックリンクを通る。 / The write would go through a symbolic link.
+  ThroughSymlink(String),
   /// 同じパスのファイルが既にある。 / A file already exists at the path.
   AlreadyExists(String),
   /// この保存先は書き込みを受け付けない。 / This store does not accept writes.
@@ -46,6 +52,10 @@ impl fmt::Display for StoreError {
       StoreError::OutsideRoot(p) => write!(f, "AgentMemory の外を指している: {p}"),
       StoreError::Forbidden(p) => write!(f, "辿った先が、読ませない場所にある: {p}"),
       StoreError::TooLarge(p) => write!(f, "ファイルが大きすぎる: {p}"),
+      StoreError::ThroughSymlink(p) => write!(
+        f,
+        "シンボリックリンク越しには書かない (リンクの先の、実体のパスを渡すこと): {p}"
+      ),
       StoreError::AlreadyExists(p) => write!(f, "同じパスのファイルが既にある: {p}"),
       StoreError::ReadOnly => write!(f, "この保存先は書き込みを受け付けない"),
       StoreError::Io(m) => write!(f, "読み書きできなかった: {m}"),
@@ -123,6 +133,20 @@ impl fmt::Display for RelPath {
   }
 }
 
+/// 書き込みの間、保存先を独り占めする印。捨てると手放す。
+/// A token holding the store for the duration of a write; dropping it releases the store.
+pub struct StoreLock {
+  _file: Option<fs::File>,
+}
+
+impl StoreLock {
+  /// 何も独り占めしない印。独り占めの要らない保存先 (メモリ上の保存先など) が返す。
+  /// A token that holds nothing, for stores that need no locking (in-memory ones, for instance).
+  pub fn none() -> StoreLock {
+    StoreLock { _file: None }
+  }
+}
+
 /// 保存先の口。手元のフォルダのほかに、あとで別の保存先を足せるようにしてある。
 /// The storage interface, so another backend can be added beside the local folder.
 pub trait Store {
@@ -133,6 +157,14 @@ pub trait Store {
   /// Lists every servable Markdown file under the root, in a stable order with core/ first.
   /// This walks the storage, so callers invoke it at most once per recall.
   fn markdown_files(&self) -> Vec<RelPath>;
+
+  /// 保存先を独り占めする。読んでから書くまでの間に、別のプロセスの書き込みが挟まらないようにするために、
+  /// 書き込みの最初に呼ぶ。別のプロセスが持っている間は、手放されるまで待つ。
+  /// Takes exclusive hold of the store. Called at the start of a write so that no other process can write
+  /// between this one's read and its write; waits while another process holds it.
+  fn lock(&self) -> Result<StoreLock, StoreError> {
+    Ok(StoreLock::none())
+  }
 
   /// 新しいファイルを作る。同じパスに何かがあれば、上書きせずに `AlreadyExists` を返す。
   /// Creates a new file; returns `AlreadyExists`, overwriting nothing, when the path is taken.
@@ -192,10 +224,14 @@ impl FsStore {
     Ok(real)
   }
 
-  /// 新しく作るファイルの実体のパス。親フォルダは実在し、辿った先がルートの下の、隠しでない場所でなければならない。
+  /// 新しく作るファイルの実体のパス。親フォルダは実在し、シンボリックリンクを 1 つも通らずに辿り着けなければならない。
+  /// 書き込みはリンクを辿らない。辿ると、どの層に書くかの検査 (write) が渡されたパスを見て通したものが、
+  /// リンクの先の別の層 (core/ など) に書かれるためである。読み出しは、いまもリンクを辿る。
   /// 親フォルダは作らない。枝を増やすのは、サーバーの仕事ではないためである。
-  /// The real path of a file about to be created. Its parent must exist and, after following symlinks,
-  /// be a non-hidden place under the root. Parents are never created: adding a branch is not the server's job.
+  /// The real path of a file about to be created. Its parent must exist and be reachable without passing
+  /// through any symlink. Writes never follow links: the layer check (in write) passes the supplied path,
+  /// and a link would land the write in another layer (core/, say). Reads still follow links.
+  /// Parents are never created: adding a branch is not the server's job.
   fn new_file_path(&self, path: &RelPath) -> Result<PathBuf, StoreError> {
     let joined = self.root.join(path.as_str());
     let (Some(parent), Some(file_name)) = (joined.parent(), joined.file_name()) else {
@@ -214,6 +250,9 @@ impl FsStore {
     });
     if hidden || !real_parent.is_dir() {
       return Err(StoreError::Forbidden(path.to_string()));
+    }
+    if real_parent != parent {
+      return Err(StoreError::ThroughSymlink(path.to_string()));
     }
     Ok(real_parent.join(file_name))
   }
@@ -308,23 +347,67 @@ impl Store for FsStore {
   fn replace(&self, path: &RelPath, body: &str) -> Result<(), StoreError> {
     Self::check_size(path, body)?;
     let real = self.real_path(path)?;
-    if !real.is_file() {
+    // 書き込みはリンクを辿らない (new_file_path の説明を参照)。ファイル自身がリンクでも、途中のフォルダがリンクでも拒否する。
+    // Writes never follow links (see new_file_path): refuse when the file itself or any folder on the way is one.
+    if real != self.root.join(path.as_str()) {
+      return Err(StoreError::ThroughSymlink(path.to_string()));
+    }
+    let meta = fs::metadata(&real).map_err(|e| StoreError::Io(format!("{path}: {e}")))?;
+    if !meta.is_file() {
       return Err(StoreError::NotFound(path.to_string()));
     }
     // 同じフォルダの一時ファイルに書いてから名前を付け替える。途中で止まっても、半分だけ書かれたファイルは残らない。
-    // 一時ファイルは隠しファイルなので、読み出しの対象にならない。
+    // 一時ファイルは隠しファイルなので、読み出しの対象にならない。一時ファイルは create_new で作る。同じ名前のものが
+    // 先に置かれていても (シンボリックリンクでも)、それを辿って書くことはない。権限は、元のファイルのものを引き継ぐ。
     // Write a temp file in the same folder, then rename over the target, so a crash never leaves a half-written
-    // file. The temp file is hidden, so it is never served.
+    // file. The temp file is hidden, so it is never served. It is opened with create_new, so a file or symlink
+    // planted under that name is never written through. It inherits the permissions of the original.
     let file_name = real
       .file_name()
       .and_then(|n| n.to_str())
       .ok_or_else(|| StoreError::BadPath(path.to_string()))?;
-    let temp = real.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    let written = fs::write(&temp, body).and_then(|()| fs::rename(&temp, &real));
+    let io = |e: std::io::Error| StoreError::Io(format!("{path}: {e}"));
+    let mut opened = None;
+    for attempt in 0..TEMP_FILE_ATTEMPTS {
+      let temp = real.with_file_name(format!(".{file_name}.tmp-{}-{attempt}", std::process::id()));
+      match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+      {
+        Ok(file) => {
+          opened = Some((file, temp));
+          break;
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+        Err(e) => return Err(io(e)),
+      }
+    }
+    let Some((mut file, temp)) = opened else {
+      return Err(StoreError::Io(format!(
+        "{path}: 一時ファイルを作れなかった (同じ名前のものが既にある)"
+      )));
+    };
+    let written = file
+      .set_permissions(meta.permissions())
+      .and_then(|()| file.write_all(body.as_bytes()))
+      .and_then(|()| file.sync_all())
+      .and_then(|()| fs::rename(&temp, &real));
     written.map_err(|e| {
       let _ = fs::remove_file(&temp);
-      StoreError::Io(format!("{path}: {e}"))
+      io(e)
     })
+  }
+
+  fn lock(&self) -> Result<StoreLock, StoreError> {
+    // ルートのフォルダそのものに、勧告ロック (flock) を掛ける。ロック用のファイルを vault の中に作らずに済む。
+    // 同じルートを開いたプロセスどうしが、書き込みを 1 つずつ順に行う。
+    // An advisory lock (flock) on the root folder itself, so no lock file is created inside the vault.
+    // Processes that opened the same root take turns writing.
+    let io = |e: std::io::Error| StoreError::Io(format!("保存先を独り占めできなかった: {e}"));
+    let file = fs::File::open(&self.root).map_err(io)?;
+    file.lock().map_err(io)?;
+    Ok(StoreLock { _file: Some(file) })
   }
 
   fn undo_create(&self, path: &RelPath) {
