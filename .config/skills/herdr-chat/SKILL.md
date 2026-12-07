@@ -7,7 +7,7 @@ description: |
   ユーザーが「Copilot と相談して」「quorum に合議させて」「他のエージェントに聞いて」
   「隣の pane と話して」などと言った時、または他エージェントからの宛先付きメッセージ
   (【from→to】形式)を pane 上で検知した時に使う。
-  司令塔↔作業者プロトコル(herdr スキルの `agent send` / 上り報告)とは別物 — あちらは
+  司令塔↔作業者プロトコル(herdr スキルの `agent prompt` / 上り報告)とは別物 — あちらは
   上下関係の報告経路、こちらは対等な対話。既存プロトコルは変更しない。
 ---
 
@@ -15,7 +15,7 @@ description: |
 
 herdr の pane を介して、ユーザー・Claude Code・Copilot CLI・copilot-quorum が
 対等な立場で会話するためのプロトコル。前提として herdr スキルの基本操作
-(`pane list` / `pane send-text` / `pane send-keys` / `wait output` など)を理解していること。
+(`pane list` / `pane send-text` / `pane send-keys` / `pane wait-output` など)を理解していること。
 
 ## 参加者モデル
 
@@ -37,11 +37,17 @@ herdr agent list
 herdr pane list --workspace <workspace_id>
 ```
 
-- `agent` フィールドが `claude` のものは herdr がエージェント検知している。Copilot CLI /
-  copilot-quorum は `agent: null` / `agent_status: unknown` になるため、`name` フィールド
-  (`herdr agent start <name> ...` で付けた名前)で区別する。名前を付けずに起動された pane は
-  `cwd` や直近の `agent read` の内容で人間側が判断してから送る
-- **宛先誤送信の防止**: 送信直前に対象 pane を `herdr agent read <target>` で読み、
+- `agent` フィールドが `claude` のものは herdr がエージェント検知している。以前の herdr では、
+  Copilot CLI と copilot-quorum は `agent: null` / `agent_status: unknown` になったため、
+  `name` フィールド(`herdr agent start <name> ...` で付けた名前)で区別していた。
+  herdr 0.9.5 では Copilot CLI を `herdr agent start <name> --kind copilot` で起動でき、
+  `herdr agent start --help` は「起動の成功は、期待したエージェントを同じ端末で検知し、入力を
+  受け付けられる状態になったことを意味する」と書いている。ただし、起動した後に `agent list` で
+  Copilot CLI がどう見えるかは 0.9.5 では未確認である
+- copilot-quorum は 0.9.5 の kind の一覧に無いので `agent start` では起動できず、名前も付かない。
+  quorum の pane と名前を付けずに起動された pane は、`cwd` や直近の `pane read` の内容で
+  人間側が判断してから送る
+- **宛先誤送信の防止**: 送信直前に対象 pane を `herdr pane read <pane_id>` で読み、
   想定した相手(Copilot のプロンプト、quorum の `solo>` 入力欄など)が実際にそこにいるか
   確認してから `send-text` する。特に同一 workspace 内に複数の作業用 pane がある場合、
   pane id の取り違えは容易に起こる
@@ -77,15 +83,15 @@ herdr pane send-text <pane_id> "【claude→copilot】疎通確認です"
 herdr pane send-keys <pane_id> Enter
 ```
 
-## 4. 応答待ち: `wait output` + 応答マーカー
+## 4. 応答待ち: `pane wait-output` + 応答マーカー
 
-**自己エコーの罠**: 送信文に含まれる文字列で `wait output` すると、応答より先に
+**自己エコーの罠**: 送信文に含まれる文字列で `pane wait-output` すると、応答より先に
 自分の入力行のエコーにマッチする。応答待ちは応答マーカー込みのパターンで行う
 (相手ごとの応答マーカーは [7](#7-参加者ごとの起動方法と応答マーカー) の一覧表を参照)。
 
 ```bash
-herdr wait output <pane_id> --match "● " --timeout 30000
-herdr agent read <pane_id>
+herdr pane wait-output <pane_id> --match "● " --timeout 30000
+herdr pane read <pane_id>
 ```
 
 **複数ターンでのラベル使い回しの罠**(copilot-quorum で実測): `Agent:` のような
@@ -93,10 +99,10 @@ herdr agent read <pane_id>
 `--match` すると、直前ターンの古い応答に即マッチしてしまい、新しい応答を待たない。
 2ターン目以降は、応答本文にのみ出現する一意なトークンを相手への質問文で指定させ
 (例: 「回答には一意な合言葉 `<トークン>` を含めてください」)、**応答側にしか出ない
-プレフィックス(`Agent:` など)とトークンの複合パターン**で `--match --regex` する:
+プレフィックス(`Agent:` など)とトークンの複合パターン**で `--regex` を使って待つ(0.9.5 の `--regex` はパターンを値に取る):
 
 ```bash
-herdr wait output <pane_id> --match "Agent:.*<トークン>" --timeout 30000 --regex
+herdr pane wait-output <pane_id> --regex "Agent:.*<トークン>" --timeout 30000
 ```
 
 トークン単体でのマッチは避ける — トークンだけだと質問文中の記載や入力エコー行にも
@@ -126,13 +132,26 @@ herdr wait output <pane_id> --match "Agent:.*<トークン>" --timeout 30000 --r
 
 ## 7. 参加者ごとの起動方法と応答マーカー
 
+起動は 2 段で行う。まず自分の pane の隣に新しい pane を作り、返る JSON の
+`.result.pane.pane_id` を控える(右に割るときは `--direction right` にする)。
+
+```bash
+herdr pane split --current --direction down --cwd "$PWD" --no-focus
+```
+
+次に、控えた pane ID を下の表の「起動コマンド」の `<pane-id>` に渡す。herdr 0.9.5 の
+`agent start` は `--kind` が必須で、kind が実行ファイル名を兼ねるので、`--` の後ろには
+実行ファイル名を書かず引数だけを渡す。
+
 | 参加者 | 起動コマンド | 応答マーカー | 終了方法 | 備考 |
 |---|---|---|---|---|
-| Claude Code | `herdr agent start <name> --workspace <ws> --split down（または right） -- claude` | herdr の `agent_status`(`idle`/`working`)で検知可能。文字列で待つ場合はプロンプト行 `>` | pane 内で `/exit` または pane close | Claude 同士は `wait agent-status` が使える(herdr が正式にエージェント検知する) |
-| Copilot CLI | `herdr agent start <name> --workspace <ws> --split down -- copilot` | `● `(行頭。応答本文の先頭に付く) | 入力欄に `/exit` + Enter | herdr はエージェント検知しない(`agent=null`/`agent_status=unknown`)。`wait output` のパターンマッチで代替する |
-| copilot-quorum | `herdr agent start <name> --workspace <ws> --split down -- copilot-quorum --no-quorum` | `Agent:` ラベル行(初回のみ。2ターン目以降は [4](#4-応答待ち-wait-output--応答マーカー) のトークン方式を使う) | `send-keys <pane_id> C-c`(pane ごと片付く。実測確認済み) | 引数なし起動で Agent REPL。`--no-quorum` で合議レビューをスキップ(軽い疎通確認向け)。`/discuss` でアドホック合議、省略時 `--ensemble` で全問合議になる。応答完了は画面上部ステータスが `Planning`→`Ready` に変化し、`System: Agent completed` の直後に `Agent:` ラベルが出る |
+| Claude Code | `herdr agent start <name> --kind claude --pane <pane-id>`(引数を渡すときは末尾に `-- <引数>` を足す) | herdr の `agent_status`(`idle`/`working`)で検知可能。文字列で待つ場合はプロンプト行 `>` | pane 内で `/exit` または pane close | Claude 同士は `herdr agent wait <name>` が使える(herdr が正式にエージェント検知する) |
+| Copilot CLI | `herdr agent start <name> --kind copilot --pane <pane-id>`(引数を渡すときは末尾に `-- <引数>` を足す) | `● `(行頭。応答本文の先頭に付く) | 入力欄に `/exit` + Enter | 以前の herdr ではエージェント検知されず(`agent=null`/`agent_status=unknown`)、`pane wait-output` のパターンマッチで代替していた。`--kind copilot` で起動したときに `herdr agent wait` で待てるかは 0.9.5 では未確認なので、確かめるまでは `pane wait-output` で待つ |
+| copilot-quorum | `herdr pane run <pane-id> "copilot-quorum --no-quorum"`(0.9.5 の kind の一覧に copilot-quorum が無いので `agent start` は使えない。名前が付かないので pane ID で宛てる) | `Agent:` ラベル行(初回のみ。2ターン目以降は [4](#4-応答待ち-pane-wait-output--応答マーカー) のトークン方式を使う) | `herdr pane send-keys <pane_id> C-c`。旧い起動方法での実測では pane ごと消えた。`pane run` で起動したときに pane が残るかと、`C-c` というキー名が通るかは 0.9.5 では未確認で、pane が残ったら `herdr pane close <pane_id>` で閉じる | 引数なし起動で Agent REPL。`--no-quorum` で合議レビューをスキップ(軽い疎通確認向け)。`/discuss` でアドホック合議、省略時 `--ensemble` で全問合議になる。応答完了は画面上部ステータスが `Planning`→`Ready` に変化し、`System: Agent completed` の直後に `Agent:` ラベルが出る |
 
 ### copilot-quorum プローブの実測ログ(2026-07-11 JST, w2W:p3 で実施)
+
+注: このログのコマンドは当時の旧い書式(`agent start` の `--workspace`・`--split`、`wait output`)で、herdr 0.9.5 では使えない。今の書き方は上の表と [4](#4-応答待ち-pane-wait-output--応答マーカー) 節に従う。
 
 ```
 起動: herdr agent start quorum-probe --workspace w2W --split down -- copilot-quorum --no-quorum
