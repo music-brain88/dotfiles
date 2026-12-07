@@ -230,7 +230,7 @@ Nerd Font の PUA グリフ等をツール呼び出しで直接タイプする�
 ## push 直後の `gh pr checks --watch` が即失敗する
 2026-09-23、業務リポジトリ A の並行 worktree 運用(PR #179 / #180)で、force-push・push の直後に仕掛けた `gh pr checks <n> --watch` が「no checks reported」で exit 1 になり、CI 監視が空振りした(worker 2 体で同時に発生)。GitHub 側の check 登録に数秒〜十数秒のラグがあるため。対処は「15〜20 秒待ってから再実行」で、失敗扱いにしない。`sleep N && gh pr checks` に逃げるとハーネスに blocked されうるので、待ちは run_in_background の watch の再武装で行う。
 
-今の標準の待ち受けは、`bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼び、stdout の最後の 1 行(`result=…`)と終了コードで成否を読む形である(手順4のテンプレートの `## 制約` の CI 待ちの行と同じ形。#876)。`ci_wait.sh` は check が登録されるまで待ってから結果の行を出すので、上の空振りは起きない。この節の対処(15〜20 秒待って watch を再武装する)は、`ci_wait.sh` が使えないとき(終了コード 2 で動けないときなど)の手順である。その場合、`gh pr checks` の exit code 8 は「pending あり」で、失敗ではない。
+今の標準の待ち受けは、`CI_WAIT_HEAD="$(git rev-parse HEAD)" bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼び、stdout の最後の 1 行(`result=…`)と終了コードで成否を読む形である(手順4のテンプレートの `## 制約` の CI 待ちの行と同じ形。#876)。`ci_wait.sh` は check が登録されるまで待ってから結果の行を出すので、上の空振りは起きない。この節の対処(15〜20 秒待って watch を再武装する)は、`ci_wait.sh` が使えないとき(終了コード 2 で動けないときなど)の手順である。その場合、`gh pr checks` の exit code 8 は「pending あり」で、失敗ではない。
 
 ## dynamic workflow のオプトインキーワードが作業指示経由で誤発火する
 Claude Code は、ユーザープロンプト中に `ultra` と `code` を連結した1語のキーワードを見つけると、multi-agent orchestration(dynamic workflow)へのオプトインとして扱う(Claude Code 2.1.160 で旧キーワードから改名)。作業指示プロンプト経由で worker に渡った文字列も「ユーザープロンプト」として発火するため、worker が意図しない「Run a dynamic workflow?」ダイアログで `blocked` になる。2026-07-24、claude:effort のこのキーワード対応(#487 / PR #488)を委任した際に実発生し、worker は司令塔の介入指示で workflow を辞退して逐次実装に切り替えた(成果物への影響なし、#489)。司令塔は代理承認できない(手順4)ため、発火のたびに人間へのエスカレーションが必要になる。
