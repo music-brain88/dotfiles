@@ -546,51 +546,13 @@ herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドデ
 
 ### 6. PR のマージ世話
 
-作業者から PR 作成の完了報告(`idle`)を確認したら、司令塔はマージ可否を判断する(背景: #355)。マージ可能なのは以下の3条件が揃った(AND)ときだけ:
-- required checks がすべて通過している
-- base ブランチに追随できている(BEHIND でない)
-- conversation がすべて解決している(未解決の review thread がない)
-
-```bash
-gh pr view <PR番号> --json mergeStateStatus --jq .mergeStateStatus
-```
-
-`mergeStateStatus` 別の対応:
-
-| mergeStateStatus | 対応 |
-|--------|-----------|
-| BEHIND | `gh pr update-branch <PR番号>` で base に追随させる |
-| CLEAN | マージしてよい(実行はユーザー承認のもとで)。ただし push 直後の CLEAN は仮 CLEAN の可能性がある(下記 Constraints 参照) |
-| DIRTY | コンフリクトあり。作業者に rebase/merge を差し戻すか、ユーザーにエスカレーションする |
-| BLOCKED | 単体では判別不能な複合ステータス。下記の GraphQL で切り分ける(詳細: Troubleshooting「BLOCKED は複合ステータス」参照) |
-| UNKNOWN | base 更新の直後に GitHub が非同期で再計算している間の値。判定せず数秒おいて取り直す(マージ直後の残りの PR で出る) |
-
-`BLOCKED` 検知時は reviewThreads の未解決数を確認する:
-
-```bash
-gh api graphql -f query='
-  query($owner: String!, $repo: String!, $pr: Int!) {
-    repository(owner: $owner, name: $repo) {
-      pullRequest(number: $pr) {
-        reviewThreads(first: 100) { nodes { isResolved } }
-      }
-    }
-  }' -f owner=<owner> -f repo=<repo> -F pr=<PR番号> \
-  --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length'
-```
+作業者から PR 作成の完了報告(`idle`)を確認したら、司令塔はマージ可否を判断する(背景: #355)。関所の確認とマージの実行のコマンドと決まりの正は、`~/.claude/agents/secretary.md` の定型 2「gh の関所の取り直し」・定型 3「マージ」・「罠」である。
 
 **Constraints:**
-- **MUST**: `BLOCKED` を検知したら、CI実行中と conversation 未解決を区別するため上記 GraphQL で reviewThreads の未解決数を確認する
+- **MUST**: 関所の確認とマージの実行は、`subagent_type: secretary` に委ねる。マージを委ねるのは、決定者の OK が在るときだけである(プロンプトに対象の PR の一覧と「決定者の OK を取った」ことを書く)。secretary が関所を通さずに返した PR は、次の 3 つの決まりで扱う
 - **MUST**: 未解決の review thread が1件以上あれば、CI結果を待たずに即エスカレーションする(作業者へ差し戻すか、ユーザーに報告する)
 - **MUST**: 未解決の review thread が0件なら、required checks の完了を待つ
-- **MUST**: 複数 PR を直列にマージする場合、1本マージするたびに残りの PR が base 更新で BEHIND に戻る玉突きを前提にループを設計する(全PRを一度に判定してから順にマージ、ではなく「1本マージ→残りのステータスを再取得→次を判定」を繰り返す)
-- **MUST**: 1本マージした直後に残りの PR の `mergeStateStatus` を取ると、GitHub が再計算を終えるまで `UNKNOWN` が返ることがある(2026-10-04〜05 に 2 回確認。数秒後に取り直すと `BEHIND` になった)。`UNKNOWN` の間は値を判定に使わず、数秒おいて取り直す。取り直しは、`UNKNOWN` でなくなるまで数回に限って繰り返す(観測した 2 回はどちらも数秒で解けた。上限は確かめていない)。`UNKNOWN` を `BEHIND` でも `CLEAN` でもない値として素通りさせると、追随が 1 手遅れる
-- **MUST**: マージ実行の直前に `mergeStateStatus` を再取得し、`CLEAN` であることを確かめてから `gh pr merge` を実行する。判定時点の `CLEAN` を使い回さない(CLEAN 確認とマージ実行の間に Copilot レビューが割り込む TOCTOU がある — #542、#388。詳細: Troubleshooting「push 直後の CLEAN は仮 CLEAN」)
-- **MUST**: push(`gh pr update-branch` を含む)から間もない `CLEAN` は、Copilot 自動レビュー未着弾の暫定値(仮 CLEAN)とみなす。Copilot の自動レビューは push から着弾まで1〜2分かかるため、最新 push から少なくとも2分待ってから reviewThreads の未解決数(上記 GraphQL)を最終チェックする。15秒待ちでは着弾が間に合わず防げなかった実例がある(#388)
-- **MAY**: 着弾の手がかりとして `gh pr view <PR番号> --json headRefOid,reviews --jq '{head: .headRefOid, reviewed: [.reviews[] | select(.author.login == "copilot-pull-request-reviewer") | .commit.oid]}'` で Copilot レビューが最新コミットに付いたかを見てよい。ただし Copilot は push ごとに必ず再レビューするとは限らないため、「最新コミットへのレビュー着弾」をマージの必須条件にはしない(来ないレビューを待ち続けることになる)
-- **MUST**: マージが「base branch policy prohibits the merge」で拒否されたら、`CLEAN` 表示を信用せず reviewThreads を再取得する(この拒否は conversation 割り込みのシグナル)。未解決 thread があれば上記の即エスカレーションに合流する
-- **MUST NOT**: `mergeStateStatus` が `CLEAN` になる前にマージを実行しない
-- **MUST NOT**: マージ時に `--delete-branch` を付けない。worktree が生存中はローカルブランチ削除が必ず失敗して紛らわしいため、ブランチ削除(リモート含む)は `/wtclean` の領分とする
+- **MUST**: `DIRTY`(コンフリクトあり)なら、作業者に rebase/merge を差し戻すか、ユーザーにエスカレーションする
 
 #### 差し戻しの渡し方
 
