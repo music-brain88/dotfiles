@@ -6,7 +6,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 # Worktree 作成 (herdr)
 
 ## Overview
-ブランチ名を作り、herdr の worktree + workspace を立ち上げ、必要ならエージェントに委任する。続きは `wtload`、締めは `wtclose` で行う。
+続きは `wtload`、締めは `wtclose` で行う。
 
 ## Parameters
 - **タスク説明**(必須): `/wt` に続く自然文(ブランチ名と作業指示の元)
@@ -170,7 +170,7 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 #### 同一ファイルの並列編集(区画分け)
 同じファイルへの独立した追記が 1 worker の context を逼迫させる場合、区画に分けて複数 worker に並列で編集させてよい。
 - MUST: 挿入位置は見出しの名前で示して 1 節以上離し、末尾への追記は 1 worker に限り、ほかの区画を「編集禁止区画」と書き、`git diff main -- <file>` で区画の外に差分が無いことの確認を完了条件に入れる[W-071][W-072][W-073][W-074]
-- MUST: 両 PR が出たら、`git merge-tree --write-tree --merge-base <base> origin/<A> origin/<B>` の exit code 0 で clean merge を確かめる[W-075]
+- MUST: 両 PR が出たら、`git fetch origin` のあと `git merge-tree --write-tree --merge-base <base> origin/<A> origin/<B>`(`<base>` は `git merge-base origin/<A> origin/<B>` で引く)の exit code 0 で clean merge を確かめる[W-075]
 - SHOULD: 後着 PR への main の取り込み(`gh pr update-branch`)は手順 6 のとおり secretary に委ね、区画をまたぐ追記は worker が最終報告に書いて司令塔が別 Issue に回す[W-076][W-077]
 
 #### 指示書と申し送りを file:line で書く
@@ -188,13 +188,13 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 #### (1) 下り=指示
 追加の指示と【相談】への回答は `herdr agent prompt <agent-name> "<追加指示のテキスト>"` で送る。
 - MUST: 宛先は手順4のユニーク名で、実行前に確かめる[W-082][W-083]
-- MUST: 送信前に `herdr agent read` で見る。メニュー表示中は `agent prompt` を使わない。選択肢を確定するときは `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)を使い、ダイアログの操作後は数秒置いて消えたのを確かめてから次を送る[W-084]
+- MUST: 送信前に `herdr agent read` で見る。メニュー表示中は `agent prompt` を使わない。blocked は代理承認せず、即検知して人間に知らせる。選択肢を確定するときは `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)を使い、ダイアログの操作後は数秒置いて消えたのを確かめてから次を送る[W-084]
 - MUST: 入力欄の【相談】【報告】の無い未送信テキストは置換で消さず、placeholder か実入力かを判別して扱う[W-085]
 - MUST: placeholder((a) ターン終了直後の最終出力の続き、(b)【相談】【報告】が無い、(c) 取り直すと変わる)は置換してよく、実入力(ターンをまたいで残る・ユーザー在席)はユーザーに確かめるか送達を待つ。判別に迷えばユーザーに確かめ、不在なら消える文言を会話に残して送る[W-086]
 - SHOULD: 判別はまず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で、`❯` の後が `^[[0m^[[2m` の薄字だけなら placeholder とする[W-087]
 - MUST: 送信後は `herdr agent get` で `working` を確かめ、テキストが残れば、メニューが無いのを確かめて `herdr pane send-keys <pane-id> Enter` で submit する[W-088]
 - MUST: 追加の作業ラウンドの前に、`herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` の `ctx_tokens` が 300000 未満かを確かめ、以上なら送らず (a) 直接対応か (b) 引き継ぎ(手順8)を選んで報告する[W-089]
-- MUST: 値が信用できない(全文の 4 条件)か読めなければ、pane のステータスラインの 💭 が 30% 未満なら送り、30% 以上か読めなければ (a) か (b) にする[W-090]
+- MUST: `pct` か `ctx_tokens` が null・`note` が付いている・`session_match` が false のどれかか、`herdr-ctx` が無いか対象の worker の行が無ければ、pane のステータスラインの 💭 が 30% 未満なら送り、30% 以上か読めなければ (a) か (b) にする[W-090]
 - MUST: `stale` が true なだけでは値を疑わない[W-091]
 - MAY: `--wait` / `--until <STATUS>` / `--timeout <MS>` で送信と待ちを畳んでよい[W-092]
 
@@ -224,7 +224,6 @@ herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドデ
 - MUST: (3) は `working` を `herdr agent get` で確かめてから、(1) は手順5(1)で回答して `working` を確かめてから wait を仕掛け直し、(4) は確かめずに W-101 の連結 wait を張る[W-103][W-105][W-104]
 
 #### (3) 上り=内容
-主チャネルは (2) のプル型で、作業者の 1 行の push は冗長化である。
 - MUST: `idle`/`blocked` の検知は push の有無に関わらず `herdr agent wait` で行う[W-106]
 - MUST: 報告の形は `【報告】<branch>: <一行サマリ>（<PR URL>）` で、push は要約 1 行にする[W-107]
 - MUST NOT: push の失敗で完了報告を止めない(会話内報告に縮退する)[W-108]
@@ -252,7 +251,7 @@ SOP に還流する知見(作業者の気づき・`/wtclean` の供養・運用�
 手順5(1) で「(b) 引き継ぐ」を選んだら、`~/.claude/skills/wt/references/handoff.md` を Read して従う。
 
 ### 9. 司令塔の context 使用率の自己確認(途中の書き出し)
-途中の節目に読む(ターンの最初は hook の行 `context 26% (260k tokens, …)` で読む):
+途中の節目に読む:
 ```bash
 herdr-ctx self </dev/null
 ```
