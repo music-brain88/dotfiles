@@ -30,8 +30,18 @@
 #                  run で未完の check run を持たないものは未完の check 1 つと
 #                  数え、失敗した check run を持たずに失敗した run(ワークフロー
 #                  のファイルの誤り)は失敗の check 1 つと数える。
-# The latest commit is read again on every poll, so a new push is followed.
-# 最新のコミットは毎回読み直すので、新しい push に追従する。
+# The script judges one base commit: CI_WAIT_HEAD when it is set, or else the
+# PR's latest commit at the first poll that succeeded. The PR's latest commit
+# is read again on every poll. When it moves away from the base commit, the
+# script does not follow the new push: it stops with result=head_changed
+# (exit 6), so that no result speaks for a commit the caller did not ask
+# about (#924). To wait for the new commit, call the script again.
+# スクリプトは 1 つの基準のコミットを判定する。基準のコミットは、CI_WAIT_HEAD
+# があればそれ、無ければ最初に成功した問い合わせでの PR の最新のコミットである。
+# PR の最新のコミットは毎回読み直す。最新のコミットが基準のコミットから動いたら、
+# スクリプトは新しい push に追従せず、result=head_changed(終了コード 6)で
+# 止まる。呼んだ側が尋ねていないコミットの結果を返さないためである(#924)。
+# 新しいコミットを待つときは、スクリプトを呼び直す。
 #
 # A check run or workflow run passes with success, neutral or skipped; every
 # other conclusion (failure, cancelled, timed_out, action_required, ...) is a
@@ -48,9 +58,11 @@
 # 扱い、CI_WAIT_INTERVAL だけ待ってから取り直す。
 #
 # Usage / 使い方:
-#   bash ~/.claude/skills/wt/ci_wait.sh <PR number>
-#   Run it inside the repository, or set GH_REPO=<owner>/<repo>.
-#   リポジトリの中で呼ぶか、GH_REPO=<owner>/<repo> を設定する。
+#   CI_WAIT_HEAD="$(git rev-parse HEAD)" bash ~/.claude/skills/wt/ci_wait.sh <PR number>
+#   Run it inside the repository, or set GH_REPO=<owner>/<repo>. Run it after
+#   the push, with CI_WAIT_HEAD set to the pushed commit (see below).
+#   リポジトリの中で呼ぶか、GH_REPO=<owner>/<repo> を設定する。push の後に、
+#   CI_WAIT_HEAD に push したコミットを入れて呼ぶ(下の説明参照)。
 #
 # Environment / 環境変数 (whole numbers / 整数):
 #   CI_WAIT_INTERVAL          seconds between polls, also before a retry
@@ -60,10 +72,12 @@
 #                             (default 3600, at least 1)
 #                             待ち受け全体を打ち切るまでの秒数
 #   CI_WAIT_REGISTER_TIMEOUT  seconds to wait for the first check to register;
-#                             restarts when the latest commit moves
-#                             (default 300, at least 1)
-#                             最初の check が登録されるまで待つ秒数。最新の
-#                             コミットが変わると数え直す
+#                             restarts when the PR's latest commit moves while
+#                             CI_WAIT_HEAD is awaited, the move to CI_WAIT_HEAD
+#                             included (default 300, at least 1)
+#                             最初の check が登録されるまで待つ秒数。
+#                             CI_WAIT_HEAD を待つ間に最新のコミットが変わると
+#                             (CI_WAIT_HEAD に変わったときも)数え直す
 #   CI_WAIT_API_RETRIES       retries in a row after API errors before giving
 #                             up (default 5, at least 0)
 #                             API の誤りが続いたときに取り直す回数の上限
@@ -81,16 +95,27 @@
 #                             latest commit starts with this value, the script
 #                             counts it as "no check registered yet", under
 #                             CI_WAIT_REGISTER_TIMEOUT. Once the latest commit
-#                             has started with this value, the guard is off
-#                             and later pushes are followed as usual.
+#                             has started with this value, that commit is the
+#                             base commit, and a later push ends the wait with
+#                             head_changed. Without CI_WAIT_HEAD the base
+#                             commit is the PR's latest commit at the first
+#                             poll, so a call made right after a push ends
+#                             with head_changed when that poll still saw the
+#                             previous commit. Pass CI_WAIT_HEAD to avoid it.
 #                             任意。push したコミット(7〜40 桁の 16 進数、
 #                             git rev-parse HEAD)。push の直後の GitHub は、
 #                             check が全部終わった前のコミットを PR の最新と
 #                             して返すことがある。PR の最新のコミットがこの値で
 #                             始まるまでは「check が未登録」として待ち、
 #                             CI_WAIT_REGISTER_TIMEOUT の対象にする。最新の
-#                             コミットがこの値で始まるのを 1 度見たら守りを
-#                             外し、その後の push には通常どおり追従する
+#                             コミットがこの値で始まるのを 1 度見たら、その
+#                             コミットを基準のコミットにし、その後の push で
+#                             は head_changed で止まる。CI_WAIT_HEAD が無い
+#                             ときは、最初の問い合わせでの PR の最新のコミット
+#                             を基準にする。そのため、push の直後に呼んで最初
+#                             の問い合わせが前のコミットを返すと、待ち受けは
+#                             head_changed で止まる。これを避けるには
+#                             CI_WAIT_HEAD を渡す
 #
 # Output / 出力 (stdout):
 #   While waiting, one line only when the state changes, for example
@@ -105,34 +130,50 @@
 #   そして最後の行に結果の行を出す。
 #     failed: <name>, <name>
 #     pending: <name>, <name>
-#     result=<pass|fail|no_checks|timeout|api_error> passed=<n> failed=<n> pending=<n> head=<sha>
+#     result=<pass|fail|no_checks|timeout|api_error|head_changed> passed=<n> failed=<n> pending=<n> head=<sha>
 #   head= is the first 7 digits of the commit the result is about, so a reader
 #   can tell when an old commit was judged ("unknown" when no poll succeeded).
 #   On api_error and timeout the counts and head are those of the last poll
-#   that succeeded. Each API error is reported on stderr in one line.
+#   that succeeded. On head_changed, head= is the PR's new latest commit, the
+#   "head moved:" line just before the result names the base commit and the
+#   new one, and the counts and the failed line are those of the last poll on
+#   the base commit that succeeded; the new commit's checks are not read. When
+#   no poll on the base commit succeeded (its checks could not be read), the
+#   counts are all 0 and no failed line is written. Each API error is reported
+#   on stderr in one line.
 #   head= は判定したコミットの先頭 7 桁で、古いコミットを判定したときに読み手が
 #   気づけるように出す(問い合わせが 1 度も成功しなければ "unknown")。
 #   api_error と timeout の数と head は、最後に成功した問い合わせのもの。
+#   head_changed のときの head= は PR の新しい最新のコミットで、結果の行の前の
+#   "head moved:" の行が基準のコミットと新しいコミットを示す。数と failed: の行
+#   は基準のコミットへの最後に成功した問い合わせのもので、新しいコミットの
+#   check は読まない。基準のコミットへの問い合わせが 1 度も成功していない(その
+#   check を読めなかった)ときは、数はすべて 0 で、failed: の行は出さない。
 #   API の誤りは 1 回ごとに stderr に 1 行書く。
 #
 # Exit codes / 終了コード:
-#   | code | result    | meaning / 意味                                          |
-#   |------|-----------|---------------------------------------------------------|
-#   | 0    | pass      | every check finished and none failed                    |
-#   |      |           | 全部の check が終わり、失敗が無い                       |
-#   | 1    | fail      | every check finished and at least one failed           |
-#   |      |           | 全部の check が終わり、失敗が 1 つ以上ある              |
-#   | 2    | (none)    | the script could not run: a bad argument or setting,   |
-#   |      |           | or a missing command; the reason goes to stderr and    |
-#   |      |           | no result line is written                              |
-#   |      |           | 引数か設定の誤り、またはコマンドが無いので動けない。   |
-#   |      |           | 理由は stderr に書き、結果の行は出さない               |
-#   | 3    | no_checks | no check registered within CI_WAIT_REGISTER_TIMEOUT     |
-#   |      |           | CI_WAIT_REGISTER_TIMEOUT の間に check が登録されない   |
-#   | 4    | timeout   | checks were still pending at CI_WAIT_TIMEOUT            |
-#   |      |           | CI_WAIT_TIMEOUT の時点で未完の check が残っている      |
-#   | 5    | api_error | the API failed CI_WAIT_API_RETRIES + 1 times in a row  |
-#   |      |           | API の誤りが CI_WAIT_API_RETRIES + 1 回続いた          |
+#   | code | result       | meaning / 意味                                          |
+#   |------|--------------|---------------------------------------------------------|
+#   | 0    | pass         | every check finished and none failed                    |
+#   |      |              | 全部の check が終わり、失敗が無い                       |
+#   | 1    | fail         | every check finished and at least one failed           |
+#   |      |              | 全部の check が終わり、失敗が 1 つ以上ある              |
+#   | 2    | (none)       | the script could not run: a bad argument or setting,   |
+#   |      |              | or a missing command; the reason goes to stderr and    |
+#   |      |              | no result line is written                              |
+#   |      |              | 引数か設定の誤り、またはコマンドが無いので動けない。   |
+#   |      |              | 理由は stderr に書き、結果の行は出さない               |
+#   | 3    | no_checks    | no check registered within CI_WAIT_REGISTER_TIMEOUT     |
+#   |      |              | CI_WAIT_REGISTER_TIMEOUT の間に check が登録されない   |
+#   | 4    | timeout      | checks were still pending at CI_WAIT_TIMEOUT            |
+#   |      |              | CI_WAIT_TIMEOUT の時点で未完の check が残っている      |
+#   | 5    | api_error    | the API failed CI_WAIT_API_RETRIES + 1 times in a row  |
+#   |      |              | API の誤りが CI_WAIT_API_RETRIES + 1 回続いた          |
+#   | 6    | head_changed | the PR's latest commit moved away from the base commit |
+#   |      |              | before a result; to wait for the new commit, call the  |
+#   |      |              | script again                                           |
+#   |      |              | 結果が出る前に PR の最新のコミットが基準のコミットから |
+#   |      |              | 動いた。新しいコミットを待つときは呼び直す             |
 set -euo pipefail
 
 # Every external command is guarded explicitly, so that its failure never
@@ -185,6 +226,9 @@ want="${CI_WAIT_HEAD:-}"
 if [ -n "$want" ] && ! [[ "$want" =~ ^[0-9a-f]{7,40}$ ]]; then
   die "CI_WAIT_HEAD must be 7 to 40 lowercase hex digits, got '$want'"
 fi
+# base: the commit the script judges, set by the first poll that is not stale
+# base: スクリプトが判定するコミット。stale でない最初の問い合わせで決める
+base=''
 
 for cmd in gh jq date sleep mktemp tail timeout; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not found on PATH"
@@ -266,15 +310,18 @@ gh_get() {
   return 1
 }
 
-# poll: on success sets head and stale and writes $work/items.tsv; on an API
-# error sets api_reason and returns 1. stale=1 means the PR's latest commit is
-# not CI_WAIT_HEAD yet; its checks are not read and items.tsv is left empty.
-# Once CI_WAIT_HEAD has been seen, want is cleared, so a later push is
-# followed like any other.
-# poll: 成功したら head と stale を設定して $work/items.tsv を書く。API の誤り
-# なら api_reason を設定して 1 を返す。stale=1 は、PR の最新のコミットがまだ
-# CI_WAIT_HEAD でないことを表す。その check は読まず、items.tsv は空にする。
-# CI_WAIT_HEAD を 1 度見たら want を空にするので、その後の push にも追従する。
+# poll: on success sets head, stale and moved, and writes $work/items.tsv
+# unless moved=1; on an API error sets api_reason and returns 1. stale=1 means
+# the PR's latest commit is not CI_WAIT_HEAD yet; its checks are not read and
+# items.tsv is left empty. The first commit that is not stale becomes base.
+# moved=1 means the PR's latest commit is no longer base; its checks are not
+# read and items.tsv keeps the last poll on base.
+# poll: 成功したら head・stale・moved を設定し、moved=1 でなければ
+# $work/items.tsv を書く。API の誤りなら api_reason を設定して 1 を返す。
+# stale=1 は、PR の最新のコミットがまだ CI_WAIT_HEAD でないことを表す。その
+# check は読まず、items.tsv は空にする。stale でない最初のコミットを base に
+# する。moved=1 は、PR の最新のコミットが base でなくなったことを表す。その
+# check は読まず、items.tsv は base への最後の問い合わせのまま残す。
 poll() {
   gh_get "$work/pull.json" "repos/{owner}/{repo}/pulls/$pr" || return 1
   head="$(jq -r '.head.sha // empty' "$work/pull.json" 2>/dev/null)" || head=''
@@ -283,14 +330,18 @@ poll() {
     return 1
   fi
   stale=0
-  if [ -n "$want" ]; then
-    if [[ "$head" == "$want"* ]]; then
-      want=''
-    else
-      stale=1
-      : >"$work/items.tsv"
+  moved=0
+  if [ -n "$base" ]; then
+    if [ "$head" != "$base" ]; then
+      moved=1
       return 0
     fi
+  elif [ -n "$want" ] && [[ "$head" != "$want"* ]]; then
+    stale=1
+    : >"$work/items.tsv"
+    return 0
+  else
+    base=$head
   fi
   gh_get "$work/check_runs.json" --paginate "repos/{owner}/{repo}/commits/$head/check-runs?per_page=100" || return 1
   gh_get "$work/status.json" --paginate "repos/{owner}/{repo}/commits/$head/status?per_page=100" || return 1
@@ -352,6 +403,21 @@ while :; do
   if poll; then
     tick
     errors=0
+    # The PR's latest commit left base: stop instead of following it (#924).
+    # The move is reported from base, not from sha: when the checks of base
+    # could not be read, sha is still unknown or the stale commit before it.
+    # The counts are those of the last count, which is on base, or all 0 when
+    # no poll on base succeeded (only the empty stale items were counted).
+    # PR の最新のコミットが base から動いたら、追従せずに止まる(#924)。
+    # 移動元は sha でなく base で示す。base の check を読めなかった回の後は、
+    # sha が unknown か、その前の stale のコミットのままだからである。数は最後
+    # の count のもので、base への問い合わせが 1 度も成功していなければ 0 に
+    # なる(それまでに数えたのは stale の空の items だけ)。
+    if [ "$moved" = 1 ]; then
+      echo "head moved: ${base:0:7} -> ${head:0:7}"
+      sha=$head
+      finish head_changed 6
+    fi
     if [ "$head" != "$sha" ]; then
       if [ "$sha" != unknown ]; then
         echo "head moved: ${sha:0:7} -> ${head:0:7}"

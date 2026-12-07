@@ -1,6 +1,6 @@
 # /wt の作業指示プロンプトのテンプレート
 
-このファイルは、`/wt` の司令塔が worker に払い出す作業指示プロンプトの雛形である。司令塔は、手順4 で作業指示を払い出すときにこのファイルを Read し、4 つのバッククォートで囲んだ範囲の中身のプレースホルダを埋めて使う。囲みの中の「`/wt` の SKILL.md の …」のような指し方は、移す前の `/wt` の SKILL.md の中の位置を指す。
+このファイルは、`/wt` の司令塔が worker に払い出す作業指示プロンプトの雛形である。司令塔は、手順4 で作業指示を払い出すときにこのファイルを Read し、4 つのバッククォートで囲んだ範囲の中身のプレースホルダを埋めて使う。囲みの中で `references/` の文書を指す参照は、「`~/.claude/skills/wt/references/troubleshooting.md` の「…」参照」のように、配備先のファイルのパスと、そのファイルの中の節の名前で指す。
 
 ````
 あなたは worktree <worktree-path>（ブランチ <branch-name>）で作業する実装担当エージェントです。
@@ -15,6 +15,7 @@
 - <具体的な完了条件を箇条書き>
 - bash(`*.sh` や、タスク定義の中のシェル)を変えた PR では、ShellCheck をローカルで実行し、info 級を含めて指摘ゼロを確認する。dotfiles では `mise run lint:shellcheck` を使う(ほかのリポジトリでは、司令塔が指示書を書くときにこの行を対象リポジトリに合った検証コマンドへ書き換える)
 - push の前に、ワークスペース全体のテストを、最初の失敗で止まらない形で流す(cargo なら `cargo test --workspace --no-fail-fast`。ほかのリポジトリでは、司令塔が指示書を書くときに対象リポジトリの検査に書き換える)。落ちた回のテストの本数を PR の本文に写さない
+- 新しいファイルを足した PR で `nix:build` の `result` の中身を確かめるときは、新しいファイルを `git add` してからビルドを流す(未追跡のファイルは flake のソースに入らず `result` にも入らないので、配備の定義の誤りと決めつけない。コミットまではしなくても `git add` だけで入る)。この行は nix で配備する dotfiles だけに当てはまる(ほかのリポジトリでは、司令塔が指示書を書くときにこの行を対象リポジトリに合わせて書き換え、nix を使わないリポジトリでは外す)
 - 変更をコミットし、gh pr create で main 向け PR を作成する（タイトル・本文は日本語）。作った PR の番号と URL は、`gh pr create` の出力でなく、`gh pr view --json number,url` で読む(出力の末尾が `gh event listen` の案内になり、URL が出ないことがある)
 - 関連 Issue があれば PR 本文に Closes #<番号> を入れる
 
@@ -39,7 +40,7 @@
 - 裏の処理(CI・テスト・ビルド)を待つ間は、返答を 1〜2 文で終えてターンを閉じる。空の行やタグで返答を埋めない
 - 指示書と前任の申し送りに書かれた前提と期待のうち、根拠の file:line が無いものと、「未確認」と書かれたものは、使う前に main の現物と照らす。食い違ったら、その前提と期待を使わずに「## 相談」の手順で司令塔に知らせる。自分が後任や司令塔に渡す期待にも根拠の file:line を書き、照らしていない期待は「未確認の期待」と書く(理由は `~/.claude/skills/wt/references/rationale.md` の「指示書と申し送りを file:line で書く」参照)
 - 裏(run_in_background)で流したコマンドの成否は、完了の通知の exit code で決めない。通知の exit code はコマンドの全体の最後のコマンドのもので、後ろに `echo` を置いたり、パイプで `tail` などに渡したりすると、テストや CI の成否を表さない。裏で流すコマンドは、出力をログに書き、末尾で終了コードもログに書く(例: `<コマンド> > <ログ> 2>&1; echo "EXIT $?" >> <ログ>`)。成否は、ログの終了コードと結果の行(cargo なら `test result:` の行、CI なら次の行の `ci_wait.sh` の最後の 1 行 `result=…`)を読んで決める
-- CI 待ちは `bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼ぶ(パイプで `tail` などに渡さない)。成否は、stdout の最後の 1 行 `result=<pass|fail|no_checks|timeout|api_error> passed=<n> failed=<n> pending=<n> head=<sha>` と終了コード(0 が pass、1 が fail、2 がスクリプトが動けない(結果の行なし)、3 が no_checks、4 が timeout、5 が api_error)で読む。`head=` が自分の push したコミットの先頭 7 桁と合うことも確かめる。push の直後に check がまだ登録されていない間と、check が pending の間は、スクリプトが待ち続けるので、「no checks reported」を見て自分で再実行する手順は要らない。`sleep N && gh pr checks` は使わない(ハーネスに blocked されうる。待ちはスクリプトが受け持つ)。pass 以外は通ったと扱わない。fail なら、結果の行の前の `failed:` の行で落ちた check の名前を読んで直す。no_checks・timeout・api_error は成否が決まっていない結果なので、結果の行をそのまま報告に書く(契約の全文は `ci_wait.sh` の先頭のコメント参照)
+- CI 待ちは、push した後に `CI_WAIT_HEAD="$(git rev-parse HEAD)" bash ~/.claude/skills/wt/ci_wait.sh <PR番号>` を run_in_background で呼ぶ(パイプで `tail` などに渡さない)。`CI_WAIT_HEAD` は、スクリプトが判定するコミットを自分の push したコミットに決める。`CI_WAIT_HEAD` を付けないと、push の直後に PR が前のコミットを返したとき、スクリプトは head_changed で止まる。成否は、stdout の最後の 1 行 `result=<pass|fail|no_checks|timeout|api_error|head_changed> passed=<n> failed=<n> pending=<n> head=<sha>` と終了コード(0 が pass、1 が fail、2 がスクリプトが動けない(結果の行なし)、3 が no_checks、4 が timeout、5 が api_error、6 が head_changed)で読む。head_changed 以外の結果では、`head=` が自分の push したコミットの先頭 7 桁と合うことも確かめる。head_changed は、待つ間に PR の最新のコミットが `CI_WAIT_HEAD` から動いたので、スクリプトが新しいコミットに追従せずに止まったことを表す。このときの `head=` は動いた先のコミットである。動いた先が自分の後の push なら、そのコミットについて呼び直す。push の直後に check がまだ登録されていない間と、check が pending の間は、スクリプトが待ち続けるので、「no checks reported」を見て自分で再実行する手順は要らない。`sleep N && gh pr checks` は使わない(ハーネスに blocked されうる。待ちはスクリプトが受け持つ)。pass 以外は通ったと扱わない。fail なら、結果の行の前の `failed:` の行で落ちた check の名前を読んで直す。no_checks・timeout・api_error と、呼び直さない head_changed は、成否が決まっていない結果なので、結果の行をそのまま報告に書く(契約の全文は `ci_wait.sh` の先頭のコメント参照)
 
 ## 相談
 実装の方向を左右する判断で確信が持てないときは、最終報告まで抱え込まず、その場で司令塔へ相談を push する。判断に迷う点のうち、実装の方向を左右しない小さなものは上記「## 制約」の通り最終報告に書けばよい。

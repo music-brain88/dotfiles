@@ -94,6 +94,7 @@ start_clock=1000000
 # Two made-up commits / 架空のコミット 2 つ
 sha_a="$(printf 'a%.0s' {1..40})"
 sha_b="$(printf 'b%.0s' {1..40})"
+sha_c="$(printf 'c%.0s' {1..40})"
 
 # ---------------------------------------------------------------------------
 # Answers / 応答の組み立て
@@ -396,21 +397,26 @@ export CI_WAIT_HEAD="${sha_b:0:7}" CI_WAIT_REGISTER_TIMEOUT=60
 check_runs "Detect Changes|completed|success|1" | put check-runs
 run_wait "CI_WAIT_HEAD never shows up" 3 "result=no_checks passed=0 failed=0 pending=0 head=aaaaaaa" 7
 
-# 14b. After CI_WAIT_HEAD has been seen, a new push is followed: the new
-#      commit's checks are read, not treated as an old head (review of #898).
-#      CI_WAIT_HEAD を 1 度見た後の新しい push には追従し、新しいコミットの
-#      check を読む。古い head の扱いにしない(#898 のレビュー)。
+# 14b. After CI_WAIT_HEAD has been seen, a new push is not followed: the wait
+#      stops with head_changed (exit 6), head= names the new commit, and the
+#      counts are the base commit's. The new commit's checks would pass, so
+#      following it would wrongly answer pass for the base commit (#924).
+#      CI_WAIT_HEAD を 1 度見た後の新しい push には追従せず、head_changed
+#      (終了コード 6)で止まる。head= は新しいコミットを示し、数は基準の
+#      コミットのもの。新しいコミットの check は通る設定なので、追従すると
+#      基準のコミットを pass と取り違える(#924)。
 new_case
 export CI_WAIT_HEAD="$sha_a"
 pull "$sha_a" | put pull.1
 pull "$sha_b" | put pull
 check_runs "Detect Changes|in_progress||1" | put check-runs.1
 check_runs "Detect Changes|completed|success|1" | put check-runs
-run_wait "CI_WAIT_HEAD then a new push" 0 "result=pass passed=1 failed=0 pending=0 head=bbbbbbb" 7
-check "CI_WAIT_HEAD then a new push: reads the new commit's checks" \
-  grep -q "commits/$sha_b/check-runs" "$FAKE_DIR/calls"
-check "CI_WAIT_HEAD then a new push: reports the move" \
-  grep -qx "head moved: aaaaaaa -> bbbbbbb" "$root/stdout"
+run_wait "CI_WAIT_HEAD then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=1 head=bbbbbbb" 7
+check "CI_WAIT_HEAD then a new push: does not read the new commit's checks" \
+  absent "commits/$sha_b/" "$FAKE_DIR/calls"
+check "CI_WAIT_HEAD then a new push: reports the move just before the result" \
+  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
 
 # 14c. CI_WAIT_REGISTER_TIMEOUT shorter than CI_WAIT_INTERVAL: no_checks comes
 #      at the register deadline, not one interval later, also while waiting
@@ -454,6 +460,84 @@ check_runs "Detect Changes|completed|success|1" | put check-runs
 run_wait "a hanging call is retried" 0 "result=pass passed=1 failed=0 pending=0 head=aaaaaaa" 7
 check "a hanging call is retried: says why" grep -q 'API error (1 of 6): .*no answer within 1s' "$root/stderr"
 
+# 14f. Without CI_WAIT_HEAD the first poll's commit is the base commit, and a
+#      new push ends the wait the same way (#924).
+#      CI_WAIT_HEAD が無いときは最初の問い合わせのコミットを基準にし、新しい
+#      push で同じく止まる(#924)。
+new_case
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull
+check_runs "Detect Changes|completed|success|1" "Nix Check & Format|in_progress||1" | put check-runs.1
+check_runs "Detect Changes|completed|success|1" | put check-runs
+run_wait "a new push without CI_WAIT_HEAD" 6 \
+  "result=head_changed passed=1 failed=0 pending=1 head=bbbbbbb" 7
+check "a new push without CI_WAIT_HEAD: does not read the new commit's checks" \
+  absent "commits/$sha_b/" "$FAKE_DIR/calls"
+check "a new push without CI_WAIT_HEAD: reports the move just before the result" \
+  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+check "a new push without CI_WAIT_HEAD: stops at the next poll" [ "$(elapsed)" = 30 ]
+
+# 14g. With CI_WAIT_HEAD, the move from the previous commit to CI_WAIT_HEAD
+#      does not stop the wait, and a later push does: CI_WAIT_HEAD, not the
+#      first poll's commit, is the base commit (#924).
+#      CI_WAIT_HEAD があるとき、前のコミットから CI_WAIT_HEAD への移りでは止まら
+#      ず、その後の push で止まる。基準は最初の問い合わせのコミットでなく
+#      CI_WAIT_HEAD である(#924)。
+new_case
+export CI_WAIT_HEAD="$sha_b"
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull.2
+pull "$sha_c" | put pull
+check_runs "Detect Changes|in_progress||1" | put check-runs.1
+check_runs "Detect Changes|completed|success|1" | put check-runs
+run_wait "previous commit, CI_WAIT_HEAD, then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=1 head=ccccccc" 7
+check "previous commit, CI_WAIT_HEAD, then a new push: reads only CI_WAIT_HEAD's checks" \
+  [ "$(grep -c 'check-runs' "$FAKE_DIR/calls")" = "$(grep -c "commits/$sha_b/check-runs" "$FAKE_DIR/calls")" ]
+check "previous commit, CI_WAIT_HEAD, then a new push: reports both moves" \
+  [ "$(grep -c '^head moved: ' "$root/stdout")" = 2 ]
+check "previous commit, CI_WAIT_HEAD, then a new push: the last move is from CI_WAIT_HEAD" \
+  [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
+
+# 14h. Without CI_WAIT_HEAD, the checks of the base commit cannot be read at
+#      the first poll, and the head moves at the next one. The move is still
+#      reported from the base commit, and the counts are all 0 (review of
+#      #935).
+#      CI_WAIT_HEAD が無く、最初の回で基準のコミットの check を読めず、次の回
+#      で head が動く。移動は基準のコミットからとして示し、数はすべて 0 にする
+#      (#935 のレビュー)。
+new_case
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull
+echo '!err gh: Server Error (HTTP 502)' | put check-runs.1
+check_runs "Detect Changes|completed|failure|1" | put check-runs
+run_wait "base checks unread, then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=0 head=bbbbbbb" 7
+check "base checks unread, then a new push: reports the move from the base commit" \
+  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+check "base checks unread, then a new push: no failed line" absent '^failed:' "$root/stdout"
+check "base checks unread, then a new push: does not read the new commit's checks" \
+  absent "commits/$sha_b/" "$FAKE_DIR/calls"
+
+# 14i. With CI_WAIT_HEAD, the PR shows the previous commit, then CI_WAIT_HEAD,
+#      whose checks cannot be read, then another commit. The move is reported
+#      from CI_WAIT_HEAD, not from the previous commit (review of #935).
+#      CI_WAIT_HEAD があり、PR が前のコミット、CI_WAIT_HEAD(その check を読め
+#      ない)、別のコミットの順に返す。移動元は前のコミットでなく CI_WAIT_HEAD
+#      で示す(#935 のレビュー)。
+new_case
+export CI_WAIT_HEAD="$sha_b"
+pull "$sha_a" | put pull.1
+pull "$sha_b" | put pull.2
+pull "$sha_c" | put pull
+echo '!err gh: Server Error (HTTP 502)' | put check-runs.1
+run_wait "CI_WAIT_HEAD checks unread, then a new push" 6 \
+  "result=head_changed passed=0 failed=0 pending=0 head=ccccccc" 7
+check "CI_WAIT_HEAD checks unread, then a new push: reports the move from CI_WAIT_HEAD" \
+  [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
+check "CI_WAIT_HEAD checks unread, then a new push: one move line" \
+  [ "$(grep -c '^head moved: ' "$root/stdout")" = 1 ]
+
 # 15. Bad arguments and settings end with exit 2, no stdout and no gh call.
 #     引数と設定の誤りは、stdout を出さず gh も呼ばずに終了コード 2 で終わる。
 bad_run() {
@@ -486,7 +570,8 @@ new_case
 code=0
 timeout "$limit" "$BASH" "$wait_sh" --help >"$root/stdout" 2>"$root/stderr" || code=$?
 check "--help exits 0" [ "$code" = 0 ]
-check "--help shows the exit code table" grep -q '| 5    | api_error |' "$root/stdout"
+check "--help shows the exit code table" grep -q '| 5    | api_error    |' "$root/stdout"
+check "--help shows head_changed" grep -q '| 6    | head_changed |' "$root/stdout"
 check "--help shows CI_WAIT_HEAD" grep -q 'CI_WAIT_HEAD' "$root/stdout"
 check "--help shows CI_WAIT_CALL_TIMEOUT" grep -q 'CI_WAIT_CALL_TIMEOUT' "$root/stdout"
 check "--help shows the head= field" grep -q 'pending=<n> head=<sha>' "$root/stdout"
