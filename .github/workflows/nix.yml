@@ -98,6 +98,29 @@ jobs:
         run: |
           nix develop --command nixpkgs-fmt --check flake.nix home.nix nix/
 
+  # 全 SKILL.md の容量の検問 (#919)。上限は 25,000 バイト・300 行で、超えたら落ちる。15,000 バイトを超えたら警告だけ出す。
+  # needs: changes を付けない: SKILL.md は .md なので、SKILL.md だけを変えた PR では changes が code=false を出し、
+  # check ジョブごと省かれる (#926 で SKIPPED だった)。止めたい PR で検問が走るよう、changes の出力に左右されないジョブにする。
+  # changes の除外の集合は変えない (重いジョブを .md だけの PR で走らせない設計を保つ)。数秒で終わるので、条件を付けずに毎回走らせる。
+  # Nix は入れず、runner の python3 で標準ライブラリだけのスクリプトを直接走らせる。手元の `mise run lint:skills` と同じ 2 行を流す。
+  # Gate every SKILL.md (#919): over 25,000 bytes or 300 lines fails, over 15,000 bytes only warns.
+  # No `needs: changes`: SKILL.md ends in .md, so a PR that only touches SKILL.md gets code=false and the whole check job
+  # is skipped (it was SKIPPED on #926). This job does not depend on that output, so the gate runs on the PRs it must stop.
+  # The exclusion set of changes stays as it is (heavy jobs still skip on .md-only PRs). It takes seconds, so it always runs.
+  # No Nix: the runner's python3 runs the stdlib-only script directly, the same two lines as `mise run lint:skills`.
+  skill-size:
+    name: Skill Size Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check SKILL.md sizes
+        run: python3 -I -B nix/checks/skill_size_check.py
+
+      - name: Test the size check
+        run: python3 -I -B -m unittest discover -s nix/checks/tests -p 'skill_size_check_test.py' -v
+
   # Build in Arch Linux container with Docker layer cache
   # This preserves the Arch Linux environment for testing
   # Note: We manually pull/run Docker instead of using `container:` section
