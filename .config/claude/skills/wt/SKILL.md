@@ -186,7 +186,7 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 ### 5. 対話プロトコル(委任後の監視と対話)
 
 #### (1) 下り=指示
-追加の指示と【相談】への回答は `herdr agent prompt <agent-name> "<テキスト>"` で送る。
+追加の指示と【相談】への回答は `herdr agent prompt <agent-name> "<追加指示のテキスト>"` で送る。
 - MUST: 宛先は手順4のユニーク名で、実行前に確かめる[W-082][W-083]
 - MUST: 送信前に `herdr agent read` で見る。メニュー表示中は `agent prompt` を使わない。blocked は代理承認せず、即検知して人間に知らせる。選択肢を確定するときは `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)を使い、ダイアログの操作後は数秒置いて消えたのを確かめてから次を送る[W-084]
 - MUST: 入力欄の【相談】【報告】の無い未送信テキストは、placeholder か実入力かを判別するまで置換しない[W-085]
@@ -207,7 +207,7 @@ herdr agent get "$AGENT_NAME"
 
 herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドディレクトリ>/wait-${AGENT_NAME}.json"
 ```
-`blocked` なら承認を仰ぎ、`idle` / `done` なら完了報告を W-102 のコマンドで読む(`idle` は下記の判別を行う)。
+`blocked` なら承認を仰ぎ、`idle` / `done` なら完了報告を W-102 のコマンドで読む(`idle` は下記で判別する)。
 - MUST: ログのファイル名に `<agent-name>` を含め、自分のスクラッチパッドの下に置く(`/tmp` 直下の固定パスは使わない)[W-093][W-094]
 - MUST NOT: 定期ポーリング(`herdr pane list` 等のループ)をしない[W-096]
 - MUST: wait と read は手順4のユニーク名を直接指し、`herdr wait agent-status` でなく `herdr agent wait <agent-name>` を使う[W-095][W-098]
