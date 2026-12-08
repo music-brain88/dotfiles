@@ -58,7 +58,7 @@
           (final: prev: {
             github-copilot-cli = prev.github-copilot-cli.overrideAttrs (old:
               let
-                copilotVersion = "1.0.91";
+                copilotVersion = "1.0.122";
               in
               {
                 version = copilotVersion;
@@ -69,7 +69,7 @@
                 # and native binaries live in the platform-specific release asset.
                 src = prev.fetchzip {
                   url = "https://github.com/github/copilot-cli/releases/download/v${copilotVersion}/github-copilot-${copilotVersion}-linux-x64.tgz";
-                  hash = "sha256-bdwIZLSTNitGMcw/oWrHDHQqXUBkRBUi61rYPJ6QUi4=";
+                  hash = "sha256-Z2p3Lw7AEldjb04PUHZCTpB/SfehTiz8Z+WVyoJJPDg=";
                 };
                 # nixpkgs 側の derivation が npm tarball 前提の sourceRoot = "package" を
                 # 設定するようになったが、GitHub Release アセットはルート直下にファイルを
@@ -109,6 +109,14 @@
                   "libwayland-client.so.0"
                   "libdbus-1.so.3"
                   "libxdo.so.3"
+                  # 音声入力機能 (copilot-voice-assets の libfoundry_local.so) 用の
+                  # ONNX Runtime。アセットには同梱されておらず、CLI 利用では音声入力を
+                  # 使わないため無視する (v1.0.122 への更新時点で必要になった)。
+                  # ONNX Runtime for the voice input feature (libfoundry_local.so in
+                  # copilot-voice-assets). Not bundled in the asset and unused in CLI
+                  # usage, so ignore it (needed as of the bump to v1.0.122).
+                  "libonnxruntime.so.1"
+                  "libonnxruntime-genai.so"
                 ];
                 # npm version may not match internal binary version string
                 doInstallCheck = false;
