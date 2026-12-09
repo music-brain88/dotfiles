@@ -95,11 +95,12 @@ v3.0.0 からの lint は、作業フォルダの外のファイルと、作業�
 | 否定対比(A ではなく B) | `negative_parallelism`、`negative_parallelism_density` | 従う。ただし対比が内容そのもののとき(設計案の比較)は残す | 修辞としての否定対比と、比較としての否定対比は別 |
 | 1 文の読点の多さと、間を作るだけの読点 | lint は読点の数を数えない。上流の SKILL.md の「文長と読点の調整」は v3.0.0 から読点の数の目安を外し、間を作るだけの読点を外す位置と残す位置を決めている。今の節は短い主題・主語・目的語のすぐあとの読点を外す。誤読を防ぐ所や文頭の場面の枠のあとで文が長い所、定義の「〜とは」のあとなどの読点は残す。上流の節は lint の `pause_comma` の候補を残す読点に当たらなければ外し、候補に出なかった同じ形の読点も同じ決まりで見るとしている。lint は v3.3.0 から `--doc-type` を付けないときも、間を作るだけの読点を `pause_comma`(info)として出す。`standalone-check --with-yomiyasu` は `--doc-type` を付けないので、この info を表示する | 従う。1 文の読点の数は `standalone-check` の TOUTEN(1 文に読点が 3 つ以上)で見る | 本規範の 2 と同じ |
 | 同一文末の 3 連続 | `sentence_end_repetition` | 従う | 同じ文末が続いて読みにくいときは、語順や文のまとめ方を変える。文の働きは変えない |
-| 絵文字、文末コロン、ダッシュ記号 | `emoji_prohibited`、`trailing_colon`、`dash_decoration`、`dash_insertion`、`dash_list_ending` | 従う | 配布文書に装飾は要らない |
-| 英語の直訳語(version の意味の「版」、regression の意味の「回帰」) | `translated_term` | 従う。ソフトウェアの version は「バージョン」と書く | 「正本」と違い、本環境で意味を決めて使っている語ではない。「バージョン」と書いても意味を失わない |
+| 絵文字、文末コロン、ダッシュ記号 | `emoji_prohibited`、`trailing_colon`、`dash_decoration`、`dash_insertion`、`dash_list_ending` | 従う。ただし Diátaxis の象限の絵文字(🎓🔧📖💡)は読まない | 配布文書に装飾は要らない。象限の絵文字は docs の 4 つの象限を表す語彙として使っている。`standalone-check --with-yomiyasu` は象限の絵文字を伏せてから文書を lint に渡す |
+| 英語の直訳語(version の意味の「版」、regression の意味の「回帰」)、実物の名前の代わりに使うたとえの名詞(例: 「関所」) | `translated_term`、`calque` | 従う。ソフトウェアの version は「バージョン」と書く。たとえの名詞は実物の名前に書き換える | 「正本」と違い、本環境で意味を決めて使っている語ではない。「バージョン」と書いても意味を失わない。たとえの名詞は読み手にたとえの解釈を求める |
 | 太字頻度、箇条書き比率 | `excess_bold`、`excess_list` | **走査型文書では読まない** | 走査される文書では見出し・表・箇条書きが区分の分解を肩代わりする(グローバル CLAUDE.md「報告と分解の形」)。読み物に適用するときだけ従う |
 | スロップ語「正本」 | `slop_vocabulary`(message が「正本」を含むもの) | **読まない** | 本環境では「正本」は版管理と法律文書の用語として使う |
 | スロップ語「土台」「本質的」「装置」など | `slop_vocabulary` | 文脈で判断する | 専門用語や固有の名称(例: cognitive-rhythm-writing の「装置」)は言い換えない。yomiyasu 自身も専門用語の保持を指示している |
+| この表に無い指摘 | 表に無い rule ID | warn と error は従う。info は文脈で判断する | 上流が rule を増やしても、表を毎回直さずに済ませるため |
 
 ## 執筆後の点検手順
 
@@ -115,6 +116,8 @@ v3.0.0 からの lint は、作業フォルダの外のファイルと、作業�
    ```
 
    `--with-yomiyasu` を付けると、`~/.claude/skills/yomiyasu/scripts/yomiyasu_lint.py` を `python3` で続けて実行し、上の表で「読まない」とした指摘を rule ID で見分けて除いて表示する。`standalone-check` は文書を lint の標準入力で渡すので、`.config/` 配下の文書とリポジトリの外の文書も検査できる。lint の場所は `--yomiyasu-script <パス>` か環境変数 `STANDALONE_CHECK_YOMIYASU` で指定できる。判定は物理行ではなく段落単位で行うので、Markdown の折り返し(読点の後で改行した 1 文)は体言止めに数えない。終了コードは、本スクリプトの WARN か yomiyasu の warn があれば 1、ファイルを読めないか lint を実行できなければ 2、それ以外は 0 になる。INFO と yomiyasu の info は表示だけで、終了コードに影響しない。lint を実行できなかったときは `[SKIP]` と表示し、検査済みとはみなさない。`standalone-check` が PATH に無いときは、dotfiles で `mise run nix:switch` を実行してから使う。
+
+   `standalone-check` は文でない Markdown の構造を検査しない。水平線(`---`・`***`・`___`)とメタ情報の行(1 行だけの引用で `**ラベル:** 値` の形をして、値が 40 字以内で句点を含まないもの。Diátaxis の象限バッジなど)は検査から外す。リンクで始まる箇条書きは索引の行として扱い、体言止め(LIST)だけを検査しない。`--with-yomiyasu` は Diátaxis の象限の絵文字(🎓🔧📖💡)を伏せてから文書を lint に渡す。
 4. **修正は 2 回まで**。警告をゼロにすることを目的にしない。専門用語、固有名詞、意図した短い見出し語は残す。
 
 ## 修正指示への使い方

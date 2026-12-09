@@ -22,12 +22,13 @@ dotfiles が参照している yomiyasu スキルのバージョンを上げる�
 
 ## 本環境での読み替え / Local reading rules
 
-dotfiles は上流のファイルを書き換えません。本環境の表記と衝突する指摘(走査型文書で太字と箇条書きが多いという指摘、版管理と法律文書の用語として使う「正本」への指摘など)は、次の 2 か所で読み替えます。
+dotfiles は上流のファイルを書き換えません。本環境の表記と衝突する指摘(走査型文書で太字と箇条書きが多いという指摘、版管理と法律文書の用語として使う「正本」への指摘など)は、次の 3 か所で読み替えます。
 
 - `.config/skills/standalone-report-writing/SKILL.md` の「yomiyasu の指摘の読み方」の表が、指摘の種類ごとに従うか読まないかを決めます。表の各行には、対応する yomiyasu の rule ID を書いています。
 - `tools/standalone-check/src/main.rs` の `YOMIYASU_IGNORED_RULES` と `YOMIYASU_IGNORED_SLOP_MARK` が、`--with-yomiyasu` で表示しない指摘を決めます。判定の詳細は、[standalone-check の README の「yomiyasu の指摘のうち除外するもの」](../../tools/standalone-check/README.md#yomiyasu-の指摘のうち除外するもの)の節にあります。
+- `tools/standalone-check/src/main.rs` の `DIATAXIS_MARKS` が `--with-yomiyasu` で lint に渡す前の文書から消す字を決めます。今の値は Diátaxis の象限の絵文字(🎓🔧📖💡)の 4 字です。docs は象限の絵文字を 4 つの象限を表す語彙として使っているので、`emoji_prohibited` の指摘を出させません。消す理由と、指摘の `message` で見分けない理由は、同じ README の節にあります。
 
-上流の挙動を変えたくなったときも、上流のファイルではなく、この 2 か所を直します。読み替えでは足りず、上流のファイルに手を入れる必要が出たときは、取り込み方を見直す Issue を立てます。取り込み方の比較は #782 を見てください。
+上流の挙動を変えたくなったときも、上流のファイルではなく、この 3 か所を直します。読み替えでは足りず、上流のファイルに手を入れる必要が出たときは、取り込み方を見直す Issue を立てます。取り込み方の比較は #782 を見てください。
 
 ## 更新の手順 / Update procedure
 
