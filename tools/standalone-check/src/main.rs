@@ -81,11 +81,11 @@ lazy_re!(
     re_meta_label,
     r"^\*\*[^*]+[:：]\*\*[ \t]*(\S.*)$|^\*\*[^*]+\*\*[:：][ \t]*(\S.*)$"
 );
-// 項目の先頭が Markdown のリンク(太字で包んだものも含む) / List item starting with a (possibly bold) link.
-lazy_re!(
-    re_link_head,
-    r"^(?:\[[^\]]+\]\([^)]*\)|\*\*\[[^\]]+\]\([^)]*\)\*\*)"
-);
+// 項目の先頭が Markdown のリンク(太字で包んだものも含む)か。先頭の `**`(あっても無くてもよい)と
+// `[名前](` までで判定し、リンクの先の終わりと閉じの `**` は読まない(リンクの先に括弧があっても当たる)。
+// List item starting with a (possibly bold) link. Matching stops at the optional `**` and `[name](`; the
+// link target's end and the closing `**` are not read, so a target containing parentheses still matches.
+lazy_re!(re_link_head, r"^(?:\*\*)?\[[^\]]+\]\(");
 lazy_re!(
     re_context_words,
     r"こっち|あっち|そっち|先方|あの人|例の|さっき|先ほどの|前に話した|前回話した|この前の|あの件|その件|くだんの|上で言った|冒頭で言った"
@@ -1393,6 +1393,36 @@ mod tests {
             "# 題\n\n依頼者が確認する。\n\n- [設計](a.md) - さっき決めた方針の記録\n",
         );
         assert_eq!(codes(&f), vec![("CONTEXT", 5)], "{f:?}");
+    }
+
+    #[test]
+    fn link_head_tolerates_parens_in_target_and_rejects_non_links() {
+        // PR #942 のレビュー: リンクの先に括弧があっても、リンクで始まる項目として LIST を外す
+        // Review on PR #942: a link target with parentheses still counts as a link-headed item.
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n\
+             - **[設定資料](https://example.org/guide_(Linux))** - ハイブリッド構成の理由と設定方針を説明する資料\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n\
+             - [設定資料](https://example.org/guide_(Linux)) - ハイブリッド構成の理由と設定方針を説明する資料\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+        // チェックボックスと、角括弧で始まるがリンクでない項目は、今までどおり LIST を出す
+        // Checkboxes and bracketed non-link items still get LIST.
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n- [ ] ハイブリッド構成の理由と設計方針をまとめた一覧の資料\n",
+        );
+        assert_eq!(codes(&f), vec![("LIST", 5)], "{f:?}");
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n- [メモ] ハイブリッド構成の理由と設計方針をまとめた一覧の資料\n",
+        );
+        assert_eq!(codes(&f), vec![("LIST", 5)], "{f:?}");
     }
 
     #[test]
