@@ -260,6 +260,84 @@ fn yomiyasu_receives_document_on_stdin_not_as_path() {
     assert_eq!(kept[0]["file"], document.to_str().unwrap());
 }
 
+/// テストごとの一時ディレクトリ / Per-test scratch directory.
+fn scratch_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("standalone-check-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn yomiyasu_does_not_receive_diataxis_marks() {
+    // #649 表の 4: 象限の印 🎓🔧📖💡(と直後の U+FE0F)だけを消して lint に渡す。行の数は変えない。
+    // Only the quadrant marks (plus a VS16 right after them) are removed; other emoji and line count stay.
+    let dir = scratch_dir("marks");
+    let document = dir.join("doc.md");
+    let original = "# 手順 🎓\n\n> **Diátaxis:** 📖 Reference\n\n\
+                    🔧\u{FE0F} 道具と 💡 考え方と 📁 置き場を書く。\n☑\u{FE0F} ✅ 済みにする。\n";
+    std::fs::write(&document, original).unwrap();
+    let captured = dir.join("stdin.txt");
+    let o = run_with_env(
+        &[
+            document.to_str().unwrap(),
+            "--json",
+            "--yomiyasu-script",
+            fixture("fake_yomiyasu_capture.sh").to_str().unwrap(),
+        ],
+        &[(
+            "STANDALONE_CHECK_TEST_STDIN_OUT",
+            captured.to_str().unwrap(),
+        )],
+    );
+    let received = std::fs::read_to_string(&captured).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    for mark in ['\u{1F393}', '\u{1F527}', '\u{1F4D6}', '\u{1F4A1}'] {
+        assert!(
+            !received.contains(mark),
+            "{mark} reached the lint: {received:?}"
+        );
+    }
+    assert_eq!(
+        received,
+        "# 手順 \n\n> **Diátaxis:**  Reference\n\n 道具と  考え方と 📁 置き場を書く。\n☑\u{FE0F} ✅ 済みにする。\n"
+    );
+    assert_eq!(received.lines().count(), original.lines().count());
+}
+
+#[test]
+fn yomiyasu_that_ignores_stdin_is_not_a_failure() {
+    // 標準入力を読まずに終わる lint でも、書き込みの BrokenPipe を失敗にしない。
+    // パイプの容量を超える大きさにして、書き込みが必ず途中で切れるようにする。
+    // A lint that exits without reading stdin must not turn the broken pipe into a failure; the document
+    // is larger than a pipe buffer so the write cannot finish before the lint exits.
+    let dir = scratch_dir("nostdin");
+    let document = dir.join("big.md");
+    let line = "依頼者が 📖 確認する。\n";
+    std::fs::write(&document, format!("# 題\n\n{}", line.repeat(40_000))).unwrap();
+    let o = run_with_env(
+        &[
+            document.to_str().unwrap(),
+            "--json",
+            "--yomiyasu-script",
+            fixture("fake_yomiyasu_report.sh").to_str().unwrap(),
+        ],
+        &[("STANDALONE_CHECK_TEST_REPORT", r#"{"findings":[]}"#)],
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).expect("valid JSON");
+    assert_eq!(
+        v["yomiyasu_status"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap(),
+        "ok"
+    );
+}
+
 #[test]
 fn yomiyasu_checks_document_under_dot_directory() {
     // `.config/skills/` 配下の SKILL.md と同じく、道筋に点で始まる部分がある文書も検査できる。

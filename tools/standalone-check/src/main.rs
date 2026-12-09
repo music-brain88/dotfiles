@@ -70,6 +70,22 @@ lazy_re!(re_table, r"^\s*\|");
 lazy_re!(re_list_item, r"^\s*(?:[-*+]|\d+\.)\s+(.*)$");
 lazy_re!(re_blockquote, r"^\s*>\s?(.*)$");
 lazy_re!(re_fence, r"^\s*(```|~~~)");
+// 水平線(`---`・`***`・`___`。間の空白も許す) / Thematic break (`---`, `***`, `___`, spaces allowed between).
+lazy_re!(
+    re_thematic_break,
+    r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+);
+// 「太字のラベルとコロン、その後ろに値」の形(コロンは太字の内側でも外側でもよい)
+// "Bold label + colon + value"; the colon may sit inside (`**Diátaxis:**`) or outside (`**Note**:`) the bold.
+lazy_re!(
+    re_meta_label,
+    r"^\*\*[^*]+[:：]\*\*[ \t]*(\S.*)$|^\*\*[^*]+\*\*[:：][ \t]*(\S.*)$"
+);
+// 項目の先頭が Markdown のリンク(太字で包んだものも含む) / List item starting with a (possibly bold) link.
+lazy_re!(
+    re_link_head,
+    r"^(?:\[[^\]]+\]\([^)]*\)|\*\*\[[^\]]+\]\([^)]*\)\*\*)"
+);
 lazy_re!(
     re_context_words,
     r"こっち|あっち|そっち|先方|あの人|例の|さっき|先ほどの|前に話した|前回話した|この前の|あの件|その件|くだんの|上で言った|冒頭で言った"
@@ -145,6 +161,25 @@ enum Kind {
     Fence,
     Code,
     Ignored,
+    /// 水平線。段落でも箇条書きでもない区切りで、検査しない / Thematic break: a separator, never checked.
+    Rule,
+    /// メタ情報の行(象限バッジなど、1 行だけの `> **ラベル:** 値`)。検査しない
+    /// Metadata line (e.g. the Diátaxis badge, a one-line `> **Label:** value`); never checked.
+    Meta,
+}
+
+/// メタ情報の行とみなす値の長さの上限(字数) / Max value length (chars) of a metadata line.
+const META_VALUE_MAX_CHARS: usize = 40;
+
+/// 1 行だけの引用の中身が、メタ情報の行の形か。値が 40 字以内で、句点(PARAGRAPH_END の字)を含まないもの。
+/// Whether a one-line quote's content is a metadata line: value within 40 chars and free of PARAGRAPH_END.
+fn is_meta_quote(text: &str) -> bool {
+    let Some(cap) = re_meta_label().captures(text.trim()) else {
+        return false;
+    };
+    let value = cap.get(1).or_else(|| cap.get(2)).map_or("", |m| m.as_str());
+    let value = value.trim();
+    value.chars().count() <= META_VALUE_MAX_CHARS && !value.contains(PARAGRAPH_END)
 }
 
 #[derive(Debug, Clone)]
@@ -400,12 +435,25 @@ fn classify_lines(lines: &[String], start: usize) -> Vec<(Kind, String)> {
             ));
         } else if re_table().is_match(raw) {
             kinds.push((Kind::Table, raw.clone()));
+        } else if re_thematic_break().is_match(raw) {
+            // `- - -` と `* * *` が箇条書きに当たる前に、区切りとして分ける
+            // Classify before the list check so `- - -` and `* * *` are not taken as list items.
+            kinds.push((Kind::Rule, String::new()));
         } else if let Some(cap) = re_list_item().captures(raw) {
             kinds.push((Kind::List, cap[1].to_string()));
         } else if let Some(cap) = re_blockquote().captures(raw) {
             kinds.push((Kind::Quote, cap[1].to_string()));
         } else {
             kinds.push((Kind::Para, raw.trim().to_string()));
+        }
+    }
+    // 前後が引用でない 1 行だけの引用のうち、メタ情報の行の形のものを分ける
+    // A quote line with no quote line before or after it becomes Meta when it has the metadata shape.
+    for i in 0..kinds.len() {
+        let is_quote = |j: usize| kinds.get(j).is_some_and(|(k, _)| *k == Kind::Quote);
+        let alone = !(i > 0 && is_quote(i - 1)) && !is_quote(i + 1);
+        if is_quote(i) && alone && is_meta_quote(&kinds[i].1) {
+            kinds[i] = (Kind::Meta, String::new());
         }
     }
     kinds
@@ -421,6 +469,8 @@ fn build_blocks(kinds: &[(Kind, String)]) -> Vec<Block> {
             | Kind::Fence
             | Kind::Code
             | Kind::Ignored
+            | Kind::Rule
+            | Kind::Meta
             | Kind::Heading
             | Kind::Table => {
                 if let Some(b) = cur.take() {
@@ -524,7 +574,9 @@ fn check_text(file: &str, content: &str) -> Vec<Finding> {
         }
         for b2 in &blocks[n + 1..] {
             match b2.kind {
-                Kind::Fence | Kind::Code | Kind::Ignored => continue,
+                // 水平線とメタ情報の行(象限バッジ)は文ではないので、次のかたまりを節の冒頭として見る
+                // Thematic breaks and metadata lines are not prose; look at the next block instead.
+                Kind::Fence | Kind::Code | Kind::Ignored | Kind::Rule | Kind::Meta => continue,
                 Kind::Heading => break, // 空の節(親見出し)は対象外
                 Kind::Table => add(
                     "MAIN",
@@ -558,7 +610,13 @@ fn check_text(file: &str, content: &str) -> Vec<Finding> {
     // 段落単位・文単位の検査
     for b in &blocks {
         match b.kind {
-            Kind::Heading | Kind::Fence | Kind::Code | Kind::Ignored | Kind::Blank => continue,
+            Kind::Heading
+            | Kind::Fence
+            | Kind::Code
+            | Kind::Ignored
+            | Kind::Blank
+            | Kind::Rule
+            | Kind::Meta => continue,
             Kind::Table => {
                 // 段落と同じく、インラインコード(コマンドの出力などの引用)は検査しない。
                 // バッククォートがセルをまたいで対にならないよう、セルごとに置き換える
@@ -605,6 +663,10 @@ fn check_text(file: &str, content: &str) -> Vec<Finding> {
                     "WARN",
                 );
             }
+            // リンクで始まる項目は索引の行として扱い、体言止め(LIST)だけを検査しない。
+            // CONTEXT と、句点で終わる文への TAIGEN・TOUTEN・TSUIKU は続ける。
+            // Items starting with a link are index entries: skip only LIST; the other checks still run.
+            Kind::List if re_link_head().is_match(b.text.trim_start()) => {}
             Kind::List => {
                 let unfinished = last_char(tail).is_some_and(|c| !PARAGRAPH_END.contains(&c));
                 if plain.chars().count() >= 20 && !plain.ends_with(':') && unfinished {
@@ -730,9 +792,41 @@ fn find_yomiyasu(explicit: Option<&Path>) -> Option<PathBuf> {
 /// Pass the document on stdin instead of as a path: since yomiyasu 3.0.0 the lint refuses
 /// (exit 2) path arguments outside the working directory or under a dot-prefixed component
 /// such as `.config/`, while stdin is read regardless of where the file lives.
+/// lint に渡す前に伏せる Diátaxis の象限の印(🎓🔧📖💡)。docs の 4 つの象限を表す語彙なので、
+/// 絵文字の指摘(emoji_prohibited)の対象にしない。lint は絵文字の指摘を 1 行につき 1 件だけ出し、
+/// message に載せる絵文字は先頭の 3 つまでなので、指摘の message では見分けられない(#649)。
+/// Diátaxis quadrant marks removed before the document reaches the lint. They are this repo's vocabulary
+/// for the four quadrants. The lint emits one emoji finding per line and lists at most three emoji in the
+/// message, so filtering by message would hide a decorative emoji on the same line (#649).
+const DIATAXIS_MARKS: &[char] = &['\u{1F393}', '\u{1F527}', '\u{1F4D6}', '\u{1F4A1}'];
+/// 絵文字の表示を指定する異体字セレクタ / Variation selector-16 (emoji presentation).
+const EMOJI_VARIATION_SELECTOR: char = '\u{FE0F}';
+
+/// 象限の印と、その直後の異体字セレクタを消す。改行には触れないので、行の数と行番号は変わらない。
+/// Remove quadrant marks (and a VS16 right after each); newlines are untouched, so line numbers hold.
+fn mask_diataxis_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if DIATAXIS_MARKS.contains(&c) {
+            if chars.peek() == Some(&EMOJI_VARIATION_SELECTOR) {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn run_yomiyasu(script: &Path, file: &Path) -> (&'static str, Vec<serde_json::Value>, String) {
-    let input = match std::fs::File::open(file) {
-        Ok(f) => f,
+    let input = match std::fs::read(file) {
+        // UTF-8 でない文書は伏せずにそのまま渡す(判定は lint に任せる)
+        // Non-UTF-8 input is passed through unchanged; the lint decides what to do with it.
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => mask_diataxis_marks(&text).into_bytes(),
+            Err(e) => e.into_bytes(),
+        },
         Err(e) => return ("failed", Vec::new(), format!("文書を開けない: {e}")),
     };
     let is_py = script.extension().is_some_and(|e| e == "py");
@@ -743,15 +837,43 @@ fn run_yomiyasu(script: &Path, file: &Path) -> (&'static str, Vec<serde_json::Va
     } else {
         Command::new(script)
     };
-    let output = cmd
+    let child = cmd
         .arg("-")
         .arg("--json")
-        .stdin(Stdio::from(input))
-        .output();
-    let output = match output {
-        Ok(o) => o,
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
         Err(e) => return ("failed", Vec::new(), format!("起動できない: {e}")),
     };
+    // 標準入力は別のスレッドで書く。子が標準出力で詰まっても、書き込みと読み出しが互いを待たない
+    // Write stdin on another thread so a child blocked on a full stdout pipe cannot deadlock us.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        stdin.write_all(&input)
+        // stdin はここで閉じる / stdin is closed when dropped here.
+    });
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return ("failed", Vec::new(), format!("lint の終了を待てない: {e}")),
+    };
+    match writer.join() {
+        Ok(Ok(())) => {}
+        // 標準入力を読まずに終わる lint もあるので、BrokenPipe は失敗にしない
+        // A lint may exit without reading stdin; a broken pipe is not a failure.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Ok(Err(e)) => return ("failed", Vec::new(), format!("文書を lint に渡せない: {e}")),
+        Err(_) => {
+            return (
+                "failed",
+                Vec::new(),
+                "文書を lint に渡すスレッドが異常終了した".into(),
+            )
+        }
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = if stderr.trim().is_empty() {
@@ -1166,5 +1288,121 @@ mod tests {
             "# 題\n\n依頼者が確認する。\n\n| 正解はこっち | <!-- standalone: ignore -->\n",
         );
         assert!(f.is_empty(), "{f:?}");
+    }
+
+    fn codes(f: &[Finding]) -> Vec<(&'static str, usize)> {
+        f.iter().map(|x| (x.code, x.line)).collect()
+    }
+
+    #[test]
+    fn thematic_breaks_are_not_checked() {
+        // #649 表の 1: 水平線は区切りで、段落でも箇条書きでもない / Thematic breaks are separators.
+        for hr in ["---", "***", "___", "- - -"] {
+            let f = check_text(
+                "t.md",
+                &format!("# 題\n\n{hr}\n\n依頼者が確認する。\n\n{hr}\n\n## 次\n\n担当者が直す。\n"),
+            );
+            assert!(f.is_empty(), "{hr}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn rule_after_fence_before_next_heading_has_no_main() {
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n## 例\n\n```\ncode\n```\n\n---\n\n## 次\n\n担当者が直す。\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn diataxis_badge_is_meta_and_next_paragraph_opens_section() {
+        // #649 表の 2: 象限バッジは検査せず、次の段落を節の冒頭として見る
+        let f = check_text(
+            "t.md",
+            "# 題\n\n> **Diátaxis:** 📖 Reference\n\n依頼者が確認する。\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+        let f = check_text(
+            "t.md",
+            "# 題\n\n> **Diátaxis:** 📖 Reference\n\n表を直す手順\n",
+        );
+        assert_eq!(codes(&f), vec![("MAIN", 5), ("TAIGEN", 5)], "{f:?}");
+    }
+
+    #[test]
+    fn meta_label_colon_may_sit_outside_bold() {
+        let f = check_text(
+            "t.md",
+            "# 題\n\n> **Status**: draft\n\n依頼者が確認する。\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn one_line_quote_with_sentence_is_still_checked() {
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n> **Note:** さっき決めた手順は管理者が行います。\n",
+        );
+        assert_eq!(codes(&f), vec![("CONTEXT", 5)], "{f:?}");
+    }
+
+    #[test]
+    fn meta_value_limit_is_forty_chars() {
+        let forty = "あ".repeat(40);
+        let f = check_text(
+            "t.md",
+            &format!("# 題\n\n> **Note:** {forty}\n\n依頼者が確認する。\n"),
+        );
+        assert!(f.is_empty(), "{f:?}");
+        let forty_one = "あ".repeat(41);
+        let f = check_text(
+            "t.md",
+            &format!("# 題\n\n> **Note:** {forty_one}\n\n依頼者が確認する。\n"),
+        );
+        assert_eq!(codes(&f), vec![("MAIN", 3), ("TAIGEN", 3)], "{f:?}");
+    }
+
+    #[test]
+    fn multi_line_quote_is_not_meta() {
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n> **Diátaxis:** 📖 Reference\n> **Status:** draft\n",
+        );
+        assert_eq!(codes(&f), vec![("TAIGEN", 5)], "{f:?}");
+    }
+
+    #[test]
+    fn link_headed_list_items_skip_only_list_check() {
+        // #649 表の 3: リンクで始まる項目は LIST だけを外す / Only LIST is skipped for link-headed items.
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n\
+             - [設計の考え方](architecture.md) - ハイブリッド構成の理由と設計方針\n\
+             - **[鍵の一覧](keys.md)** - ショートカットキーのすべての一覧表\n",
+        );
+        assert!(f.is_empty(), "{f:?}");
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n- ハイブリッド構成の理由と設計方針をまとめた一覧の資料\n",
+        );
+        assert_eq!(codes(&f), vec![("LIST", 5)], "{f:?}");
+        let f = check_text(
+            "t.md",
+            "# 題\n\n依頼者が確認する。\n\n- [設計](a.md) - さっき決めた方針の記録\n",
+        );
+        assert_eq!(codes(&f), vec![("CONTEXT", 5)], "{f:?}");
+    }
+
+    #[test]
+    fn mask_diataxis_marks_keeps_other_emoji_and_lines() {
+        let src = "# 題 🎓\n> **Diátaxis:** 📖 Reference\n🔧\u{FE0F} 手順 💡 📁 ☑\u{FE0F}\n";
+        let masked = mask_diataxis_marks(src);
+        assert_eq!(
+            masked,
+            "# 題 \n> **Diátaxis:**  Reference\n 手順  📁 ☑\u{FE0F}\n"
+        );
+        assert_eq!(masked.lines().count(), src.lines().count());
     }
 }
