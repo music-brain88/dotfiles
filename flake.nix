@@ -43,7 +43,7 @@
             # In-repo tool: herdr-ctx (Rust). Source in tools/herdr-ctx/,
             # shipped via home.packages in nix/modules/herdr.nix.
             herdr-ctx = final.callPackage ./tools/herdr-ctx/package.nix { };
-            # 自作ツール: claudia-memory (AgentMemory を MCP で読ませる関所、Rust)。
+            # 自作ツール: claudia-memory (AgentMemory を MCP で読み書きさせる関所、Rust)。
             # ソースは tools/claudia-memory/、配布は nix/modules/dev-tools.nix の home.packages。
             # In-repo tool: claudia-memory (Rust). Source in tools/claudia-memory/,
             # shipped via home.packages in nix/modules/dev-tools.nix.
