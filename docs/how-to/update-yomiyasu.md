@@ -11,8 +11,8 @@ dotfiles が参照している yomiyasu スキルのバージョンを上げる�
 | 項目 | 値 |
 |---|---|
 | 取り込み元 | [nanaism/yomiyasu](https://github.com/nanaism/yomiyasu) の `skills/yomiyasu/` を丸ごと使います |
-| 固定しているバージョン | タグ `v3.1.0`(コミット `db78b9bc5e868549b517a037df7a4d1c93edac23`)に固定しています |
-| 固定の仕方 | `flake.nix` の `inputs.yomiyasu` に `url = "github:nanaism/yomiyasu/v3.1.0"; flake = false;` と書き、`flake.lock` がコミットと narHash を記録します |
+| 固定しているバージョン | タグ `v3.5.0`(コミット `5477b4b9da5a08efce256abb1bb64174315fe78e`)に固定しています |
+| 固定の仕方 | `flake.nix` の `inputs.yomiyasu` に `url = "github:nanaism/yomiyasu/v3.5.0"; flake = false;` と書き、`flake.lock` がコミットと narHash を記録します |
 | マウント先 | `home.nix` が `"${inputs.yomiyasu}/skills/yomiyasu"` を `~/.claude/skills/yomiyasu` と `~/.copilot/skills/yomiyasu` に `recursive = true` でマウントします |
 
 - `flake.nix` にタグを書いているので、`nix flake update`(`mise run nix:update`)を実行しても yomiyasu のバージョンは変わりません。`nix flake update` はタグを解決し直すだけなので、上流がタグを付け直さない限り同じコミットになります。
