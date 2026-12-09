@@ -118,10 +118,10 @@ fn default_yomiyasu_severity() -> String {
 // Findings without a rule are never dropped, so an upstream format change shows up instead of hiding findings.
 /// 指摘ごと読まない規則 / Rules whose findings are always dropped.
 const YOMIYASU_IGNORED_RULES: &[&str] = &["excess_bold", "excess_list"];
-/// slop_vocabulary のうち読まない語の印。上流 v2.5.0 から v3.1.0 までの snippet は行全体で、当たった語は JSON に出ないため、
+/// slop_vocabulary のうち読まない語の印。上流 v2.5.0 から v3.5.0 までの snippet は行全体で、当たった語は JSON に出ないため、
 /// message「AI頻出語彙「<語>」が含まれています…」の鉤括弧の部分で見分ける。上流がこの形を変えたら、
 /// 「正本」の指摘は除外されずに表示される。
-/// Marker of the slop word we do not read. Upstream v2.5.0 through v3.1.0 put the whole line in `snippet` and omit the
+/// Marker of the slop word we do not read. Upstream v2.5.0 through v3.5.0 put the whole line in `snippet` and omit the
 /// matched word, so we look for it in the message; if upstream changes that shape, the finding is shown.
 const YOMIYASU_IGNORED_SLOP_MARK: &str = "「正本」";
 

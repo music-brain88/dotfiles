@@ -192,8 +192,8 @@ fn yomiyasu_slop_vocabulary_drops_only_seihon() {
 
 #[test]
 fn yomiyasu_slop_vocabulary_on_same_line_keeps_other_word() {
-    // v2.5.0 から v3.1.0 までの snippet は行全体なので、snippet ではなく message の「<語>」で見分ける
-    // Upstream v2.5.0 through v3.1.0 put the whole line in snippet, so the word is matched in the message
+    // v2.5.0 から v3.5.0 までの snippet は行全体なので、snippet ではなく message の「<語>」で見分ける
+    // Upstream v2.5.0 through v3.5.0 put the whole line in snippet, so the word is matched in the message
     let (code, kept) = yomiyasu_kept(
         r#"{"findings":[
           {"rule":"slop_vocabulary","line":1,"severity":"warn","message":"AI頻出語彙「正本」が含まれています。","snippet":"正本の土台を作る。"},

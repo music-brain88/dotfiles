@@ -63,16 +63,16 @@
     "yomiyasu": {
       "flake": false,
       "locked": {
-        "lastModified": 1794443311,
-        "narHash": "sha256-5CVfVx2cNxOdW8uKOdo3Gjs8zJrNYdBFqwR/qBg/Gpk=",
+        "lastModified": 1796720118,
+        "narHash": "sha256-4MHI92PN501wqQpDaZ68qMymjU1aP5G25Dz4OfRyDtA=",
         "owner": "nanaism",
         "repo": "yomiyasu",
-        "rev": "db78b9bc5e868549b517a037df7a4d1c93edac23",
+        "rev": "5477b4b9da5a08efce256abb1bb64174315fe78e",
         "type": "github"
       },
       "original": {
         "owner": "nanaism",
-        "ref": "v3.1.0",
+        "ref": "v3.5.0",
         "repo": "yomiyasu",
         "type": "github"
       }
