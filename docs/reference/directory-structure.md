@@ -206,7 +206,7 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 
 ## nix/checks/ - Flake Checks
 
-`nix/checks/` には `flake.nix` の `checks` 出力が呼ぶ検査スクリプトを置く。`mise run nix:check` (`nix flake check`) がこれらを実行する。`checks` にはスクリプトを呼ぶ検査のほかに、`tools/` の下の道具のビルドとテスト (`checks.herdr-ctx`、`checks.claudia-memory`) も入っている。CI の `check` ジョブは `nix flake check --no-build` なので、評価だけして実行しない。
+`nix/checks/` には `flake.nix` の `checks` 出力が呼ぶ検査スクリプトを置く。`mise run nix:check` (`nix flake check`) がこれらを実行する。`checks` にはスクリプトを呼ぶ検査のほかに、`tools/` の下の道具のビルドとテスト (`checks.herdr-ctx`、`checks.claudia-memory`) と、壁紙を描けるかを確かめる検査 (`checks.mocha-arch-wallpaper`) も入っている。CI の `check` ジョブは `nix flake check --no-build` なので、評価だけして実行しない。
 
 | File | Description |
 |------|-------------|
@@ -236,7 +236,7 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 
 | Directory/File | Description |
 |----------------|-------------|
-| `context/` | プロジェクト情報、技術スタック、ワークフロー |
+| `context/` | `environment.md` は 2 台の開発機の環境 (マシンごとのアカウントの分け方、OS、ハードウェア) を書く。`outcomes.md` はこのリポジトリの改善を紐づける外部アウトカムへのポインタを書く |
 
 ---
 
