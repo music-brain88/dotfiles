@@ -2,17 +2,18 @@
 
 > **Diátaxis:** 📖 Reference
 
-このドキュメントでは、dotfilesリポジトリのディレクトリ構造と各コンポーネントの役割を説明します。
+このドキュメントでは dotfilesリポジトリのディレクトリ構造と各コンポーネントの役割を説明する。
 
 ---
 
-## 📁 Overview
+## Overview
 
 ```
 dotfiles/
 ├── .config/                 # アプリケーション設定ファイル
 ├── .github/                 # GitHub Actions ワークフロー
 ├── docs/                    # ドキュメント (Diátaxis構成)
+│   ├── adr/                 # 設計判断の記録 (象限の外)
 │   ├── tutorials/           # 学習向け
 │   ├── how-to/              # 作業向け
 │   ├── reference/           # 逆引き向け
@@ -24,12 +25,13 @@ dotfiles/
 ├── flake.nix                # Nix Flake エントリーポイント
 ├── home.nix                 # Home Manager メイン設定
 ├── Dockerfile               # Docker 環境構築用
+├── AGENTS.md                # コーディングエージェント向けコンテキスト
 └── README.md                # プロジェクト概要
 ```
 
 ---
 
-## 📄 Root Files / ルートファイル
+## Root Files / ルートファイル
 
 ### Nix Configuration
 
@@ -45,7 +47,7 @@ dotfiles/
 |---|---|
 | `tools/standalone-check/` | 配布文書の自立可読性チェッカー(Rust)。`standalone-report-writing` skill の点検手順から呼ぶ。`flake.nix` の overlay で `pkgs.standalone-check` として定義し、`nix/modules/dev-tools.nix` の `home.packages` で配る。単体ビルドは `nix build .#standalone-check`、開発は `cargo test`(Issue #639) |
 | `tools/herdr-ctx/` | 司令塔と決定者が見る盤面の値を集める CLI(Rust)。herdr の各 agent の context 使用率を pane の幅に依存せず読むために、Claude Code の statusline が書く sidecar を `herdr agent list` と結合する。決定者に割り当てられた open のレビュー依頼も `gh api` で集める(Issue #805)。`flake.nix` の overlay で `pkgs.herdr-ctx` として定義し、`nix/modules/herdr.nix` の `home.packages` で配る。`watch` は同じモジュールの systemd の user service で常駐する。単体ビルドは `nix build .#herdr-ctx`、開発は `cargo test`(Issue #784)。`flake.nix` の `checks.herdr-ctx` が、`mise run nix:check` でこの道具のテストを Nix のサンドボックスの中で走らせる(Issue #807) |
-| `tools/claudia-memory/` | AgentMemory(vault の中のエージェントの記憶)を MCP で読ませる関所(Rust、stdio)。Claude デスクトップ版のように、Claude Code の記憶の配線を持たないクライアントが、同じ記憶を読むために起動する。ツールは `claudia_memory_recall` の 1 つで、AgentMemory のルートの下の Markdown だけを返す。`flake.nix` の overlay で `pkgs.claudia-memory` として定義し、`nix/modules/dev-tools.nix` の `home.packages` で配る。単体ビルドは `nix build .#claudia-memory`、開発は `cargo test`。`flake.nix` の `checks.claudia-memory` がテストを Nix のサンドボックスの中で走らせる |
+| `tools/claudia-memory/` | AgentMemory(vault の中のエージェントの記憶)を読ませる MCP サーバー(Rust、stdio)。Claude デスクトップ版のように、Claude Code の記憶の配線を持たないクライアントが、同じ記憶を読むために起動する。ツールは `claudia_memory_recall` の 1 つで、AgentMemory のルートの下の Markdown だけを返す。`flake.nix` の overlay で `pkgs.claudia-memory` として定義し、`nix/modules/dev-tools.nix` の `home.packages` で配る。単体ビルドは `nix build .#claudia-memory`、開発は `cargo test`。`flake.nix` の `checks.claudia-memory` がテストを Nix のサンドボックスの中で走らせる |
 | `tools/wallpaper/` | Hyprland の壁紙の元絵 `mocha_arch.svg` と、それを PNG にする `package.nix`。元絵は Catppuccin Mocha の地に、Nerd Font の Arch グリフ (U+F303) と `I use Arch btw` を中央に置く。`package.nix` は resvg で SVG を 3840x2400 の PNG にし、フォントは名前ではなく `nerd-fonts.jetbrains-mono` のパッケージの中の ttf を直接渡す。`flake.nix` の overlay で `pkgs.mocha-arch-wallpaper` として定義し、`nix/modules/desktop.nix` が `~/.local/share/wallpapers/mocha_arch.png` に置く (native profile のみ)。生成した画像は git に入れない。単体ビルドは `nix build .#mocha-arch-wallpaper` で、`checks.mocha-arch-wallpaper` が `mise run nix:check` でも描けることを確かめる (Issue #840) |
 
 `tools/` の下に道具を足すときは、`packages` と overlay に加えて、`flake.nix` の `checks.${system}` にも同じ形で足す。`packages` だけでは `nix flake check` が評価しかしないので、`package.nix` の `doCheck` のテストが手元の `mise run nix:check` で走らないからである。`tools/standalone-check/` は、まだ `checks` に入っていない。
@@ -61,12 +63,13 @@ dotfiles/
 | File | Description |
 |------|-------------|
 | `Dockerfile` | CI/CD および開発用 Docker イメージ |
+| `.dockerignore` | Docker イメージのビルドコンテキストから除くファイルの一覧 |
 
 ---
 
-## 📁 .config/ - Application Configurations
+## .config/ - Application Configurations
 
-`.config/` には、各アプリケーションの設定ファイルを格納している。
+`.config/` には各アプリケーションの設定ファイルを格納している。
 
 ### Terminal & Shell
 
@@ -120,30 +123,31 @@ dotfiles/
 
 ### AI Assistant Skills
 
-スキルは、配線経路によって次の 2 層に分かれる。
+スキルは配線経路によって次の 2 層に分かれる。
 
 - **tool-neutral 層**(`skills/`): エージェント横断の共有 SOP と、Claude 以外のエージェントも使う道具の操作手順を置く(例: `learn`、`session-log`、`distill`、`herdr`)。`home.nix` は `.config/skills/` 直下のディレクトリを `builtins.readDir` で拾い、`.claude/skills/<name>` と `.copilot/skills/<name>` の両方へのマウントを生成する。そのため、スキルを足すときも消すときも `home.nix` を直す必要はなく、単一ソースからドリフトしない(Issue #404、#914)。
 - **Claude 専用層**(`claude/skills/`): harness 固有の運用スキルを置く(例: `wt`、`wtclean`、`wtclose`、`wtload`、`browser-acceptance`)。これらは `.claude` 全体の recursive マウント(`home.nix` の `".claude"` エントリ)でそのまま配布され、tool-neutral 層のような個別スキル単位の上書きマウントは持たない(`home.nix` が `.claude/skills/<name>` の項目を持つのは、あくまで tool-neutral 層の共有スキル(`.config/skills/` から生成する項目)と yomiyasu を上書きで張るためである)。
 
 新しいスキルを追加する際は、「特定 harness(Claude Code)の機能に依存するか」で配置を判断する。依存しなければ tool-neutral 層に置き、依存すれば Claude 専用層に置く。
 
-次の表は、スキルとエージェント設定に関わるディレクトリを並べたものである。
+次の表はスキルとエージェント設定に関わるディレクトリを並べたものである。
 
 | Directory | Description |
 |-----------|-------------|
 | `skills/` | ツール中立な共有スキル層。各サブディレクトリに `SKILL.md`(frontmatter は `name`/`description` を基本とし、`~/.claude/scripts/` のスクリプトを確認なしで呼ぶ `session-log` は `allowed-tools` も持つ)。`home.nix` で `.claude/skills/<name>` と `.copilot/skills/<name>` の両方にマウントし、単一ソースからのドリフトを構造的に防ぐ(Issue #404)。スキルの一覧は `.config/skills/` 配下が正(列挙は追加のたびに腐るためここには書かない)。例外は yomiyasu で、`.config/skills/` に置かず、`flake.nix` の flake input でタグを固定した上流を同じ 2 か所にマウントする([how-to/update-yomiyasu.md](../how-to/update-yomiyasu.md)) |
 | `claude/skills/` | Claude Code 専用スキル。`wt`/`wtclean`/`wtclose`/`wtload`(Claude の人格・herdr 前提。`wt` は司令塔の名前の付け直しの共通スクリプト `commander_rename.sh` を、`wtclose` は Stop hook が呼ぶ検問スクリプト `close_gate.sh` を、`wtload` は再開の突き合わせのスクリプト `wtload.py` を、それぞれのテストとともに同梱する)、`browser-acceptance`(Chrome の代行で dev の画面を検収するときの道具のクセと回避・設定を直した後の検収の順・fetch の包みの決まり。スクリプトは同梱しない)。旧 `claude/commands/` はスキル形式に統合済み(Claude Code はスキルをスラッシュコマンドとしても呼べる) |
 | `claude/agents/` | Claude Code のユーザー階層のサブエージェント。`.claude` 全体の recursive マウントで `~/.claude/agents/` に配布される。`secretary.md` は /wt の司令塔の手足の仕事を引き受ける秘書エージェントで、司令塔が `subagent_type: secretary` で呼ぶ(Issue #784) |
+| `claude/` | Claude Code のユーザー階層の設定のうち、上の `claude/skills/` と `claude/agents/` を除く分。`home.nix` の `".claude"` エントリが、ディレクトリ全体を recursive マウントで `~/.claude/` に配布する。グローバルの指示 `CLAUDE.md`、hooks と statusline を定義する `settings.json`、`keybindings.json`、statusline のスクリプト `statusline-command.sh`(`home.nix` が実行権つきで個別に張る)、hooks が呼ぶスクリプトの `scripts/`(テストは `scripts/tests/`)、`wt` が worktree に写す `settings.local.json` の雛形を持つ `templates/` を置く |
 | `copilot/` | GitHub Copilot CLI 設定。実体は `~/.copilot/`(`~/.config/copilot` ではない)。スキルは `skills/` からマウントされる共有分のみで、Copilot 固有のスキルディレクトリは持たない |
 
-各スキルのディレクトリには、本体の `SKILL.md` のほかに、必要な場面でだけ開くファイルの置き場を 2 つ置ける。本体には毎回たどる判断の分岐だけを書き、根拠や異常の対処や雛形はこの 2 つの置き場に分ける。次の表は、2 つの置き場の役割と実例を示す。
+各スキルのディレクトリには本体の `SKILL.md` のほかに、必要な場面でだけ開くファイルの置き場を 2 つ置ける。本体には毎回たどる判断の分岐だけを書き、根拠や異常の対処や雛形はこの 2 つの置き場に分ける。次の表は 2 つの置き場の役割と実例を示す。
 
 | Directory | Role | Example |
 |-----------|------|---------|
 | `<skill>/references/` | 本体から指す参照資料を置く。エージェントは、本体が指す場面でだけ開いて読む | `claude/skills/wt/references/` は、決まりの全文(`constraints.md`)と根拠と採らなかった案(`rationale.md`)と異常の対処(`troubleshooting.md`)と引き継ぎの手順(`handoff.md`)を持つ。`wt` の本体の決まりの末尾にある `[W-nnn]` は、`constraints.md` の同じ番号の全文を指す。`wtload`・`wtclose`・`wtclean`・`formal` も `references/` を持つ |
 | `<skill>/templates/` | スキルの手順の中で書く文書の雛形を置く | `claude/skills/wt/templates/worker-brief.md` は、司令塔が作業者に渡す作業指示書の雛形である |
 
-`skills/` と `claude/skills/` の下の全 `SKILL.md` には、同じ容量の上限が掛かる。上限は 25,000 バイト以下かつ 300 行以下で、目標は 15,000 バイト以下である。どのスキルにも特例は設けず、検問は特例の一覧も除外の引数も持たない。`references/` と `templates/` の下のファイルには上限を掛けない。flake input から張る yomiyasu は `.config/skills/` に無いので、検問の対象に入らない。バイト数は `wc -c` と同じ UTF-8 のバイト数で数え、行数は `wc -l` と同じ改行の数で数える。次の表は、`SKILL.md` の大きさに応じて検問がどう振る舞うかを示す。
+`skills/` と `claude/skills/` の下の全 `SKILL.md` には、同じ容量の上限が掛かる。上限は 25,000 バイト以下かつ 300 行以下で、目標は 15,000 バイト以下である。どのスキルにも特例は設けず、検問は特例の一覧も除外の引数も持たない。`references/` と `templates/` の下のファイルには上限を掛けない。flake input から張る yomiyasu は `.config/skills/` に無いので、検問の対象に入らない。バイト数は `wc -c` と同じ UTF-8 のバイト数で数え、行数は `wc -l` と同じ改行の数で数える。次の表は `SKILL.md` の大きさに応じて検問がどう振る舞うかを示す。
 
 | `SKILL.md` の大きさ | 検問の振る舞い |
 |---------------------|----------------|
@@ -151,7 +155,7 @@ dotfiles/
 | 15,000 バイトを超えるが、上限の内側に収まる | 標準エラーに警告を出し、終了コード 0 で通す |
 | 25,000 バイトか 300 行のどちらかを超える | パスと行数とバイト数に加えて、バイト数の大きい節(`##` か `###` の単位)の上位 3 件を標準エラーに並べ、終了コード 1 で止める |
 
-検問のスクリプトは `nix/checks/skill_size_check.py` である。手元では `mise run lint:skills` が検問と単体テストを流し、`mise run nix:check` も flake の `checks.skill-size` として同じ検問を流す。CI では、`nix.yml` の `Skill Size Check` ジョブが PR ごとに検問と単体テストを流す。上限の値を決めた理由と採らなかった案は、[explanation/architecture.md の「AI Skills and Agent Layers」](../explanation/architecture.md#-ai-skills-and-agent-layers) に書いてある。
+検問のスクリプトは `nix/checks/skill_size_check.py` である。手元では `mise run lint:skills` が検問と単体テストを流し、`mise run nix:check` も flake の `checks.skill-size` として同じ検問を流す。CI では `nix.yml` の `Skill Size Check` ジョブが PR ごとに検問と単体テストを流す。上限の値を決めた理由と採らなかった案は、[explanation/architecture.md の「AI Skills and Agent Layers」](../explanation/architecture.md#-ai-skills-and-agent-layers) に書いてある。
 
 ### Security
 
@@ -171,12 +175,13 @@ dotfiles/
 | `mise/` | mise グローバル設定 (`config.toml`、リポジトリ横断のタスク・ツールバージョン管理) |
 | `obsidian-web-clipper/` | Obsidian Web Clipper (ブラウザ拡張) のクリップテンプレート設定 |
 | `ranger/` | ranger ファイラー設定 (`rc.conf`, `scope.sh`) |
+| `paru/` | paru (AUR ヘルパー) 設定 (`paru.conf`)。AUR のパッケージを devtools の chroot の中でビルドし、Nix と mise の PATH をビルドに持ち込まない。`nix/modules/paru.nix` が配置する — native profile のみ (Issue #743) |
 
 ---
 
-## 📁 nix/modules/ - Nix Modules
+## nix/modules/ - Nix Modules
 
-Home Manager の設定は、`nix/modules/` の下でモジュールに分けている。
+Home Manager の設定は `nix/modules/` の下でモジュールに分けている。
 
 | Module | Description |
 |--------|-------------|
@@ -187,19 +192,21 @@ Home Manager の設定は、`nix/modules/` の下でモジュールに分けて�
 | `tmux.nix` | Tmux 設定とプラグイン (herdr 移行完了後に削除予定) |
 | `herdr.nix` | herdr (agent multiplexer / tmux 後継) |
 | `neovim.nix` | Neovim + LSP + formatters |
-| `dev-tools.nix` | 開発ツール (Docker, AWS CLI, kubectl, etc.) |
+| `dev-tools.nix` | 開発ツール (Docker, AWS CLI, etc. — kubectl は k8s-tools.nix へ移動済み) |
+| `k8s-tools.nix` | Kubernetes 関連ツール (talosctl, kubectl, k9s, helm, sops, age)。k8s のツールはこのモジュールに集約する |
 | `fonts.nix` | フォント |
 | `desktop.nix` | GUI 設定群 (hypr, waybar, wezterm, alacritty, wofi, gtk-3.0 の gtk.css, mako, mpd, ncmpcpp, fontconfig) と、`tools/wallpaper/` から描いた壁紙の配置 — native profile のみ |
 | `terminal-browser.nix` | terminal-browser (device-auth の承認ページを herdr の pane で開くブラウザ) と、その既定の挙動を止める設定 — native profile のみ |
+| `paru.nix` | `.config/paru/paru.conf` の配置 (AUR のビルドを devtools の chroot に移す、Issue #743)。paru と devtools は OS 層 (pacman) が入れるので、パッケージは入れない — native profile のみ |
 | `wsl.nix` | WSL 固有: Obsidian vault symlink と Windows 側 WezTerm/Alacritty 設定の配布 — wsl profile のみ |
 
 profile 分割の設計意図は [architecture.md の Per-Host Profiles](../explanation/architecture.md#-per-host-profiles) に書いてある。
 
 ---
 
-## 📁 nix/checks/ - Flake Checks
+## nix/checks/ - Flake Checks
 
-`nix/checks/` には、`flake.nix` の `checks` 出力が呼ぶ検査スクリプトを置く。`mise run nix:check` (`nix flake check`) がこれらを実行する。`checks` には、スクリプトを呼ぶ検査のほかに、`tools/` の下の道具のビルドとテスト (`checks.herdr-ctx`、`checks.claudia-memory`) も入っている。CI の `check` ジョブは `nix flake check --no-build` なので、評価だけして実行しない。
+`nix/checks/` には `flake.nix` の `checks` 出力が呼ぶ検査スクリプトを置く。`mise run nix:check` (`nix flake check`) がこれらを実行する。`checks` にはスクリプトを呼ぶ検査のほかに、`tools/` の下の道具のビルドとテスト (`checks.herdr-ctx`、`checks.claudia-memory`) も入っている。CI の `check` ジョブは `nix flake check --no-build` なので、評価だけして実行しない。
 
 | File | Description |
 |------|-------------|
@@ -208,9 +215,9 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 
 ---
 
-## 📁 docs/ - Documentation (Diátaxis)
+## docs/ - Documentation (Diátaxis)
 
-`docs/` の文書は、Diátaxis (https://diataxis.fr) に沿って4象限に分類している。詳細は [docs/README.md](../README.md) に書いてある。
+`docs/` の文書は Diátaxis (https://diataxis.fr) に沿って4象限に分類している。詳細は [docs/README.md](../README.md) に書いてある。
 
 | Directory | 象限 | Description |
 |-----------|------|-------------|
@@ -219,11 +226,13 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 | `reference/` | 📖 Reference | 逆引き向け・技術仕様の一覧 |
 | `explanation/` | 💡 Explanation | 理解向け・設計や背景の解説 |
 
+4 つの象限の外にある `adr/` には個別の設計判断とトラブルシューティングの根本原因を記録した Architecture Decision Record を置く。
+
 ---
 
-## 📁 llm/ - LLM Context Files
+## llm/ - LLM Context Files
 
-`llm/` には、AI アシスタント向けのコンテキストファイルを置いている。
+`llm/` には AI アシスタント向けのコンテキストファイルを置いている。
 
 | Directory/File | Description |
 |----------------|-------------|
@@ -231,7 +240,7 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 
 ---
 
-## 📁 .github/ - GitHub Configuration
+## .github/ - GitHub Configuration
 
 ### Workflows
 
@@ -243,9 +252,16 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 | `workflows/release-drafter.yml` | リリースノート自動生成 |
 | `workflows/update-flake-lock.yml` | flake inputs の週次自動更新 (毎週月曜 03:00 UTC、更新 PR を自動作成) |
 
+### Dependabot & Release Drafter
+
+| File | Description |
+|------|-------------|
+| `dependabot.yml` | Dependabot の設定。ルートの `Dockerfile` のベースイメージの更新を毎日確かめる (`package-ecosystem: docker`) |
+| `release-drafter.yml` | Release Drafter の設定 (リリースノートの雛形とラベルごとの分類)。`workflows/release-drafter.yml` が読む |
+
 ### Instructions & Templates
 
-次の表は、GitHub Copilot 向けの指示ファイルと、Issue・PR のテンプレートを並べたものである。
+次の表は GitHub Copilot 向けの指示ファイルと、Issue・PR のテンプレートを並べたものである。
 
 | Directory/File | Description |
 |-----------------|-------------|
@@ -255,7 +271,7 @@ profile 分割の設計意図は [architecture.md の Per-Host Profiles](../expl
 
 ---
 
-## 🔗 Related Documentation
+## Related Documentation
 
 - [README.md](../../README.md) - プロジェクト概要とクイックスタート
 - [architecture.md](../explanation/architecture.md) - アーキテクチャ設計・設計思想
