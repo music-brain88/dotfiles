@@ -229,6 +229,17 @@ fn file_name(path: &RelPath) -> &str {
   path.as_str().rsplit('/').next().unwrap_or("")
 }
 
+/// 記憶を足す先のパス。`branch` と `name` が、どちらも決まった形のときだけ返す。
+/// 呼び出しの記録が、拒否した書き込みの対象を出すのに使う。検査を通った値だけでパスを作る。
+/// The path a new memory would take, returned only when both `branch` and `name` are well-formed.
+/// The call log uses it to name the target of a refused write; the path is built from checked values only.
+pub fn target_of(branch: &str, name: &str) -> Option<RelPath> {
+  if !is_slug(branch, true) || check_name(name).is_err() {
+    return None;
+  }
+  RelPath::parse(&format!("{branch}/{name}.md")).ok()
+}
+
 /// 受信箱の節に 1 行足した索引を返す。受信箱の見出しが無ければ None。
 /// Returns the index with one more inbox line, or None when it has no inbox heading.
 fn with_inbox_line(index: &str, line: &str) -> Option<String> {

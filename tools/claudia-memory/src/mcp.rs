@@ -291,6 +291,9 @@ fn call_remember(ctx: &Context, id: &Value, record: &mut CallRecord, arguments: 
       return tool_text(id, format!("記憶を足せなかった。{reason}"), true);
     }
   };
+  // 拒否したときも、どの記憶を足そうとしたかを記録に出す。
+  // A refusal is logged with the memory it was aimed at, too.
+  record.path = write::target_of(memory.branch, memory.name).map(|p| p.to_string());
   match write::remember(ctx.store, &(ctx.today)(), &memory) {
     Ok(written) => {
       record.path = Some(written.path.to_string());

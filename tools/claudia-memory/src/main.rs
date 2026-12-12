@@ -78,7 +78,14 @@ fn main() -> ExitCode {
   // (MCP クライアントや systemd) が行う。
   // The call log goes to stderr; stdout carries MCP replies only. Whoever launched the server (the MCP client,
   // systemd) is the one to keep it.
-  let log = |line: &str| eprintln!("claudia-memory: call {line}");
+  // 記録を書けなくても、処理は止めない。eprintln! は、書き込みに失敗すると (受け手が閉じた、出し先が一杯になった)
+  // プロセスごと止まる。記憶を書いた後、返事を返す前に止まることになるので、失敗を捨てる書き方にする。
+  // A failed log write must not stop the server. eprintln! panics when the write fails (the reader is gone,
+  // the destination is full), which would kill the process after a memory was written and before the reply
+  // went out; so the failure is dropped instead.
+  let log = |line: &str| {
+    let _ = writeln!(io::stderr(), "claudia-memory: call {line}");
+  };
   let ctx = mcp::Context {
     store: &store,
     today: &today,

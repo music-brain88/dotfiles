@@ -953,8 +953,8 @@ fn every_tool_call_writes_one_log_line_to_stderr_and_other_messages_write_none()
       "claudia-memory: call tool=claudia_memory_recall result=ok path=home/sudo.md".to_string(),
       "claudia-memory: call tool=claudia_memory_recall result=refused reason=read path=home/no-such-memory.md".to_string(),
       "claudia-memory: call tool=claudia_memory_remember result=ok path=home/cafe-wifi-is-slow.md".to_string(),
-      "claudia-memory: call tool=claudia_memory_remember result=refused reason=layer".to_string(),
-      "claudia-memory: call tool=claudia_memory_remember result=refused reason=schema".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=layer path=core/cafe-wifi-is-slow.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=schema path=home/cafe-wifi-is-slow.md".to_string(),
       "claudia-memory: call tool=claudia_memory_remember result=refused reason=input".to_string(),
       "claudia-memory: call tool=claudia_memory_revise result=refused reason=stale path=home/sudo.md".to_string(),
       "claudia-memory: call tool=claudia_memory_revise result=ok path=home/sudo.md".to_string(),
@@ -1016,5 +1016,93 @@ fn caller_supplied_values_cannot_add_lines_to_the_call_log() {
   assert_eq!(
     log[1],
     "claudia-memory: call tool=unknown result=refused reason=unknown-tool"
+  );
+}
+
+#[test]
+fn a_closed_stderr_does_not_stop_the_server_or_swallow_the_reply() {
+  // 記録の受け手が先に閉じている。記録を書けなくても、記憶は書かれ、返事は返り、サーバーは正常に終わる。
+  // The reader of the log is gone. Failing to log must not stop the write, the reply, or a clean exit.
+  let fx = Fixture::new();
+  let mut child = Command::new(env!("CARGO_BIN_EXE_claudia-memory"))
+    .arg("--root")
+    .arg(fx.root())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  drop(child.stderr.take());
+  {
+    let stdin = child.stdin.as_mut().unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      call_tool(1, "claudia_memory_remember", new_memory())
+    )
+    .unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      call(2, json!({ "path": "home/cafe-wifi-is-slow.md" }))
+    )
+    .unwrap();
+  }
+  let output = child.wait_with_output().unwrap();
+  assert!(output.status.success(), "exit status: {:?}", output.status);
+  let replies: Vec<Value> = String::from_utf8(output.stdout)
+    .unwrap()
+    .lines()
+    .map(|l| serde_json::from_str(l).unwrap())
+    .collect();
+  assert_eq!(replies.len(), 2);
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(!is_error(&replies[1]), "{}", text_of(&replies[1]));
+  assert!(fx.exists("AgentMemory/home/cafe-wifi-is-slow.md"));
+}
+
+#[test]
+fn a_refused_remember_logs_the_memory_it_was_aimed_at() {
+  let fx = Fixture::new();
+  let (replies, log) = talk_with_log(
+    &fx.root(),
+    &[
+      // 同じ名前の記憶が既にある。 / A memory of that name already exists.
+      call_tool(
+        1,
+        "claudia_memory_remember",
+        new_memory_with("name", "sudo"),
+      ),
+      // 受信箱の無い枝。 / A branch without an inbox.
+      call_tool(
+        2,
+        "claudia_memory_remember",
+        new_memory_with("branch", "sessions"),
+      ),
+      // 層のゲートが拒否する枝。 / A branch the layer gate refuses.
+      call_tool(
+        3,
+        "claudia_memory_remember",
+        new_memory_with("branch", "core"),
+      ),
+      // name の形が決まりに合わない。パスにできないので、出さない。 / A malformed name yields no path.
+      call_tool(
+        4,
+        "claudia_memory_remember",
+        new_memory_with("name", "../escape"),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+  }
+  assert_eq!(
+    log,
+    vec![
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=input path=home/sudo.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=index path=sessions/cafe-wifi-is-slow.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=layer path=core/cafe-wifi-is-slow.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=schema",
+    ]
   );
 }
