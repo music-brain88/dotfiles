@@ -88,6 +88,17 @@ in
     REQUESTS_CA_BUNDLE = caBundle;
     # gcloud(Nix): 同梱の certifi の代わりに読む束 / gcloud (Nix): bundle read instead of its vendored certifi
     CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE = caBundle;
+    # GitHub Copilot CLI の既定モデル。~/.copilot/settings.json に model が無いときだけ効く
+    # (優先順は --model > settings.json の model > COPILOT_MODEL。CLI 1.0.91 で実測)。
+    # /model で選ぶと settings.json に書かれ、その機械ではそちらが勝つ。この既定に戻すには
+    # settings.json から model の行を消す。reasoning effort には環境変数が無いので、
+    # 各機械の settings.json の effortLevel で決める。
+    # Default model for GitHub Copilot CLI. Only applies while ~/.copilot/settings.json has no
+    # `model` key (precedence: --model > settings.json `model` > COPILOT_MODEL, measured on
+    # CLI 1.0.91). Picking a model with /model writes settings.json, which then wins on that
+    # machine; delete the `model` line there to fall back to this default. Reasoning effort
+    # has no environment variable, so it stays in each machine's settings.json (`effortLevel`).
+    COPILOT_MODEL = "gemini-4-carbon";
   };
 
   # XDG base directories
@@ -144,9 +155,11 @@ in
     # GitHub Copilot CLI (uses ~/.copilot/)
     # NOTE: ~/.copilot/config.json (auth/trustedFolders, auto-managed) and
     # ~/.copilot/settings.json (user settings, written by /model and /settings)
-    # are intentionally left unmanaged by Nix (Issue #597)
+    # are intentionally left unmanaged by Nix (Issue #597). The default model is
+    # set through COPILOT_MODEL in home.sessionVariables above instead.
     # config.json は CLI の自動管理ファイル、settings.json は /model や /settings が
-    # 書き換えるユーザー設定のため、どちらも Nix 管理外(CLI 任せ)とする
+    # 書き換えるユーザー設定のため、どちらも Nix 管理外(CLI 任せ)とする。
+    # 既定モデルは上の home.sessionVariables の COPILOT_MODEL で配る
     ".copilot/copilot-instructions.md".source = ./.config/copilot/copilot-instructions.md;
     # Tool-neutral shared skills: the ".copilot/skills/<name>" entries come from the
     # same sharedSkillFiles as the Claude side (Issue #404, #914). There is no recursive
