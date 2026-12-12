@@ -94,6 +94,21 @@ impl fmt::Display for WriteError {
   }
 }
 
+impl WriteError {
+  /// 拒否した理由の種類。呼び出しの記録に出す、決まった短い語である。
+  /// The kind of refusal: a fixed short word for the call log.
+  pub fn kind(&self) -> &'static str {
+    match self {
+      WriteError::Layer(_) => "layer",
+      WriteError::Schema(_) => "schema",
+      WriteError::Stale { .. } => "stale",
+      WriteError::Index(_) => "index",
+      WriteError::Input(_) => "input",
+      WriteError::Store(_) => "store",
+    }
+  }
+}
+
 impl From<StoreError> for WriteError {
   fn from(e: StoreError) -> WriteError {
     WriteError::Store(e)

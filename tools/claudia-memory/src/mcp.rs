@@ -13,13 +13,68 @@ pub const TOOL_REVISE: &str = "claudia_memory_revise";
 pub const TOOL_PROPOSE: &str = "claudia_memory_propose_core_change";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
-/// 1 メッセージを処理するのに要るもの。保存先と、今日の日付 (YYYY-MM-DD) を返す時計。
+/// 1 メッセージを処理するのに要るもの。保存先と、今日の日付 (YYYY-MM-DD) を返す時計と、呼び出しの記録の出し先。
 /// 時計を外から渡すのは、規則を持つ部分を時刻に依存させず、テストで日付を決められるようにするためである。
-/// What handling a message needs: the store, and a clock returning today's date as YYYY-MM-DD.
-/// The clock is injected so the rule-bearing parts stay free of wall-clock time and tests can fix the date.
+/// 記録の出し先を外から渡すのは、どこに出すか (標準エラー、ジャーナル) を運び方の側が決めるためである。
+/// What handling a message needs: the store, a clock returning today's date as YYYY-MM-DD, and a sink for
+/// the call log. The clock is injected so the rule-bearing parts stay free of wall-clock time and tests can
+/// fix the date; the sink is injected because where the log goes (stderr, the journal) is the transport's call.
 pub struct Context<'a> {
   pub store: &'a dyn Store,
   pub today: &'a dyn Fn() -> String,
+  /// ツールの呼び出し 1 回につき、1 行 (改行を含まない) を受け取る。
+  /// Receives one line (without a line break) per tool call.
+  pub log: &'a dyn Fn(&str),
+}
+
+/// ツールの呼び出し 1 回の記録。ツールが呼ばれたか、通ったか拒否したかを、後から確かめるために出す。
+/// 記憶の本文と description は入れない。記録に、記憶の中身を残さないためである。
+/// The record of one tool call, emitted so that it can be checked afterwards whether a tool was called and
+/// whether it went through. It never carries a memory's body or description: the log must not keep memory content.
+struct CallRecord {
+  /// 拒否した理由の種類。通ったときは None。 / The kind of refusal; None when the call went through.
+  refused: Option<&'static str>,
+  /// 対象の記憶のパス。検査を通ったパスだけを入れる。 / The memory's path; only a validated path goes here.
+  path: Option<String>,
+}
+
+impl CallRecord {
+  fn new() -> CallRecord {
+    CallRecord {
+      refused: None,
+      path: None,
+    }
+  }
+
+  fn refuse(&mut self, kind: &'static str) {
+    self.refused = Some(kind);
+  }
+
+  /// 記録の 1 行。`tool=<名前> result=ok|refused [reason=<種類>] [path=<パス>]` の形で、パスを最後に置く
+  /// (パスは空白を含みうる)。制御文字は `?` に置き換える。呼び出し側が渡した値で、記録の行を増やせないようにするためである。
+  /// One log line: `tool=<name> result=ok|refused [reason=<kind>] [path=<path>]`, with the path last because
+  /// it may contain spaces. Control characters become `?`, so caller-supplied values cannot add log lines.
+  fn line(&self, tool: &str) -> String {
+    let known = [TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE, TOOL_PROPOSE];
+    let tool = if known.contains(&tool) {
+      tool
+    } else {
+      "unknown"
+    };
+    let mut line = format!("tool={tool}");
+    match self.refused {
+      None => line.push_str(" result=ok"),
+      Some(kind) => line.push_str(&format!(" result=refused reason={kind}")),
+    }
+    if let Some(path) = &self.path {
+      let path: String = path
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+      line.push_str(&format!(" path={path}"));
+    }
+    line
+  }
 }
 
 /// サーバーの説明文。届かないクライアントもある (2026-11 の Claude デスクトップ版の Chat には届かなかった) ので、
@@ -179,7 +234,14 @@ fn written_text(headline: &str, written: &Written, note: &str) -> String {
   )
 }
 
-fn write_failure(ctx: &Context, id: &Value, lead: &str, error: WriteError) -> Value {
+fn write_failure(
+  ctx: &Context,
+  id: &Value,
+  record: &mut CallRecord,
+  lead: &str,
+  error: WriteError,
+) -> Value {
+  record.refuse(error.kind());
   let mut text = format!("{lead}{error}");
   // 版が違ったときは、いまの中身を、読み出しと同じ形で付けて返す。呼び出し側は、読み直さずに直し直せる。
   // On a stale version, attach the current content in the recall format so the caller can retry at once.
@@ -192,7 +254,7 @@ fn write_failure(ctx: &Context, id: &Value, lead: &str, error: WriteError) -> Va
   tool_text(id, text, true)
 }
 
-fn call_remember(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+fn call_remember(ctx: &Context, id: &Value, record: &mut CallRecord, arguments: &Value) -> Value {
   let parsed = (|| {
     check_known_args(
       arguments,
@@ -224,23 +286,29 @@ fn call_remember(ctx: &Context, id: &Value, arguments: &Value) -> Value {
   })();
   let memory = match parsed {
     Ok(memory) => memory,
-    Err(reason) => return tool_text(id, format!("記憶を足せなかった。{reason}"), true),
+    Err(reason) => {
+      record.refuse("input");
+      return tool_text(id, format!("記憶を足せなかった。{reason}"), true);
+    }
   };
   match write::remember(ctx.store, &(ctx.today)(), &memory) {
-    Ok(written) => tool_text(
-      id,
-      written_text(
-        "記憶を足した。",
-        &written,
-        &format!("索引 {}/MEMORY.md の受信箱に 1 行足した。", memory.branch),
-      ),
-      false,
-    ),
-    Err(e) => write_failure(ctx, id, "記憶を足せなかった。", e),
+    Ok(written) => {
+      record.path = Some(written.path.to_string());
+      tool_text(
+        id,
+        written_text(
+          "記憶を足した。",
+          &written,
+          &format!("索引 {}/MEMORY.md の受信箱に 1 行足した。", memory.branch),
+        ),
+        false,
+      )
+    }
+    Err(e) => write_failure(ctx, id, record, "記憶を足せなかった。", e),
   }
 }
 
-fn call_revise(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+fn call_revise(ctx: &Context, id: &Value, record: &mut CallRecord, arguments: &Value) -> Value {
   let parsed = (|| {
     if arguments.get("name").is_some() {
       return Err(
@@ -267,8 +335,12 @@ fn call_revise(ctx: &Context, id: &Value, arguments: &Value) -> Value {
   })();
   let (path, version, revision) = match parsed {
     Ok(parsed) => parsed,
-    Err(reason) => return tool_text(id, format!("記憶を直せなかった。{reason}"), true),
+    Err(reason) => {
+      record.refuse("input");
+      return tool_text(id, format!("記憶を直せなかった。{reason}"), true);
+    }
   };
+  record.path = Some(path.to_string());
   match write::revise(ctx.store, &(ctx.today)(), &path, version, &revision) {
     Ok(written) => tool_text(
       id,
@@ -279,11 +351,11 @@ fn call_revise(ctx: &Context, id: &Value, arguments: &Value) -> Value {
       ),
       false,
     ),
-    Err(e) => write_failure(ctx, id, "記憶を直せなかった。", e),
+    Err(e) => write_failure(ctx, id, record, "記憶を直せなかった。", e),
   }
 }
 
-fn call_propose(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+fn call_propose(ctx: &Context, id: &Value, record: &mut CallRecord, arguments: &Value) -> Value {
   let parsed = (|| {
     check_known_args(arguments, &["target", "change", "reason"])?;
     Ok::<_, String>((
@@ -294,36 +366,49 @@ fn call_propose(ctx: &Context, id: &Value, arguments: &Value) -> Value {
   })();
   let (target, change, reason) = match parsed {
     Ok(parsed) => parsed,
-    Err(reason) => return tool_text(id, format!("起案を置けなかった。{reason}"), true),
+    Err(reason) => {
+      record.refuse("input");
+      return tool_text(id, format!("起案を置けなかった。{reason}"), true);
+    }
   };
   match write::propose_core_change(ctx.store, &(ctx.today)(), target, change, reason) {
-    Ok(written) => tool_text(
-      id,
-      written_text(
-        "core への起案を置いた。core/ は変えていない。",
-        &written,
-        "起案を core/ に反映するかどうかは、利用者が決める。",
-      ),
-      false,
-    ),
-    Err(e) => write_failure(ctx, id, "起案を置けなかった。", e),
+    Ok(written) => {
+      record.path = Some(written.path.to_string());
+      tool_text(
+        id,
+        written_text(
+          "core への起案を置いた。core/ は変えていない。",
+          &written,
+          "起案を core/ に反映するかどうかは、利用者が決める。",
+        ),
+        false,
+      )
+    }
+    Err(e) => write_failure(ctx, id, record, "起案を置けなかった。", e),
   }
 }
 
-fn call_recall(store: &dyn Store, id: &Value, arguments: &Value) -> Value {
+fn call_recall(store: &dyn Store, id: &Value, record: &mut CallRecord, arguments: &Value) -> Value {
   let path = match string_arg(arguments, "path") {
     Ok(path) => path,
-    Err(reason) => return tool_text(id, reason, true),
+    Err(reason) => {
+      record.refuse("input");
+      return tool_text(id, reason, true);
+    }
   };
   let recalled = match path {
     None => recall::recall_start(store),
-    Some(raw) => RelPath::parse(raw)
-      .and_then(|p| recall::recall(store, &p))
-      .map(|r| vec![r]),
+    Some(raw) => RelPath::parse(raw).and_then(|p| {
+      record.path = Some(p.to_string());
+      recall::recall(store, &p).map(|r| vec![r])
+    }),
   };
   match recalled {
     Ok(items) => tool_text(id, recall::render(&items), false),
-    Err(e) => tool_text(id, format!("記憶を読めなかった。{e}"), true),
+    Err(e) => {
+      record.refuse("read");
+      tool_text(id, format!("記憶を読めなかった。{e}"), true)
+    }
   }
 }
 
@@ -357,13 +442,19 @@ pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
     "tools/call" => {
       let name = params.get("name").and_then(Value::as_str).unwrap_or("");
       let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-      match name {
-        TOOL_RECALL => call_recall(ctx.store, id, &arguments),
-        TOOL_REMEMBER => call_remember(ctx, id, &arguments),
-        TOOL_REVISE => call_revise(ctx, id, &arguments),
-        TOOL_PROPOSE => call_propose(ctx, id, &arguments),
-        _ => error(id, -32602, &format!("unknown tool: {name}")),
-      }
+      let mut record = CallRecord::new();
+      let reply = match name {
+        TOOL_RECALL => call_recall(ctx.store, id, &mut record, &arguments),
+        TOOL_REMEMBER => call_remember(ctx, id, &mut record, &arguments),
+        TOOL_REVISE => call_revise(ctx, id, &mut record, &arguments),
+        TOOL_PROPOSE => call_propose(ctx, id, &mut record, &arguments),
+        _ => {
+          record.refuse("unknown-tool");
+          error(id, -32602, &format!("unknown tool: {name}"))
+        }
+      };
+      (ctx.log)(&record.line(name));
+      reply
     }
     other => error(id, -32601, &format!("method not found: {other}")),
   };
