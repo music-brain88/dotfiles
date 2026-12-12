@@ -1,4 +1,5 @@
 //! claudia-memory の標準入出力の口。1 行に 1 つの JSON-RPC メッセージを読み、返事を 1 行で書く。
+//! 今日の日付 (記憶の modified に付ける) は、ここで端末の時計とタイムゾーンから決めて、mcp に渡す。
 //! The stdio transport of claudia-memory: one JSON-RPC message per line in, one reply per line out.
 
 use std::env;
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 use claudia_memory::mcp;
 use claudia_memory::store::FsStore;
 
-const USAGE: &str = "claudia-memory — AgentMemory を MCP (stdio) で読ませる関所
+const USAGE: &str = "claudia-memory — AgentMemory を MCP (stdio) で読み書きさせる関所
 
 使い方 / Usage:
   claudia-memory [--root <AgentMemory のフォルダ>]
@@ -69,6 +70,14 @@ fn main() -> ExitCode {
     }
   };
 
+  // 記憶の modified は、利用者の暮らす日付で付ける。UTC で付けると、朝の書き込みが前の日の日付になる。
+  // `modified` carries the date the user lives in; stamping UTC would date morning writes a day early.
+  let today = || chrono::Local::now().format("%Y-%m-%d").to_string();
+  let ctx = mcp::Context {
+    store: &store,
+    today: &today,
+  };
+
   let stdin = io::stdin();
   let mut stdout = io::stdout().lock();
   for line in stdin.lock().lines() {
@@ -78,7 +87,7 @@ fn main() -> ExitCode {
       continue;
     }
     let reply = match serde_json::from_str(line) {
-      Ok(message) => mcp::handle(&store, &message),
+      Ok(message) => mcp::handle(&ctx, &message),
       Err(_) => Some(mcp::parse_error()),
     };
     if let Some(reply) = reply {

@@ -5,17 +5,98 @@ use serde_json::{json, Value};
 
 use crate::recall;
 use crate::store::{RelPath, Store};
+use crate::write::{self, NewMemory, Revision, WriteError, Written};
 
 pub const TOOL_RECALL: &str = "claudia_memory_recall";
+pub const TOOL_REMEMBER: &str = "claudia_memory_remember";
+pub const TOOL_REVISE: &str = "claudia_memory_revise";
+pub const TOOL_PROPOSE: &str = "claudia_memory_propose_core_change";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
+
+/// 1 メッセージを処理するのに要るもの。保存先と、今日の日付 (YYYY-MM-DD) を返す時計。
+/// 時計を外から渡すのは、規則を持つ部分を時刻に依存させず、テストで日付を決められるようにするためである。
+/// What handling a message needs: the store, and a clock returning today's date as YYYY-MM-DD.
+/// The clock is injected so the rule-bearing parts stay free of wall-clock time and tests can fix the date.
+pub struct Context<'a> {
+  pub store: &'a dyn Store,
+  pub today: &'a dyn Fn() -> String,
+}
 
 /// サーバーの説明文。届かないクライアントもある (2026-11 の Claude デスクトップ版の Chat には届かなかった) ので、
 /// 起動の合図はこれに頼らず、クライアント側の指示文に置く。届くクライアントのために書いておく。
 /// Server instructions. Some clients never surface them (Claude desktop Chat did not, as of 2026-11), so the
 /// start-of-conversation cue lives in the client's own instructions; this text serves the clients that do.
-const INSTRUCTIONS: &str = "クラウディアの記憶 (AgentMemory) を読むサーバーである。会話の最初に claudia_memory_recall を引数なしで呼び、返ってきた索引に従って記憶を読むこと。";
+const INSTRUCTIONS: &str = "クラウディアの記憶 (AgentMemory) を読み書きするサーバーである。会話の最初に claudia_memory_recall を引数なしで呼び、返ってきた索引に従って記憶を読むこと。記憶を足すときは claudia_memory_remember を、直すときは claudia_memory_revise を使う。";
 
-fn tool_definition() -> Value {
+fn enum_property(description: &str, values: &[&str]) -> Value {
+  json!({ "type": "string", "enum": values, "description": description })
+}
+
+fn remember_definition() -> Value {
+  json!({
+    "name": TOOL_REMEMBER,
+    "description": "クラウディアの記憶 (AgentMemory) に、新しい記憶を 1 つ足す。ファイル名は name から決まり (<name>.md)、その枝の索引の受信箱に 1 行足される。既にある記憶は上書きしない (直すときは claudia_memory_revise)。人格の憲法 (core/) には足せない。本文は、事実や判断を書いた後に **Why:** (なぜ覚えるのか)・**How to apply:** (いつ行動に反映するか)・**Limits:** (当てはめない条件) を続ける形にする。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "description": "足す先の枝のフォルダ名 (例: home、dotfiles)。省くと home。話題が特定のプロジェクトのものなら、その枝を指定する。" },
+        "name": { "type": "string", "description": "記憶の名前。英小文字・数字・ハイフンだけ (例: cafe-wifi-is-slow)。ファイル名と、ほかの記憶からの [[name]] のリンク先になる。" },
+        "description": { "type": "string", "description": "1 行の要約。索引に載り、思い出すかどうかの判断に使われる。\" と \\ は使えない。" },
+        "type": enum_property("索引が記憶を振り分ける種別。user (利用者について)、feedback (進め方への指示や確認された方法)、project (進行中の作業や制約)、reference (外部の資料や環境の事実)。", write::MEMORY_TYPES),
+        "kind": enum_property("記憶の種類。", write::KINDS),
+        "subject": enum_property("何についての記憶か。", write::SUBJECTS),
+        "scope": enum_property("どこで効く記憶か。", write::SCOPES),
+        "authority": enum_property("根拠の強さ。user-explicit (利用者が明言した)、repository (リポジトリに書いてある)、observed (観察した)、inferred (推測した)。", write::AUTHORITIES),
+        "status": enum_property("省くと tentative (観察した段階)。利用者が確認したものは active。", write::STATUSES),
+        "body": { "type": "string", "description": "記憶の本文 (Markdown)。frontmatter は書かない (サーバーが付ける)。" }
+      },
+      "required": ["name", "description", "type", "kind", "subject", "scope", "authority", "body"],
+      "additionalProperties": false
+    }
+  })
+}
+
+fn revise_definition() -> Value {
+  json!({
+    "name": TOOL_REVISE,
+    "description": "クラウディアの記憶 (AgentMemory) の、既にある記憶を直す。先に claudia_memory_recall でその記憶を読み、返ってきた version をそのまま渡すこと。読んだ後にファイルが変わっていたら、直さずに、いまの中身を返す。渡した項目だけが変わり、modified はサーバーが更新する。name は変えられない。人格の憲法 (core/)・私記 (episodes/)・索引は直せない。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "直す記憶のパス。AgentMemory のルートからの相対パス (例: home/cafe-wifi-is-slow.md)。" },
+        "version": { "type": "string", "description": "claudia_memory_recall がその記憶に付けて返した version (sha256:...)。" },
+        "body": { "type": "string", "description": "新しい本文の全文 (Markdown)。frontmatter は書かない。省くと本文は変わらない。" },
+        "description": { "type": "string", "description": "新しい 1 行の要約。省くと変わらない。" },
+        "kind": enum_property("省くと変わらない。", write::KINDS),
+        "subject": enum_property("省くと変わらない。", write::SUBJECTS),
+        "scope": enum_property("省くと変わらない。", write::SCOPES),
+        "authority": enum_property("省くと変わらない。", write::AUTHORITIES),
+        "status": enum_property("省くと変わらない。古くなった記憶は stale、別の記憶に置き換わった記憶は superseded にする。", write::STATUSES)
+      },
+      "required": ["path", "version"],
+      "additionalProperties": false
+    }
+  })
+}
+
+fn propose_definition() -> Value {
+  json!({
+    "name": TOOL_PROPOSE,
+    "description": "人格の憲法 (core/ の記憶) を変えたいときの起案を置く。core/ には書かず、作業記憶のフォルダに起案のファイルを 1 つ作る。起案を core/ に反映するかどうかは、利用者が後で決める。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "description": "変えたい core の記憶。core/ の下のファイル名から .md を除いたもの (例: values)。" },
+        "change": { "type": "string", "description": "変えたい内容。どの記述を、どう変えるか。" },
+        "reason": { "type": "string", "description": "変えたい理由。" }
+      },
+      "required": ["target", "change", "reason"],
+      "additionalProperties": false
+    }
+  })
+}
+
+fn recall_definition() -> Value {
   json!({
     "name": TOOL_RECALL,
     "description": "クラウディアの記憶 (AgentMemory) を読む。会話の最初に、引数なしで 1 回呼ぶこと。引数なしで呼ぶと、人格の索引 (core/MEMORY.md) と「家」の索引 (home/MEMORY.md) が返る。返ってきた「ここから辿れる記憶」のパスを path に渡すと、その記憶を読める。各ファイルに付く version は、あとでその記憶を直すときに使う版の印である。",
@@ -49,12 +130,190 @@ fn tool_text(id: &Value, text: String, is_error: bool) -> Value {
   )
 }
 
+/// 文字列の引数を読む。無い・null・空文字は None にする。文字列でなければ、理由を返す。
+/// Reads a string argument: absent, null and empty become None; a non-string yields the reason.
+fn string_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+  match arguments.get(key) {
+    None | Some(Value::Null) => Ok(None),
+    Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+    Some(Value::String(s)) => Ok(Some(s.as_str())),
+    Some(_) => Err(format!("{key} は文字列で渡すこと。")),
+  }
+}
+
+/// 書き込みのツールの、文字列の引数を読む。無いか null なら None にする。空文字は拒否する。
+/// 空文字を「省いた」と読むと、決まった値でないものが検査を通らずに既定値に化けるか、黙って捨てられる。
+/// Reads a string argument of a write tool: absent or null becomes None, and a blank string is refused.
+/// Reading blank as "omitted" would let a value outside the schema turn into the default, or vanish, unchecked.
+fn write_arg<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+  match arguments.get(key) {
+    None | Some(Value::Null) => Ok(None),
+    Some(Value::String(s)) if s.trim().is_empty() => Err(format!(
+      "{key} が空である。省くときは、引数ごと渡さないこと。"
+    )),
+    Some(Value::String(s)) => Ok(Some(s.as_str())),
+    Some(_) => Err(format!("{key} は文字列で渡すこと。")),
+  }
+}
+
+fn required_arg<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
+  write_arg(arguments, key)?.ok_or_else(|| format!("{key} が要る。"))
+}
+
+/// 知らない引数を拒否する。黙って捨てると、呼び出し側は変わったと思い込むためである。
+/// Refuses unknown arguments: dropping them silently would let the caller believe they took effect.
+fn check_known_args(arguments: &Value, known: &[&str]) -> Result<(), String> {
+  let Some(map) = arguments.as_object() else {
+    return Ok(());
+  };
+  match map.keys().find(|k| !known.contains(&k.as_str())) {
+    Some(unknown) => Err(format!("知らない引数: {unknown}。")),
+    None => Ok(()),
+  }
+}
+
+fn written_text(headline: &str, written: &Written, note: &str) -> String {
+  format!(
+    "{headline}\npath: {}\nversion: {}\n{note}",
+    written.path, written.version
+  )
+}
+
+fn write_failure(ctx: &Context, id: &Value, lead: &str, error: WriteError) -> Value {
+  let mut text = format!("{lead}{error}");
+  // 版が違ったときは、いまの中身を、読み出しと同じ形で付けて返す。呼び出し側は、読み直さずに直し直せる。
+  // On a stale version, attach the current content in the recall format so the caller can retry at once.
+  if let WriteError::Stale { path, .. } = &error {
+    if let Ok(current) = recall::recall(ctx.store, path) {
+      text.push_str("\n\n");
+      text.push_str(&recall::render(&[current]));
+    }
+  }
+  tool_text(id, text, true)
+}
+
+fn call_remember(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+  let parsed = (|| {
+    check_known_args(
+      arguments,
+      &[
+        "branch",
+        "name",
+        "description",
+        "type",
+        "kind",
+        "subject",
+        "scope",
+        "authority",
+        "status",
+        "body",
+      ],
+    )?;
+    Ok::<_, String>(NewMemory {
+      branch: write_arg(arguments, "branch")?.unwrap_or(write::DEFAULT_BRANCH),
+      name: required_arg(arguments, "name")?,
+      description: required_arg(arguments, "description")?,
+      memory_type: required_arg(arguments, "type")?,
+      kind: required_arg(arguments, "kind")?,
+      subject: required_arg(arguments, "subject")?,
+      scope: required_arg(arguments, "scope")?,
+      authority: required_arg(arguments, "authority")?,
+      status: write_arg(arguments, "status")?.unwrap_or(write::DEFAULT_STATUS),
+      body: required_arg(arguments, "body")?,
+    })
+  })();
+  let memory = match parsed {
+    Ok(memory) => memory,
+    Err(reason) => return tool_text(id, format!("記憶を足せなかった。{reason}"), true),
+  };
+  match write::remember(ctx.store, &(ctx.today)(), &memory) {
+    Ok(written) => tool_text(
+      id,
+      written_text(
+        "記憶を足した。",
+        &written,
+        &format!("索引 {}/MEMORY.md の受信箱に 1 行足した。", memory.branch),
+      ),
+      false,
+    ),
+    Err(e) => write_failure(ctx, id, "記憶を足せなかった。", e),
+  }
+}
+
+fn call_revise(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+  let parsed = (|| {
+    if arguments.get("name").is_some() {
+      return Err(
+        "name は変えられない。ほかの記憶からのリンク ([[name]]) が name で解決されるためである。"
+          .to_string(),
+      );
+    }
+    let mut known = vec!["path", "version", "body", "description"];
+    known.extend(write::AXES.iter().map(|(axis, _)| *axis));
+    check_known_args(arguments, &known)?;
+    let path = RelPath::parse(required_arg(arguments, "path")?).map_err(|e| e.to_string())?;
+    let version = required_arg(arguments, "version")?;
+    let mut revision = Revision {
+      body: write_arg(arguments, "body")?,
+      description: write_arg(arguments, "description")?,
+      axes: Vec::new(),
+    };
+    for (axis, _) in write::AXES {
+      if let Some(value) = write_arg(arguments, axis)? {
+        revision.axes.push((*axis, value));
+      }
+    }
+    Ok((path, version, revision))
+  })();
+  let (path, version, revision) = match parsed {
+    Ok(parsed) => parsed,
+    Err(reason) => return tool_text(id, format!("記憶を直せなかった。{reason}"), true),
+  };
+  match write::revise(ctx.store, &(ctx.today)(), &path, version, &revision) {
+    Ok(written) => tool_text(
+      id,
+      written_text(
+        "記憶を直した。",
+        &written,
+        "続けて直すときは、この version を渡すこと。",
+      ),
+      false,
+    ),
+    Err(e) => write_failure(ctx, id, "記憶を直せなかった。", e),
+  }
+}
+
+fn call_propose(ctx: &Context, id: &Value, arguments: &Value) -> Value {
+  let parsed = (|| {
+    check_known_args(arguments, &["target", "change", "reason"])?;
+    Ok::<_, String>((
+      required_arg(arguments, "target")?,
+      required_arg(arguments, "change")?,
+      required_arg(arguments, "reason")?,
+    ))
+  })();
+  let (target, change, reason) = match parsed {
+    Ok(parsed) => parsed,
+    Err(reason) => return tool_text(id, format!("起案を置けなかった。{reason}"), true),
+  };
+  match write::propose_core_change(ctx.store, &(ctx.today)(), target, change, reason) {
+    Ok(written) => tool_text(
+      id,
+      written_text(
+        "core への起案を置いた。core/ は変えていない。",
+        &written,
+        "起案を core/ に反映するかどうかは、利用者が決める。",
+      ),
+      false,
+    ),
+    Err(e) => write_failure(ctx, id, "起案を置けなかった。", e),
+  }
+}
+
 fn call_recall(store: &dyn Store, id: &Value, arguments: &Value) -> Value {
-  let path = match arguments.get("path") {
-    None | Some(Value::Null) => None,
-    Some(Value::String(s)) if s.trim().is_empty() => None,
-    Some(Value::String(s)) => Some(s.as_str()),
-    Some(_) => return tool_text(id, "path は文字列で渡すこと。".into(), true),
+  let path = match string_arg(arguments, "path") {
+    Ok(path) => path,
+    Err(reason) => return tool_text(id, reason, true),
   };
   let recalled = match path {
     None => recall::recall_start(store),
@@ -70,7 +329,7 @@ fn call_recall(store: &dyn Store, id: &Value, arguments: &Value) -> Value {
 
 /// 1 メッセージを処理する。通知 (id の無いメッセージ) には何も返さない。
 /// Handles one message. Notifications (messages without an id) get no reply.
-pub fn handle(store: &dyn Store, message: &Value) -> Option<Value> {
+pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
   let method = message.get("method").and_then(Value::as_str).unwrap_or("");
   let id = message.get("id")?;
   let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -91,14 +350,19 @@ pub fn handle(store: &dyn Store, message: &Value) -> Option<Value> {
       )
     }
     "ping" => ok(id, json!({})),
-    "tools/list" => ok(id, json!({ "tools": [tool_definition()] })),
+    "tools/list" => ok(
+      id,
+      json!({ "tools": [recall_definition(), remember_definition(), revise_definition(), propose_definition()] }),
+    ),
     "tools/call" => {
       let name = params.get("name").and_then(Value::as_str).unwrap_or("");
       let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-      if name == TOOL_RECALL {
-        call_recall(store, id, &arguments)
-      } else {
-        error(id, -32602, &format!("unknown tool: {name}"))
+      match name {
+        TOOL_RECALL => call_recall(ctx.store, id, &arguments),
+        TOOL_REMEMBER => call_remember(ctx, id, &arguments),
+        TOOL_REVISE => call_revise(ctx, id, &arguments),
+        TOOL_PROPOSE => call_propose(ctx, id, &arguments),
+        _ => error(id, -32602, &format!("unknown tool: {name}")),
       }
     }
     other => error(id, -32601, &format!("method not found: {other}")),

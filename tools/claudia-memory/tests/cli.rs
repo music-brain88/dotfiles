@@ -31,9 +31,16 @@ impl Fixture {
     fx.write("AgentMemory/core/values.md", "誠実さ。\n");
     fx.write(
       "AgentMemory/home/MEMORY.md",
-      "- [Core index](../core/MEMORY.md)\n- [sudo](sudo.md)\n",
+      "- [Core index](../core/MEMORY.md)\n- [sudo](sudo.md)\n\n## 受信箱\n\n新しい記憶を保存したら、この下に 1 行足す。\n",
     );
-    fx.write("AgentMemory/home/sudo.md", "sudo は別ターミナルで。\n");
+    fx.write(
+      "AgentMemory/home/sudo.md",
+      "---\nname: sudo\ndescription: \"sudo は別ターミナルで\"\nmetadata:\n  type: feedback\n  status: active\n---\n\nsudo は別ターミナルで。\n",
+    );
+    fx.write(
+      "AgentMemory/workbench/obsidian/_reachability.md",
+      "作業記憶の置き場。\n",
+    );
     fx.write("AgentMemory/sessions/INDEX.md", "# Sessions\n");
     fx.write("AgentMemory/core/notes.txt", "Markdown ではない\n");
     fx.write("outside.md", "SECRET-OUTSIDE\n");
@@ -48,6 +55,24 @@ impl Fixture {
 
   fn root(&self) -> PathBuf {
     self.base.join("AgentMemory")
+  }
+
+  fn read(&self, rel: &str) -> String {
+    fs::read_to_string(self.base.join(rel)).unwrap()
+  }
+
+  fn exists(&self, rel: &str) -> bool {
+    self.base.join(rel).exists()
+  }
+
+  /// フォルダの中のファイル名を、並べ替えて返す。 / The sorted file names in a folder.
+  fn names_in(&self, rel: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(self.base.join(rel))
+      .unwrap()
+      .map(|e| e.unwrap().file_name().into_string().unwrap())
+      .collect();
+    names.sort();
+    names
   }
 }
 
@@ -91,6 +116,39 @@ fn call(id: u64, arguments: Value) -> Value {
   json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "claudia_memory_recall", "arguments": arguments } })
 }
 
+fn call_tool(id: u64, name: &str, arguments: Value) -> Value {
+  json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
+}
+
+/// 読み出しの結果から、version の値を取り出す。 / Pulls the version out of a recall result.
+fn version_in(text: &str) -> String {
+  text
+    .lines()
+    .find_map(|l| l.strip_prefix("version: "))
+    .unwrap()
+    .to_string()
+}
+
+fn new_memory() -> Value {
+  json!({
+    "name": "cafe-wifi-is-slow",
+    "description": "駅前のカフェの wifi は遅いので、テザリングを使う",
+    "type": "reference",
+    "kind": "fact",
+    "subject": "tool",
+    "scope": "global",
+    "authority": "observed",
+    "body": "駅前のカフェの wifi は遅い。"
+  })
+}
+
+/// 記憶を足す引数の 1 項目を差し替える。 / The remember arguments with one field replaced.
+fn new_memory_with(key: &str, value: &str) -> Value {
+  let mut memory = new_memory();
+  memory[key] = json!(value);
+  memory
+}
+
 fn text_of(reply: &Value) -> &str {
   reply["result"]["content"][0]["text"].as_str().unwrap()
 }
@@ -115,8 +173,16 @@ fn initialize_and_list_expose_the_recall_tool() {
   assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
   assert_eq!(replies[0]["result"]["serverInfo"]["name"], "claudia-memory");
   let tools = replies[1]["result"]["tools"].as_array().unwrap();
-  assert_eq!(tools.len(), 1);
-  assert_eq!(tools[0]["name"], "claudia_memory_recall");
+  let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+  assert_eq!(
+    names,
+    vec![
+      "claudia_memory_recall",
+      "claudia_memory_remember",
+      "claudia_memory_revise",
+      "claudia_memory_propose_core_change"
+    ]
+  );
 }
 
 #[test]
@@ -316,4 +382,508 @@ fn a_missing_root_fails_at_startup() {
     .status()
     .unwrap();
   assert_eq!(status.code(), Some(1));
+}
+
+// ---- 書き込み / Writes ----
+
+#[test]
+fn remember_writes_the_memory_and_the_inbox_line_and_recall_reads_it_back() {
+  let fx = Fixture::new();
+  let replies = talk(
+    &fx.root(),
+    &[
+      call_tool(1, "claudia_memory_remember", new_memory()),
+      call(2, json!({ "path": "home/cafe-wifi-is-slow.md" })),
+    ],
+  );
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(text_of(&replies[0]).contains("path: home/cafe-wifi-is-slow.md\n"));
+  let text = fx.read("AgentMemory/home/cafe-wifi-is-slow.md");
+  assert!(text.starts_with(
+    "---\nname: cafe-wifi-is-slow\ndescription: \"駅前のカフェの wifi は遅いので、テザリングを使う\"\ntype: agent-memory\nkind: fact\nsubject: tool\nscope: global\nauthority: observed\nstatus: tentative\nmodified: "
+  ));
+  assert!(text.ends_with("\nmetadata:\n  type: reference\n---\n\n駅前のカフェの wifi は遅い。\n"));
+  // modified は、サーバーが YYYY-MM-DD で付ける。 / The server stamps `modified` as YYYY-MM-DD.
+  let modified = text
+    .lines()
+    .find_map(|l| l.strip_prefix("modified: "))
+    .unwrap();
+  assert_eq!(modified.len(), 10);
+  assert!(modified
+    .chars()
+    .enumerate()
+    .all(|(i, c)| if i == 4 || i == 7 {
+      c == '-'
+    } else {
+      c.is_ascii_digit()
+    }));
+  assert!(fx.read("AgentMemory/home/MEMORY.md").ends_with(
+    "この下に 1 行足す。\n\n- [cafe-wifi-is-slow](cafe-wifi-is-slow.md) — 駅前のカフェの wifi は遅いので、テザリングを使う\n"
+  ));
+  // 足した記憶は、同じ version で読み返せる。 / The new memory reads back with the same version.
+  assert!(!is_error(&replies[1]));
+  assert_eq!(
+    version_in(text_of(&replies[1])),
+    version_in(text_of(&replies[0]))
+  );
+}
+
+#[test]
+fn remember_refuses_core_bad_schema_and_existing_memories_without_writing() {
+  let fx = Fixture::new();
+  let index_before = fx.read("AgentMemory/home/MEMORY.md");
+  let core_before = fx.names_in("AgentMemory/core");
+  let home_before = fx.names_in("AgentMemory/home");
+  let replies = talk(
+    &fx.root(),
+    &[
+      call_tool(
+        1,
+        "claudia_memory_remember",
+        new_memory_with("branch", "core"),
+      ),
+      call_tool(
+        2,
+        "claudia_memory_remember",
+        new_memory_with("kind", "note"),
+      ),
+      call_tool(
+        3,
+        "claudia_memory_remember",
+        new_memory_with("name", "../escape"),
+      ),
+      call_tool(
+        4,
+        "claudia_memory_remember",
+        new_memory_with("name", "sudo"),
+      ),
+      call_tool(
+        5,
+        "claudia_memory_remember",
+        new_memory_with("branch", "sessions"),
+      ),
+      call_tool(6, "claudia_memory_remember", json!({ "name": "no-body" })),
+      call_tool(
+        7,
+        "claudia_memory_remember",
+        new_memory_with("modified", "1999-01-01"),
+      ),
+    ],
+  );
+  assert_eq!(replies.len(), 7);
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+  }
+  assert!(text_of(&replies[0]).contains("層のゲート"));
+  assert!(text_of(&replies[1]).contains("スキーマの検査"));
+  assert!(text_of(&replies[2]).contains("スキーマの検査"));
+  assert!(text_of(&replies[3]).contains("既にある"));
+  // 受信箱の無い枝には足せない。 / A branch without an inbox takes no memory.
+  assert!(text_of(&replies[4]).contains("索引に足せない"));
+  assert!(text_of(&replies[6]).contains("知らない引数: modified"));
+  assert_eq!(fx.read("AgentMemory/home/MEMORY.md"), index_before);
+  assert_eq!(fx.names_in("AgentMemory/core"), core_before);
+  assert_eq!(fx.names_in("AgentMemory/home"), home_before);
+  assert_eq!(fx.names_in("AgentMemory/sessions"), vec!["INDEX.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn remember_refuses_a_branch_that_is_a_symlink_leading_outside_the_root() {
+  let fx = Fixture::new();
+  fx.write("elsewhere/MEMORY.md", "## 受信箱\n\nルートの外の索引。\n");
+  std::os::unix::fs::symlink(fx.base.join("elsewhere"), fx.root().join("linked")).unwrap();
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_remember",
+      new_memory_with("branch", "linked"),
+    )],
+  );
+  assert!(is_error(&replies[0]));
+  assert_eq!(fx.names_in("elsewhere"), vec!["MEMORY.md"]);
+  assert_eq!(
+    fx.read("elsewhere/MEMORY.md"),
+    "## 受信箱\n\nルートの外の索引。\n"
+  );
+}
+
+#[test]
+fn revise_changes_only_what_is_passed_and_leaves_no_temp_file() {
+  let fx = Fixture::new();
+  let read = talk(&fx.root(), &[call(1, json!({ "path": "home/sudo.md" }))]);
+  let version = version_in(text_of(&read[0]));
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_revise",
+      json!({ "path": "home/sudo.md", "version": version, "body": "sudo は別のターミナルで打ってもらう。", "status": "stale" }),
+    )],
+  );
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  let text = fx.read("AgentMemory/home/sudo.md");
+  assert!(text.starts_with("---\nname: sudo\ndescription: \"sudo は別ターミナルで\"\nmodified: "));
+  assert!(text.ends_with(
+    "\nmetadata:\n  type: feedback\n  status: stale\n---\n\nsudo は別のターミナルで打ってもらう。\n"
+  ));
+  assert_ne!(version_in(text_of(&replies[0])), version);
+  // 一時ファイルは残らない。 / No temp file is left behind.
+  assert_eq!(
+    fx.names_in("AgentMemory/home"),
+    vec!["MEMORY.md", "sudo.md"]
+  );
+}
+
+#[test]
+fn revise_with_a_stale_version_changes_nothing_and_returns_the_current_content() {
+  let fx = Fixture::new();
+  let before = fx.read("AgentMemory/home/sudo.md");
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_revise",
+      json!({ "path": "home/sudo.md", "version": "sha256:0000", "body": "古い版をもとにした書き換え。" }),
+    )],
+  );
+  assert!(is_error(&replies[0]));
+  let text = text_of(&replies[0]);
+  assert!(text.contains("直前に読んだ版と、いまの home/sudo.md が違う"));
+  // いまの中身と version が付いて返るので、読み直さずに直し直せる。
+  // The current content and version come back, so the caller can retry without another recall.
+  assert!(text.contains("===== home/sudo.md ====="));
+  assert!(text.contains("sudo は別ターミナルで。"));
+  assert!(version_in(text).starts_with("sha256:"));
+  assert_eq!(fx.read("AgentMemory/home/sudo.md"), before);
+}
+
+#[test]
+fn revise_refuses_core_indexes_and_a_new_name() {
+  let fx = Fixture::new();
+  let read = talk(
+    &fx.root(),
+    &[
+      call(1, json!({ "path": "core/values.md" })),
+      call(2, json!({ "path": "home/MEMORY.md" })),
+      call(3, json!({ "path": "home/sudo.md" })),
+    ],
+  );
+  let replies = talk(
+    &fx.root(),
+    &[
+      call_tool(
+        1,
+        "claudia_memory_revise",
+        json!({ "path": "core/values.md", "version": version_in(text_of(&read[0])), "body": "書き換える。" }),
+      ),
+      call_tool(
+        2,
+        "claudia_memory_revise",
+        json!({ "path": "home/MEMORY.md", "version": version_in(text_of(&read[1])), "body": "書き換える。" }),
+      ),
+      call_tool(
+        3,
+        "claudia_memory_revise",
+        json!({ "path": "home/sudo.md", "version": version_in(text_of(&read[2])), "name": "another-name" }),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+  }
+  assert!(text_of(&replies[0]).contains("層のゲート"));
+  assert!(text_of(&replies[1]).contains("索引は直せない"));
+  assert!(text_of(&replies[2]).contains("name は変えられない"));
+  assert_eq!(fx.read("AgentMemory/core/values.md"), "誠実さ。\n");
+  assert!(fx.read("AgentMemory/home/sudo.md").contains("name: sudo\n"));
+}
+
+#[test]
+fn a_core_proposal_lands_in_the_workbench_and_core_stays_untouched() {
+  let fx = Fixture::new();
+  let core_before = fx.names_in("AgentMemory/core");
+  let replies = talk(
+    &fx.root(),
+    &[
+      call_tool(
+        1,
+        "claudia_memory_propose_core_change",
+        json!({ "target": "values", "change": "誠実さの説明を足す。", "reason": "外出先で気づいた。" }),
+      ),
+      call_tool(
+        2,
+        "claudia_memory_propose_core_change",
+        json!({ "target": "no-such-memory", "change": "変える。", "reason": "理由。" }),
+      ),
+    ],
+  );
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(is_error(&replies[1]));
+  let names = fx.names_in("AgentMemory/workbench/obsidian");
+  assert_eq!(names.len(), 2);
+  let proposal = names
+    .iter()
+    .find(|n| n.ends_with("-core-proposal-values.md"))
+    .unwrap();
+  let text = fx.read(&format!("AgentMemory/workbench/obsidian/{proposal}"));
+  assert!(text.contains("kind: core-proposal\ntarget: core/values.md\n"));
+  assert!(text.contains("## 変えたい内容\n\n誠実さの説明を足す。\n"));
+  assert_eq!(fx.names_in("AgentMemory/core"), core_before);
+  assert_eq!(fx.read("AgentMemory/core/values.md"), "誠実さ。\n");
+}
+
+#[test]
+fn a_core_proposal_fails_when_the_workbench_folder_is_missing() {
+  let fx = Fixture::new();
+  fs::remove_dir_all(fx.root().join("workbench")).unwrap();
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_propose_core_change",
+      json!({ "target": "values", "change": "変える。", "reason": "理由。" }),
+    )],
+  );
+  assert!(is_error(&replies[0]));
+  // サーバーはフォルダを作らない。 / The server never creates folders.
+  assert!(!fx.exists("AgentMemory/workbench"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_is_never_created_through_a_folder_symlink_leading_outside_the_root() {
+  // 起案の置き場が、ルートの外を指すシンボリックリンクになっている。索引を読まない書き込みなので、
+  // 新しいファイルを作る側の検査だけが、外への書き込みを止める。
+  // The proposal folder is a symlink leading outside the root. This write reads no index, so only the
+  // check on the file-creation side stands between the request and a write outside the root.
+  let fx = Fixture::new();
+  fs::remove_dir_all(fx.root().join("workbench/obsidian")).unwrap();
+  fs::create_dir_all(fx.base.join("elsewhere")).unwrap();
+  std::os::unix::fs::symlink(
+    fx.base.join("elsewhere"),
+    fx.root().join("workbench/obsidian"),
+  )
+  .unwrap();
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_propose_core_change",
+      json!({ "target": "values", "change": "変える。", "reason": "理由。" }),
+    )],
+  );
+  assert!(is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(text_of(&replies[0]).contains("AgentMemory の外を指している"));
+  assert!(fx.names_in("elsewhere").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_is_never_created_inside_a_hidden_folder_reached_through_a_symlink() {
+  let fx = Fixture::new();
+  fs::remove_dir_all(fx.root().join("workbench/obsidian")).unwrap();
+  fs::create_dir_all(fx.root().join(".hidden")).unwrap();
+  std::os::unix::fs::symlink(
+    fx.root().join(".hidden"),
+    fx.root().join("workbench/obsidian"),
+  )
+  .unwrap();
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_propose_core_change",
+      json!({ "target": "values", "change": "変える。", "reason": "理由。" }),
+    )],
+  );
+  assert!(is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(fx.names_in("AgentMemory/.hidden").is_empty());
+}
+
+// ---- シンボリックリンク越しの書き込み / Writes through symlinks ----
+
+#[cfg(unix)]
+#[test]
+fn revise_never_writes_through_a_symlink_to_a_protected_memory() {
+  // 読み出しは、ルートの中の Markdown を指すリンクを辿る。書き込みは辿らない。辿ると、層のゲートが
+  // 渡されたパス (home/) だけを見て通し、リンクの先 (core/) を書き換えてしまう。
+  // Reads follow a link to Markdown inside the root; writes must not, or the layer gate would pass the
+  // supplied path (home/) while the write lands on the link's destination (core/).
+  let fx = Fixture::new();
+  let root = fx.root();
+  std::os::unix::fs::symlink(
+    root.join("core/values.md"),
+    root.join("home/values-alias.md"),
+  )
+  .unwrap();
+  let read = talk(&root, &[call(1, json!({ "path": "home/values-alias.md" }))]);
+  assert!(!is_error(&read[0]));
+  let replies = talk(
+    &root,
+    &[call_tool(
+      1,
+      "claudia_memory_revise",
+      json!({ "path": "home/values-alias.md", "version": version_in(text_of(&read[0])), "body": "書き換える。" }),
+    )],
+  );
+  assert!(is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(text_of(&replies[0]).contains("シンボリックリンク"));
+  assert_eq!(fx.read("AgentMemory/core/values.md"), "誠実さ。\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn new_files_are_never_created_through_a_folder_symlink_inside_the_root() {
+  // フォルダのリンクがルートの中の core/ を指している。辿った先はルートの中の、隠しでない場所である。
+  // The folder links point at core/ inside the root: the destination is inside the root and not hidden.
+  let fx = Fixture::new();
+  let root = fx.root();
+  let core_before = fx.names_in("AgentMemory/core");
+  fs::remove_dir_all(root.join("workbench/obsidian")).unwrap();
+  std::os::unix::fs::symlink(root.join("core"), root.join("workbench/obsidian")).unwrap();
+  std::os::unix::fs::symlink(root.join("home"), root.join("alias")).unwrap();
+  let home_before = fx.names_in("AgentMemory/home");
+  let index_before = fx.read("AgentMemory/home/MEMORY.md");
+  let replies = talk(
+    &root,
+    &[
+      call_tool(
+        1,
+        "claudia_memory_propose_core_change",
+        json!({ "target": "values", "change": "変える。", "reason": "理由。" }),
+      ),
+      call_tool(
+        2,
+        "claudia_memory_remember",
+        new_memory_with("branch", "alias"),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+  }
+  assert_eq!(fx.names_in("AgentMemory/core"), core_before);
+  assert_eq!(fx.names_in("AgentMemory/home"), home_before);
+  assert_eq!(fx.read("AgentMemory/home/MEMORY.md"), index_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn revise_keeps_the_permissions_of_the_file() {
+  use std::os::unix::fs::PermissionsExt;
+  let fx = Fixture::new();
+  let file = fx.root().join("home/sudo.md");
+  fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+  let read = talk(&fx.root(), &[call(1, json!({ "path": "home/sudo.md" }))]);
+  let replies = talk(
+    &fx.root(),
+    &[call_tool(
+      1,
+      "claudia_memory_revise",
+      json!({ "path": "home/sudo.md", "version": version_in(text_of(&read[0])), "body": "直した。" }),
+    )],
+  );
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert_eq!(
+    fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+    0o600
+  );
+}
+
+// ---- 同時の書き込み / Concurrent writers ----
+
+#[test]
+fn concurrent_processes_do_not_lose_each_others_inbox_lines() {
+  // 口が 2 つ (標準入出力と HTTP) になると、同じ保存先に書くプロセスが 2 つ以上動く。
+  // With two transports (stdio and HTTP), more than one process writes to the same store.
+  let fx = Fixture::new();
+  let root = fx.root();
+  let writers: Vec<_> = (0..16)
+    .map(|n| {
+      let root = root.clone();
+      std::thread::spawn(move || {
+        let replies = talk(
+          &root,
+          &[call_tool(
+            1,
+            "claudia_memory_remember",
+            new_memory_with("name", &format!("concurrent-{n}")),
+          )],
+        );
+        assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+      })
+    })
+    .collect();
+  for writer in writers {
+    writer.join().unwrap();
+  }
+  let index = fx.read("AgentMemory/home/MEMORY.md");
+  for n in 0..16 {
+    assert!(
+      index.contains(&format!("- [concurrent-{n}](concurrent-{n}.md)")),
+      "inbox line for concurrent-{n} is missing:\n{index}"
+    );
+    assert!(fx.exists(&format!("AgentMemory/home/concurrent-{n}.md")));
+  }
+}
+
+#[test]
+fn concurrent_revisions_of_one_version_let_exactly_one_through() {
+  let fx = Fixture::new();
+  let root = fx.root();
+  let read = talk(&root, &[call(1, json!({ "path": "home/sudo.md" }))]);
+  let version = version_in(text_of(&read[0]));
+  let writers: Vec<_> = (0..12)
+    .map(|n| {
+      let (root, version) = (root.clone(), version.clone());
+      std::thread::spawn(move || {
+        let replies = talk(
+          &root,
+          &[call_tool(
+            1,
+            "claudia_memory_revise",
+            json!({ "path": "home/sudo.md", "version": version, "body": format!("書き手 {n} の本文。") }),
+          )],
+        );
+        !is_error(&replies[0])
+      })
+    })
+    .collect();
+  let succeeded = writers
+    .into_iter()
+    .map(|w| w.join().unwrap())
+    .filter(|ok| *ok)
+    .count();
+  // 同じ版をもとにした書き換えは、1 つだけが通る。残りは、版が違うと言われる。
+  // Of the revisions based on one version, exactly one goes through; the rest are told the version moved.
+  assert_eq!(succeeded, 1);
+}
+
+// ---- 空の値 / Blank values ----
+
+#[test]
+fn blank_values_are_refused_instead_of_being_treated_as_omitted() {
+  let fx = Fixture::new();
+  let read = talk(&fx.root(), &[call(1, json!({ "path": "home/sudo.md" }))]);
+  let before = fx.read("AgentMemory/home/sudo.md");
+  let replies = talk(
+    &fx.root(),
+    &[
+      call_tool(1, "claudia_memory_remember", new_memory_with("status", "")),
+      call_tool(2, "claudia_memory_remember", new_memory_with("branch", " ")),
+      call_tool(
+        3,
+        "claudia_memory_revise",
+        json!({ "path": "home/sudo.md", "version": version_in(text_of(&read[0])), "body": "直した。", "kind": "" }),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+    assert!(text_of(reply).contains("空"), "{}", text_of(reply));
+  }
+  assert!(!fx.exists("AgentMemory/home/cafe-wifi-is-slow.md"));
+  assert_eq!(fx.read("AgentMemory/home/sudo.md"), before);
 }

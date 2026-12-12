@@ -1,4 +1,4 @@
-# claudia-memory: AgentMemory を MCP (stdio) で読ませる関所(Rust)。
+# claudia-memory: AgentMemory を MCP (stdio) で読み書きさせる関所(Rust)。
 # flake.nix の overlay から callPackage され、nix/modules/dev-tools.nix の home.packages で配る。
 # Built via overlay in flake.nix and shipped through home.packages (dev-tools.nix).
 { lib, rustPlatform }:
@@ -17,7 +17,7 @@ rustPlatform.buildRustPackage {
   doCheck = true;
 
   meta = with lib; {
-    description = "AgentMemory を MCP (stdio) で読ませる関所";
+    description = "AgentMemory を MCP (stdio) で読み書きさせる関所";
     homepage = "https://github.com/music-brain88/dotfiles/tree/main/tools/claudia-memory";
     license = licenses.mit;
     mainProgram = "claudia-memory";
