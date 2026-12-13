@@ -1301,6 +1301,23 @@ test_list_all_is_one_table_of_every_address() {
   assert_kv_without_auto_sync
 }
 
+# An address may contain ".<time>-", and a key may contain "." as well
+# 宛先は「.<時刻>-」を含みえ、キーも「.」を含みうる
+test_list_all_splits_names_that_contain_a_time() {
+  new_case
+  raw_set mail-commander-foo.20261213-100000-x 20261124-000015-w-2-00000003 "$(v2 w-2 host-A report '' 'foo の報告')"
+  raw_set mail-commander-foo 20261213-100000-x.20261124-000016-w-3-00000004 "$(v2 w-3 host-A report '' 'キーに点')"
+  run "$beta" list --all --no-sync
+  assert_exit 0
+  assert_no_err
+  assert_out_has $'commander-foo.20261213-100000-x\t【報告】\tw-2\thost-A\t'
+  assert_out_has $'\tfoo の報告'
+  assert_out_has $'commander-foo\t【報告】\tw-3\thost-A\t'
+  assert_out_has $'\tキーに点'
+  assert_out_lacks '値を読めなかった'
+  assert_out_lacks '値の形が合わない'
+}
+
 test_list_all_is_silent_without_mail_and_refuses_other_options() {
   new_case
   run "$beta" list --all
@@ -1378,7 +1395,43 @@ test_session_record_that_is_gone_or_broken_hands_over_everything() {
   run "$beta" list --no-sync --session s3
   assert_exit 0
   assert_out_has '用件=用件 1'
-  assert_err_has '記録できなかった。次も全部を渡す'
+  assert_err_has '記録できなかった。今出した郵便は次も全文で渡す'
+  chmod 700 "$HOME/.local/state/claude_mail"
+}
+
+# A record broken in part is dropped as a whole / 一部だけ壊れた記録も、丸ごと捨てる
+test_session_record_broken_in_part_hands_over_everything() {
+  new_case
+  run "$beta" post report w-1 '用件 1'
+  local key
+  key="$(posted_key "$out")"
+  run "$beta" list --no-sync --session s1
+  printf 'shown %s\nbroken line\n' "$key" >"$(seen_file s1)"
+  run "$beta" list --no-sync --session s1
+  assert_exit 0
+  assert_out_has '用件=用件 1'
+  assert_out_lacks '既に渡した未読'
+}
+
+# When the record cannot be written, new mail is shown in full again, and mail
+# recorded before stays one line.
+# 記録を書けないときは、新しい郵便は次も全文で出し、前に記録できた郵便は 1 行のまま。
+test_session_record_that_cannot_be_written_never_hides_new_mail() {
+  new_case
+  [ "$(id -u)" -ne 0 ] || return 0
+  run "$beta" post report w-1 '古い用件'
+  run "$beta" list --no-sync --session s1
+  chmod 500 "$HOME/.local/state/claude_mail"
+  run "$beta" post report w-1 '新しい用件'
+  local i
+  for i in 1 2; do
+    run "$beta" list --no-sync --session s1
+    assert_exit 0
+    assert_out_has '用件=新しい用件'
+    assert_out_lacks '古い用件'
+    assert_out_has '既に渡した未読が 1 通ある'
+    assert_err_has '今出した郵便は次も全文で渡す(前に記録できた郵便は 1 行のまま)'
+  done
   chmod 700 "$HOME/.local/state/claude_mail"
 }
 

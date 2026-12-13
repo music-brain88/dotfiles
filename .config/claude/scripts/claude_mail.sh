@@ -705,27 +705,46 @@ seen_file=''
 declare -A seen=()
 seen_next=''
 
+# One line that breaks the format, or a read that fails, drops every mark of
+# the file: a record broken in part hands over everything, too.
+# 形の合わない行が 1 行でも在るか、読む途中で失敗したら、そのファイルの印を全部
+# 捨てる。一部だけ壊れた記録でも、全部を渡す。
 load_seen() {
-  local mark key
+  local line mark key ok=1
   seen_file="$seen_dir/seen-$1"
   [ -r "$seen_file" ] || return 0
-  while read -r mark key; do
-    [[ "$key" =~ $key_re ]] || continue
-    case "$mark" in shown | hidden) seen["$key"]="$mark" ;; esac
-  done <"$seen_file" 2>/dev/null || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    mark=''
+    key=''
+    if [[ "$line" =~ ^(shown|hidden)\ (.+)$ ]]; then
+      mark="${BASH_REMATCH[1]}"
+      key="${BASH_REMATCH[2]}"
+    fi
+    if [ -z "$mark" ] || ! [[ "$key" =~ $key_re ]]; then
+      ok=''
+      break
+    fi
+    seen["$key"]="$mark"
+  done <"$seen_file" 2>/dev/null || ok=''
+  [ -n "$ok" ] || seen=()
 }
 
-# Keep only keys that are still in the mailbox, and forget old sessions.
-# 郵便受けに残っているキーだけを残し、古いセッションの記録は消す。
+# Keep only keys that are still in the mailbox, and forget old sessions. When
+# the record cannot be written, the old record stays as it was: mail it already
+# holds stays one line, and mail shown now is shown in full again next time.
+# 郵便受けに残っているキーだけを残し、古いセッションの記録は消す。記録を書けない
+# ときは、前の記録がそのまま残る。前に記録できた郵便は 1 行のままで、今出した郵便は
+# 次も全文で出す。
+readonly seen_warning='セッションに出した郵便を記録できなかった。今出した郵便は次も全文で渡す(前に記録できた郵便は 1 行のまま)'
 save_seen() {
   local tmp
   { mkdir -p "$seen_dir" && tmp="$(mktemp "$seen_dir/.seen.XXXXXX")"; } 2>/dev/null \
-    || { warn 'セッションに出した郵便を記録できなかった。次も全部を渡す'; return 0; }
+    || { warn "$seen_warning"; return 0; }
   if printf '%s' "$seen_next" >"$tmp" 2>/dev/null && mv -f "$tmp" "$seen_file" 2>/dev/null; then
     find "$seen_dir" -maxdepth 1 -type f -name 'seen-*' -mtime "+$seen_days" -delete 2>/dev/null || true
   else
     rm -f "$tmp"
-    warn 'セッションに出した郵便を記録できなかった。次も全部を渡す'
+    warn "$seen_warning"
   fi
 }
 
@@ -840,30 +859,70 @@ age() {
   fi
 }
 
+# split_ns_key <line>: split one "<namespace>.<key>" line of "kv list -a" into
+# split_ns and split_key. Both a namespace and a key may contain ".", even
+# ".<time>-", so every "." that leaves a valid address and a valid key is a
+# candidate. One candidate is taken as it is; among more, the one whose
+# namespace really holds the key is taken.
+# 「kv list -a」の 1 行「<名前空間>.<キー>」を split_ns と split_key に分ける。
+# 名前空間もキーも「.」を含みえ、「.<時刻>-」を含むこともある。そこで、正しい宛先と
+# 正しいキーが残る「.」を全部候補にする。候補が 1 つならそれを使い、2 つ以上なら、
+# 名前空間が実際にそのキーを持つ候補を使う。
+split_ns=''
+split_key=''
+declare -A ns_listing=()
+split_ns_key() {
+  local line="$1" i ns key
+  local -a cand_ns=() cand_key=()
+  split_ns=''
+  split_key=''
+  for ((i = 0; i < ${#line}; i++)); do
+    [ "${line:i:1}" = . ] || continue
+    ns="${line:0:i}"
+    key="${line:i+1}"
+    [[ "${ns#"$ns_prefix"}" =~ $addr_re && "$key" =~ $key_re ]] || continue
+    cand_ns+=("$ns")
+    cand_key+=("$key")
+  done
+  [ "${#cand_ns[@]}" -gt 0 ] || return 1
+  for ((i = 0; i < ${#cand_ns[@]}; i++)); do
+    if [ "${#cand_ns[@]}" -eq 1 ] || ns_holds "${cand_ns[i]}" "${cand_key[i]}"; then
+      split_ns="${cand_ns[i]}"
+      split_key="${cand_key[i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ns_holds <namespace> <key>: whether "kv list -n" of the namespace has the key
+# 名前空間の「kv list -n」がそのキーを持つか
+ns_holds() {
+  if [ -z "${ns_listing[$1]+set}" ]; then
+    kv list -n "$1" || return 1
+    ns_listing["$1"]="$kv_out"
+  fi
+  grep -qxF -- "$2" <<<"${ns_listing[$1]}"
+}
+
 # list --all: one table for people / 人が見る 1 つの表
 list_all() {
-  local sync="$1" line ns key addr pairs='' sorted now rc=0 header=1
+  local sync="$1" line key addr all_out pairs='' sorted now rc=0 header=1
   need_atuin
   if [ -n "$sync" ]; then
     sync_now || stop 3 "$sync_error。郵便受けを確かめていない(--no-sync を付けると、この機械に在る分だけを読む)"
   fi
   kv list -a || rc=$?
   [ "$rc" -eq 0 ] || stop 3 "atuin kv list が$(why "$rc" "$(cat "$err_file")")。郵便受けを確かめていない"
-  # One "<namespace>.<key>" per line. A namespace may contain ".", and a key
-  # starts with its time, so cut at the first "." followed by a time.
-  # 1 行に「<名前空間>.<キー>」が 1 つ。名前空間は「.」を含みうり、キーは時刻で
-  # 始まるので、時刻が続く最初の「.」で切る。
+  all_out="$kv_out"
   while IFS= read -r line; do
     [[ "$line" == "$ns_prefix$addr_prefix"* ]] || continue
-    ns="${line%%.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-*}"
-    key="${line#"$ns".}"
-    addr="${ns#"$ns_prefix"}"
-    if [ "$ns" = "$line" ] || ! [[ "$addr" =~ $addr_re && "$key" =~ $key_re ]]; then
+    if ! split_ns_key "$line"; then
       warn "形の合わないキーがある: $(printable "$line")"
       continue
     fi
-    pairs+="$addr"$'\t'"$key"$'\n'
-  done <<<"$kv_out"
+    pairs+="${split_ns#"$ns_prefix"}"$'\t'"$split_key"$'\n'
+  done <<<"$all_out"
   sorted="$(sort <<<"$pairs")"
   now="$(date +%s)"
   while IFS=$'\t' read -r addr key; do
