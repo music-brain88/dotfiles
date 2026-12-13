@@ -16,6 +16,7 @@
 #   close_gate.sh --check --session <id>   # dry run by the commander / 司令塔が手で試す
 #   close_gate.sh --where [key]            # print the resolved places / 置き場を出す
 #                                          #   key: project | memory_dir | workbench_dir
+#                                          #   project needs no vault / project は vault が無くても出す
 #
 # The gate never deletes or moves work products.
 # 検問は作業物を消さないし、移さない。
@@ -25,7 +26,7 @@
 #   2 some conditions are unmet; only emit_result returns 2 / 条件がそろわない(emit_result だけが返す)
 #   1 the gate itself failed unexpectedly (non-blocking; the hook stays registered)
 #     検問自身が想定外に失敗した(止めない。hook は登録されたまま残る)
-#   3 --where found no vault / --where で vault が見つからない
+#   3 --where found no vault (--where project never does) / --where で vault が見つからない(--where project は除く)
 #
 # The ERR trap does not see a command substitution that fails inside a
 # condition (if, [[ ]], ||), so take such values into a variable first.
@@ -162,7 +163,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --session) session_id="${2:-}"; shift ;;
     --cwd) cwd_arg="${2:-}"; shift ;;
-    -h | --help) sed -n '2,33p' "$0"; finish 0 ;;
+    -h | --help) sed -n '2,34p' "$0"; finish 0 ;;
     *) echo "close_gate.sh: unknown argument: $1" >&2; finish 64 ;;
   esac
   shift
@@ -1232,13 +1233,20 @@ build_reachability() {
 }
 
 # ---------------------------------------------------------------------------
-# Unread bells from other machines (#826) / 別の機械からの未読の呼び鈴(#826)
-# Shown as notes only: a bell never blocks the close, and neither does a failure
-# to look for one. claude_mail.sh asks this script for the places (--where), and
-# --where leaves before this function, so the two never call each other in a loop.
-# 注意として見せるだけにする。呼び鈴も、呼び鈴を確かめられなかったことも、締めを
-# 止めない。claude_mail.sh は置き場をこのスクリプトの --where で求めるが、--where は
-# この関数より前で終わるので、互いを呼び続けることはない。
+# Unread bells from other machines (#826), and unread consults from workers on
+# this machine (#946) / 別の機械からの未読の呼び鈴(#826)と、同じ機械の worker
+# からの未読の【相談】(#946)
+# Shown as notes only: mail never blocks the close, and neither does a failure
+# to look for it. A consult leaves a worker waiting for a reply, so the close
+# shows it; a report is not counted, because its outcome (a PR, a worktree) is
+# checked by the conditions of the close. claude_mail.sh asks this script for
+# the places (--where), and --where leaves before this function, so the two
+# never call each other in a loop.
+# 注意として見せるだけにする。郵便も、郵便を確かめられなかったことも、締めを止めない。
+# 【相談】は worker を返事待ちのまま止めるので、締めで見せる。【報告】は数えない。
+# 【報告】の結果(PR・worktree)は締めの条件が確かめるためである。claude_mail.sh は
+# 置き場をこのスクリプトの --where で求めるが、--where はこの関数より前で終わるので、
+# 互いを呼び続けることはない。
 # ---------------------------------------------------------------------------
 note_unread_mail() {
   local rc=0 line
@@ -1246,7 +1254,7 @@ note_unread_mail() {
     note "呼び鈴を確かめられなかった: ${mail_cmd} が無い"
     return 0
   fi
-  (cd "$work_dir" && run_with_timeout "$mail_timeout" bash "$mail_cmd" list --to "commander-$project") \
+  (cd "$work_dir" && run_with_timeout "$mail_timeout" bash "$mail_cmd" list --to "commander-$project" --kind notice,consult) \
     >"$tmp_dir/mail" 2>"$tmp_dir/mail.err" </dev/null || rc=$?
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] || note "$line"
@@ -1358,6 +1366,14 @@ emit_result() {
 repo_root="$("$git_cmd" -C "$work_dir" rev-parse --show-toplevel 2>/dev/null)" \
   || skip_gate "$work_dir は git リポジトリの中ではない"
 resolve_places
+# The name of the project needs no vault: claude_mail.sh asks it for the address
+# commander-<project> on a machine without one, too (#946).
+# プロジェクトの名前は vault が無くても決まる。claude_mail.sh は、vault の無い機械
+# でも宛先 commander-<project> をここで求める(#946)。
+if [ "$mode" = 'where' ] && [ "$where_key" = 'project' ]; then
+  printf '%s\n' "$project"
+  finish 0
+fi
 [ -d "$vault/AgentMemory" ] || skip_gate "vault($vault/AgentMemory)が無い"
 resolve_own_repo
 
