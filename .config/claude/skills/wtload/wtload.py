@@ -1158,8 +1158,10 @@ def absence_start(ctx, rep):
 GH_FAILED = object()  # PR state could not be checked / PR の状態を確かめられなかった
 
 PR_TURNS = {
-  # The same handling as /wt step 6 (#842, the first comment, 2.5).
-  # 対応は /wt の手順 6 の表とそろえる(#842 の 1 つ目のコメントの 2.5)。
+  # The same handling as "### 2. gh の関所の取り直し" of ~/.claude/agents/secretary.md,
+  # where the gate of /wt step 6 lives now (#842, the first comment, 2.5).
+  # 対応は、/wt の手順 6 の関所の今の置き場である ~/.claude/agents/secretary.md の
+  # 「### 2. gh の関所の取り直し」とそろえる(#842 の 1 つ目のコメントの 2.5)。
   "CLEAN": ("司令塔の番: マージできる(CLEAN)", True),
   "BEHIND": ("司令塔の番: main に追随させる(BEHIND。gh pr update-branch)", True),
   "DIRTY": ("司令塔の番: main と衝突している(DIRTY。worker に差し戻すか、利用者に上げる)", True),
@@ -1193,6 +1195,7 @@ class Unit:
     self.prunable = prunable
     self.rows = []
     self.pushes = []       # [(ts, kind, text)]
+    self.letters = []      # [Letter] left in the mailbox (#947) / 郵便受けに残っている手紙
     self.tests = []        # [(ts, exit, label)]
     self.names = set()     # herdr names and pane ids of its workers / worker の名前と pane
     self.live = []         # [(name, status)] alive in herdr now / いま herdr に居る worker
@@ -1361,15 +1364,134 @@ def read_units(units, history, main_root, since):
       unit.moved = unit.after > 0
 
 
+# ---------------------------------------------------------------------------
+# Letters in the mailbox (#947) / 郵便受けの手紙
+# Workers on a brief of #947 or later post 【相談】 and 【報告】 to the mailbox
+# with "claude_mail.sh post" instead of pushing them to the commander's pane.
+# A letter stays until the commander acks it, so a consult that is still in the
+# mailbox is a consult waiting for a reply. Workers on an older brief still push
+# to the pane, so the history (read_units) is read as well.
+# #947 より後の作業指示で動く worker は、【相談】と【報告】を司令塔の pane に push
+# せず、claude_mail.sh post で郵便受けに入れる。手紙は司令塔が ack するまで残るので、
+# 郵便受けに残っている【相談】は返事を待っている【相談】である。それより前の作業指示で
+# 動く worker はまだ pane に push を送るので、履歴(read_units)も読む。
+# ---------------------------------------------------------------------------
+# One line of "claude_mail.sh list --kind consult,report", as show_mail prints a
+# letter: "<label> <key> 宛先=<address> 差出人=<sender> 時刻=<time> 用件=<subject>
+# | 扱い終えたら: <ack>". A letter of post has no document.
+# claude_mail.sh の show_mail が手紙 1 通を出す 1 行。post の手紙は文書を持たない。
+LETTER_LINE = re.compile(r"^(【相談】|【報告】) (\S+) 宛先=(\S+) 差出人=(\S+) 時刻=(\S+) 用件=(.*)$")
+ACK_HINT = " | 扱い終えたら: "
+
+
+class Letter:
+  def __init__(self, kind, key, sender, ts, subject, ack):
+    self.kind = kind       # "【相談】" or "【報告】"
+    self.key = key
+    self.sender = sender
+    self.ts = ts           # epoch ns, or None when the time cannot be read / 読めなければ None
+    self.subject = subject
+    self.ack = ack         # the ack command, or "" / ack のコマンド。無ければ ""
+
+
+def letter_ns(text):
+  """claude_mail.sh's "2026-12-13T22:59:20+0900" as epoch ns, or None / 手紙の時刻をエポック ns に"""
+  try:
+    return int(dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp() * NS)
+  except ValueError:
+    return None
+
+
+def parse_letter(line):
+  """A Letter from one line of the list, or None / 一覧の 1 行を Letter にする。読めなければ None"""
+  m = LETTER_LINE.match(line.strip())
+  if not m:
+    return None
+  kind, key, _address, sender, when, rest = m.groups()
+  subject, hint, ack = rest.rpartition(ACK_HINT)
+  if not hint:
+    subject, ack = rest, ""
+  return Letter(kind, key, sender, letter_ns(when), subject, ack.strip())
+
+
+def read_letters(ctx, rep):
+  """The consults and reports of workers in the mailbox / 郵便受けの worker の【相談】【報告】
+
+  Read at the main checkout with --no-sync: post puts a letter without a sync,
+  so the letters of workers on this machine are readable at once, and step 2
+  has already run atuin sync. A line that is not a letter is shown as a note,
+  so that a change of the format does not hide a letter.
+  main のチェックアウトで --no-sync を付けて読む。post は同期せずに置くので、同じ
+  機械の worker の手紙はすぐに読め、atuin sync は手順 2 が済ませている。手紙として
+  読めない行は注意に出す。書式が変わったときに、手紙を隠さないためである。
+  """
+  mail = script("WTLOAD_MAIL", os.pardir, os.pardir, "scripts", "claude_mail.sh")
+  code, out, err = run(["bash", mail, "list", "--no-sync", "--kind", "consult,report"],
+                       cwd=ctx.main_root, timeout=MAIL_TIMEOUT)
+  for line in (err or "").splitlines():
+    if line.strip():
+      rep.note("郵便受けの【相談】【報告】を確かめられなかった"
+               f"({ja_part(first_line(line).removeprefix('claude_mail.sh: '))})")
+      break
+  else:
+    if code == 124:
+      rep.note(f"郵便受けの【相談】【報告】を確かめられなかった({MAIL_TIMEOUT} 秒で終わらなかった)")
+    elif code != 0 and not out.strip():
+      rep.note(f"郵便受けの【相談】【報告】を確かめられなかった(exit {code})")
+  letters = []
+  for line in (out or "").splitlines():
+    if not line.strip():
+      continue
+    letter = parse_letter(line)
+    if letter is None:
+      rep.note(f"郵便受けの行を手紙として読めなかった: {clip(line)}")
+    else:
+      letters.append(letter)
+  return letters
+
+
+def bind_letters(units, letters):
+  """Tie letters to the units of their senders; returns the rest / 手紙を差出人の作業単位に結び付ける
+
+  The sender is the name the commander wrote into the brief (/wt W-128): the
+  worker's herdr name, or, for a worker without a name, the branch with "/"
+  turned into "-". The names of a unit come from bind_workers. A letter that
+  no unit claims is returned, to be named at the top of step 4.
+  差出人は、司令塔が作業指示に埋めた名前である(/wt の W-128)。worker の herdr の
+  名前か、名前の無い worker ではブランチ名の「/」を「-」に置き換えたもの。作業単位の
+  名前は bind_workers が集める。どの作業単位にも結び付かない手紙は返し、手順 4 の
+  先頭に名指しで出す。
+  """
+  rest = []
+  for letter in letters:
+    unit = next((u for u in units
+                 if letter.sender in u.names or letter.sender == u.branch.replace("/", "-")), None)
+    if unit is None:
+      rest.append(letter)
+    else:
+      unit.letters.append(letter)
+  return rest
+
+
+def letter_line(letter, stray=False):
+  """One letter as a line; the ack command is never clipped / 手紙 1 通を 1 行に。ack は切らない"""
+  when = hm(letter.ts) if letter.ts is not None else "時刻不明"
+  where = f"差出人 {letter.sender} の作業単位を引けない" if stray else f"郵便受け、差出人 {letter.sender}"
+  hint = f" | 扱い終えたら: {letter.ack}" if letter.ack else ""
+  return f"{letter.kind}{when} {where}: {clip(letter.subject)}{hint}"
+
+
 def judge(unit, since, now):
   """Set rank and turn (2.3 and 2.4) / 並び順とだれの番かを決める(2.3 と 2.4)
 
   0 a waiting ask, 1 a failing verification, 2 an open PR that is the commander's
   turn, 3 moved during the absence, 4 waiting outside, 5 waiting for /wtclean,
-  6 left alone, 7 PR state unknown. A merged or closed PR settles 0 and 1.
+  6 left alone, 7 PR state unknown. A merged or closed PR settles 0 and 1. A
+  waiting ask is the last push in the history or a consult in the mailbox.
   0 返事待ちの【相談】、1 落ちた検証、2 司令塔の番の open の PR、3 留守のあいだに
   動いた、4 外待ち、5 片付け待ち、6 放置、7 PR の状態が未確認。マージ済みか閉じた
-  PR は 0 と 1 を決着済みとする。
+  PR は 0 と 1 を決着済みとする。返事待ちの【相談】は、履歴の最後の push か、郵便受けに
+  残っている【相談】である。
   """
   pr = unit.pr
   is_pr = isinstance(pr, dict)
@@ -1386,7 +1508,7 @@ def judge(unit, since, now):
       if when and when > since:
         unit.pr_event = label
         break
-  if unit.open_ask and not done:
+  if (unit.open_ask or any(l.kind == "【相談】" for l in unit.letters)) and not done:
     unit.rank, unit.turn = 0, "司令塔の番: 返事を待っている【相談】"
   elif failed and not done:
     unit.rank, unit.turn = 1, "司令塔の番: 最後の検証が落ちている"
@@ -1427,10 +1549,14 @@ def folded_outside(unit, now):
 
 
 def is_named(unit, now):
-  """Named units: the commander's turn, moved, or left alone for STALE_DAYS or more"""
+  """Named units: the commander's turn, moved, letters left in the mailbox, or left alone for STALE_DAYS or more
+
+  A letter waits for an ack, so its unit is named even when the PR is settled.
+  手紙は ack を待っているので、PR が決着していても、手紙の在る作業単位は名指しにする。
+  """
   if unit.outside:
     return outside_named(unit, now)
-  if unit.rank <= 3:
+  if unit.rank <= 3 or unit.letters:
     return True
   if unit.rank == 6:
     age = age_days(unit, now)
@@ -1449,6 +1575,8 @@ def block(unit, since, now, after):
   lines = [f"■ {unit.branch}{who} — {unit.turn}{mark}"]
   if unit.open_ask:
     lines.append(f"【相談】{hm(unit.open_ask[0])}  {clip(unit.open_ask[2])}")
+  for letter in unit.letters:
+    lines.append(letter_line(letter))
   for ts, _kind, text in unit.silent_asks[-2:]:
     lines.append(f"【相談】{hm(ts)} 返事が履歴に無いまま worker は先へ進んだ: {clip(text)}")
   if since is not None:
@@ -1583,8 +1711,9 @@ def step_rename(ctx, rep):
       rep.line(f"名前: 付け直していない。{reason}")
     else:
       rep.line(f"名前: 付けられなかった。{reason or f'exit {code}'}")
-      rep.note("worker の push が司令塔に届かない。利用者に、名前を持っている古い pane を閉じるか、"
-               "使う名前を決めてもらう")
+      rep.note("名前が無いと、herdr-ctx が司令塔として context の助言を出さず、別の司令塔や"
+               "決定者からも見分けられない(worker の【相談】【報告】は郵便受けに届く)。利用者に、"
+               "名前を持っている古い pane を閉じるか、使う名前を決めてもらう")
   if not os.environ.get("HERDR_PANE_ID"):
     return
   code, out, err = run(["herdr", "agent", "list"], timeout=10)
@@ -1835,6 +1964,7 @@ def step_units(ctx, rep):
   units = linked_worktrees(ctx.main_root)
   bind_workers(units, ctx.agents, ctx.state)
   read_units(units, ctx.history, ctx.main_root, since)
+  stray = bind_letters(units, read_letters(ctx, rep))
   prs, gh_reason, gh_failed = fetch_prs(ctx.main_root, [u.branch for u in units]) if units else ({}, None, [])
   if gh_reason:
     rep.note(f"gh が失敗したので、PR の状態を確かめられなかった({gh_reason})")
@@ -1868,22 +1998,29 @@ def step_units(ctx, rep):
   # main が進んで DIRTY になった PR や直しを求められた PR は、履歴にも PR の日時にも
   # 出ない)、留守のあいだに動いた、STALE_DAYS 以上の放置(管轄の外の作業単位は、
   # その安全弁)。「出来事なし」の 1 行が、名指しで出るはずの作業単位を隠すことはない。
-  # Units folded as 別のセッションの管轄 do not break the quiet.
-  # 管轄の外として畳む作業単位は、静かな再開の判定に数えない。
+  # Units folded as 別のセッションの管轄 do not break the quiet. A letter that no
+  # unit claims always does: the quiet line never hides a letter.
+  # 管轄の外として畳む作業単位は、静かな再開の判定に数えない。どの作業単位にも
+  # 結び付かない手紙は、必ず静かな再開を破る。「出来事なし」の 1 行は手紙を隠さない。
   counted = [u for u in units if not folded_outside(u, ctx.now)]
   quiet = (ctx.history is not None and since is not None and prs is not None
-           and not ctx.opts["full"]
+           and not ctx.opts["full"] and not stray
            and not any(is_named(u, ctx.now) or u.pr_event or u.pr is GH_FAILED for u in counted))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
     return
-  if not units:
+  if not units and not stray:
     rep.line("作業単位なし")
     return
   if since is None:
     rep.line("## 作業単位(司令塔が手を打つ順。留守のあいだの始まりが分からないので、動いたかどうかは出さない)")
   else:
     rep.line(f"## 作業単位(司令塔が手を打つ順。留守のあいだ = {anchor} より後)")
+  for letter in stray:
+    rep.line(letter_line(letter, stray=True))
+  if not units:
+    rep.line("作業単位なし")
+    return
   for line in render_units(units, since, ctx.now, ctx.opts["full"], after or AFTER_AS_OF):
     rep.line(line)
 
