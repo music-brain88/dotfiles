@@ -1941,9 +1941,17 @@ def step_keys(ctx, rep):
 
 
 def step_mail(ctx, rep):
-  """6. Unread bells; nothing when there is none / 未読の呼び鈴。無ければ何も出さない"""
+  """6. Unread bells; nothing when there is none / 未読の呼び鈴。無ければ何も出さない
+
+  Only bells from commanders on other machines (--kind notice). The consults and
+  reports of workers on this machine belong to step 4 (the work units), so that
+  one consult is not shown twice (#946).
+  別の機械の司令塔からの呼び鈴だけを出す(--kind notice)。同じ機械の worker の
+  【相談】【報告】は手順 4(作業単位)が受け持つ。同じ【相談】を 2 回出さないため
+  である(#946)。
+  """
   mail = script("WTLOAD_MAIL", os.pardir, os.pardir, "scripts", "claude_mail.sh")
-  code, out, err = run(["bash", mail, "list"], cwd=ctx.top or ctx.cwd, timeout=MAIL_TIMEOUT)
+  code, out, err = run(["bash", mail, "list", "--kind", "notice"], cwd=ctx.top or ctx.cwd, timeout=MAIL_TIMEOUT)
   for line in (err or "").splitlines():
     if line.strip():
       rep.note(f"呼び鈴を確かめられなかった({ja_part(first_line(line).removeprefix('claude_mail.sh: '))})")

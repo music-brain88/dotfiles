@@ -1316,6 +1316,34 @@ test_skip_without_vault() {
   assert_out_has 'が無い'
   run_gate '' --where --cwd "$repo"
   assert_exit 3
+  run_gate '' --where memory_dir --cwd "$repo"
+  assert_exit 3
+}
+
+# claude_mail.sh asks for the address on a machine without a vault (#946): the
+# project still comes from the main repository, even in a linked worktree.
+# claude_mail.sh は vault の無い機械でも宛先を求める(#946)。linked worktree の中でも、
+# project は元のリポジトリの名前になる。
+test_where_project_without_vault() {
+  new_case
+  local wt
+  wt="$(add_worktree feat/x)"
+  rm -rf "$vault/AgentMemory"
+  run_gate '' --where project --cwd "$repo"
+  assert_exit 0
+  [ "$out" = 'proj' ] || flunk "project: $out"
+  run_gate '' --where project --cwd "$wt"
+  assert_exit 0
+  [ "$out" = 'proj' ] || flunk "project from a linked worktree: $out"
+  rm -rf "$vault"
+  run_gate '' --where project --cwd "$repo"
+  assert_exit 0
+  [ "$out" = 'proj' ] || flunk "project without the vault directory itself: $out"
+  run_gate '' --where workbench_dir --cwd "$repo"
+  assert_exit 3
+  mkdir -p "$case_dir/plain"
+  run_gate '' --where project --cwd "$case_dir/plain"
+  assert_exit 3
 }
 
 test_skip_outside_git_repository() {
@@ -1344,7 +1372,7 @@ test_mail_is_noted_and_does_not_block() {
   assert_out_has '検問を通過した'
   assert_out_has "$bell_1"
   assert_out_has "$bell_2"
-  [ "$(cat "$case_dir/mail_log")" = "$repo list --to commander-proj" ] \
+  [ "$(cat "$case_dir/mail_log")" = "$repo list --to commander-proj --kind notice,consult" ] \
     || flunk "claude_mail.sh was called with: $(cat "$case_dir/mail_log")"
   [ "$(jq -r '.result' "$wb/_gate_log.jsonl")" = 'pass' ] || flunk 'the log must say pass'
   [ "$(jq -r '.notes | length' "$wb/_gate_log.jsonl")" -eq 2 ] || flunk 'one note per bell'

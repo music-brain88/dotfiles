@@ -378,7 +378,9 @@ class QuietTest(Base):
     self.assertIn("atuin sync", calls)
     self.assertIn("gpg_cache_check", calls)
     self.assertTrue(any(c.startswith("ssh -T -o BatchMode=yes") and c.endswith("git@github.com") for c in calls))
-    self.assertIn("claude_mail list", calls)
+    # Only bells: the letters of workers belong to step 4 (#946)
+    # 呼び鈴だけを読む。worker の手紙は手順 4 が受け持つ(#946)
+    self.assertIn("claude_mail list --kind notice", calls)
 
 
 # ---------------------------------------------------------------------------
