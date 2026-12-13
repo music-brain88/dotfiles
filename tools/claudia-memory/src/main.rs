@@ -1,5 +1,6 @@
 //! claudia-memory の標準入出力の口。1 行に 1 つの JSON-RPC メッセージを読み、返事を 1 行で書く。
 //! 今日の日付 (記憶の modified に付ける) は、ここで端末の時計とタイムゾーンから決めて、mcp に渡す。
+//! ツールの呼び出しの記録は、標準エラーに 1 回 1 行で出す。
 //! The stdio transport of claudia-memory: one JSON-RPC message per line in, one reply per line out.
 
 use std::env;
@@ -73,9 +74,22 @@ fn main() -> ExitCode {
   // 記憶の modified は、利用者の暮らす日付で付ける。UTC で付けると、朝の書き込みが前の日の日付になる。
   // `modified` carries the date the user lives in; stamping UTC would date morning writes a day early.
   let today = || chrono::Local::now().format("%Y-%m-%d").to_string();
+  // 呼び出しの記録は、標準エラーに出す。標準出力は MCP の返事だけを運ぶ。保存は、このサーバーを起動した側
+  // (MCP クライアントや systemd) が行う。
+  // The call log goes to stderr; stdout carries MCP replies only. Whoever launched the server (the MCP client,
+  // systemd) is the one to keep it.
+  // 記録を書けなくても、処理は止めない。eprintln! は、書き込みに失敗すると (受け手が閉じた、出し先が一杯になった)
+  // プロセスごと止まる。記憶を書いた後、返事を返す前に止まることになるので、失敗を捨てる書き方にする。
+  // A failed log write must not stop the server. eprintln! panics when the write fails (the reader is gone,
+  // the destination is full), which would kill the process after a memory was written and before the reply
+  // went out; so the failure is dropped instead.
+  let log = |line: &str| {
+    let _ = writeln!(io::stderr(), "claudia-memory: call {line}");
+  };
   let ctx = mcp::Context {
     store: &store,
     today: &today,
+    log: &log,
   };
 
   let stdin = io::stdin();

@@ -94,6 +94,21 @@ impl fmt::Display for WriteError {
   }
 }
 
+impl WriteError {
+  /// 拒否した理由の種類。呼び出しの記録に出す、決まった短い語である。
+  /// The kind of refusal: a fixed short word for the call log.
+  pub fn kind(&self) -> &'static str {
+    match self {
+      WriteError::Layer(_) => "layer",
+      WriteError::Schema(_) => "schema",
+      WriteError::Stale { .. } => "stale",
+      WriteError::Index(_) => "index",
+      WriteError::Input(_) => "input",
+      WriteError::Store(_) => "store",
+    }
+  }
+}
+
 impl From<StoreError> for WriteError {
   fn from(e: StoreError) -> WriteError {
     WriteError::Store(e)
@@ -212,6 +227,17 @@ fn first_component(path: &RelPath) -> &str {
 
 fn file_name(path: &RelPath) -> &str {
   path.as_str().rsplit('/').next().unwrap_or("")
+}
+
+/// 記憶を足す先のパス。`branch` と `name` が、どちらも決まった形のときだけ返す。
+/// 呼び出しの記録が、拒否した書き込みの対象を出すのに使う。検査を通った値だけでパスを作る。
+/// The path a new memory would take, returned only when both `branch` and `name` are well-formed.
+/// The call log uses it to name the target of a refused write; the path is built from checked values only.
+pub fn target_of(branch: &str, name: &str) -> Option<RelPath> {
+  if !is_slug(branch, true) || check_name(name).is_err() {
+    return None;
+  }
+  RelPath::parse(&format!("{branch}/{name}.md")).ok()
 }
 
 /// 受信箱の節に 1 行足した索引を返す。受信箱の見出しが無ければ None。

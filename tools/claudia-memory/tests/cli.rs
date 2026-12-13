@@ -85,6 +85,12 @@ impl Drop for Fixture {
 /// メッセージを順に送り、返ってきた行を JSON として集める。
 /// Sends the messages in order and collects the reply lines as JSON.
 fn talk(root: &Path, messages: &[Value]) -> Vec<Value> {
+  talk_with_log(root, messages).0
+}
+
+/// `talk` と同じことをして、標準エラーに出た呼び出しの記録の行も返す。
+/// Like `talk`, and also returns the call-log lines written to stderr.
+fn talk_with_log(root: &Path, messages: &[Value]) -> (Vec<Value>, Vec<String>) {
   let mut child = Command::new(env!("CARGO_BIN_EXE_claudia-memory"))
     .arg("--root")
     .arg(root)
@@ -100,16 +106,14 @@ fn talk(root: &Path, messages: &[Value]) -> Vec<Value> {
     }
   }
   let output = child.wait_with_output().unwrap();
-  assert!(
-    output.status.success(),
-    "stderr: {}",
-    String::from_utf8_lossy(&output.stderr)
-  );
-  String::from_utf8(output.stdout)
+  let stderr = String::from_utf8(output.stderr).unwrap();
+  assert!(output.status.success(), "stderr: {stderr}");
+  let replies = String::from_utf8(output.stdout)
     .unwrap()
     .lines()
     .map(|l| serde_json::from_str(l).unwrap())
-    .collect()
+    .collect();
+  (replies, stderr.lines().map(str::to_string).collect())
 }
 
 fn call(id: u64, arguments: Value) -> Value {
@@ -886,4 +890,219 @@ fn blank_values_are_refused_instead_of_being_treated_as_omitted() {
   }
   assert!(!fx.exists("AgentMemory/home/cafe-wifi-is-slow.md"));
   assert_eq!(fx.read("AgentMemory/home/sudo.md"), before);
+}
+
+// ---- 呼び出しの記録 / The call log ----
+
+#[test]
+fn every_tool_call_writes_one_log_line_to_stderr_and_other_messages_write_none() {
+  let fx = Fixture::new();
+  let read = talk(&fx.root(), &[call(1, json!({ "path": "home/sudo.md" }))]);
+  let version = version_in(text_of(&read[0]));
+  let (replies, log) = talk_with_log(
+    &fx.root(),
+    &[
+      json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } }),
+      json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+      json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+      call(2, json!({})),
+      call(3, json!({ "path": "home/sudo.md" })),
+      call(4, json!({ "path": "home/no-such-memory.md" })),
+      call_tool(5, "claudia_memory_remember", new_memory()),
+      call_tool(
+        6,
+        "claudia_memory_remember",
+        new_memory_with("branch", "core"),
+      ),
+      call_tool(
+        7,
+        "claudia_memory_remember",
+        new_memory_with("kind", "note"),
+      ),
+      call_tool(8, "claudia_memory_remember", json!({ "name": "no-body" })),
+      call_tool(
+        9,
+        "claudia_memory_revise",
+        json!({ "path": "home/sudo.md", "version": "sha256:0000", "body": "古い版をもとにした書き換え。" }),
+      ),
+      call_tool(
+        10,
+        "claudia_memory_revise",
+        json!({ "path": "home/sudo.md", "version": version, "status": "stale" }),
+      ),
+      call_tool(
+        11,
+        "claudia_memory_propose_core_change",
+        json!({ "target": "values", "change": "誠実さの説明を足す。", "reason": "外出先で気づいた。" }),
+      ),
+      call_tool(12, "no_such_tool", json!({})),
+    ],
+  );
+  assert_eq!(replies.len(), 13);
+  let proposal = fx
+    .names_in("AgentMemory/workbench/obsidian")
+    .into_iter()
+    .find(|n| n.ends_with("-core-proposal-values.md"))
+    .unwrap();
+  // initialize・通知・tools/list は記録を出さない。記録は、tools/call の 1 回につき 1 行である。
+  // initialize, notifications and tools/list write nothing: one line per tools/call, and only those.
+  assert_eq!(
+    log,
+    vec![
+      "claudia-memory: call tool=claudia_memory_recall result=ok".to_string(),
+      "claudia-memory: call tool=claudia_memory_recall result=ok path=home/sudo.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_recall result=refused reason=read path=home/no-such-memory.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=ok path=home/cafe-wifi-is-slow.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=layer path=core/cafe-wifi-is-slow.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=schema path=home/cafe-wifi-is-slow.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=input".to_string(),
+      "claudia-memory: call tool=claudia_memory_revise result=refused reason=stale path=home/sudo.md".to_string(),
+      "claudia-memory: call tool=claudia_memory_revise result=ok path=home/sudo.md".to_string(),
+      format!("claudia-memory: call tool=claudia_memory_propose_core_change result=ok path=workbench/obsidian/{proposal}"),
+      "claudia-memory: call tool=unknown result=refused reason=unknown-tool".to_string(),
+    ]
+  );
+}
+
+#[test]
+fn the_call_log_never_carries_memory_content() {
+  let fx = Fixture::new();
+  let (replies, log) = talk_with_log(
+    &fx.root(),
+    &[
+      call(1, json!({ "path": "home/sudo.md" })),
+      call_tool(2, "claudia_memory_remember", new_memory()),
+      call_tool(
+        3,
+        "claudia_memory_propose_core_change",
+        json!({ "target": "values", "change": "誠実さの説明を足す。", "reason": "外出先で気づいた。" }),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(!is_error(reply), "{}", text_of(reply));
+  }
+  let log = log.join("\n");
+  // 読んだ記憶の本文、足した記憶の本文と description、起案の中身は、どれも記録に出ない。
+  // Neither a recalled body, nor a new memory's body and description, nor a proposal's text shows up.
+  for secret in [
+    "別ターミナル",
+    "駅前のカフェ",
+    "テザリング",
+    "誠実さの説明",
+    "外出先で気づいた",
+  ] {
+    assert!(!log.contains(secret), "the log leaks {secret:?}:\n{log}");
+  }
+}
+
+#[test]
+fn caller_supplied_values_cannot_add_lines_to_the_call_log() {
+  let fx = Fixture::new();
+  // パスの途中の改行と、ツール名の中の改行。どちらも、偽の記録の行を作ろうとしている。
+  // A line break inside the path and inside the tool name: both try to forge a log line.
+  let forged = "claudia-memory: call tool=claudia_memory_remember result=ok path=core/values.md";
+  let (_, log) = talk_with_log(
+    &fx.root(),
+    &[
+      call(1, json!({ "path": format!("home/x\n{forged}\n.md") })),
+      call_tool(2, &format!("x\n{forged}"), json!({})),
+    ],
+  );
+  assert_eq!(log.len(), 2, "{log:?}");
+  assert!(log[0].starts_with(
+    "claudia-memory: call tool=claudia_memory_recall result=refused reason=read path=home/x?"
+  ));
+  assert_eq!(
+    log[1],
+    "claudia-memory: call tool=unknown result=refused reason=unknown-tool"
+  );
+}
+
+#[test]
+fn a_closed_stderr_does_not_stop_the_server_or_swallow_the_reply() {
+  // 記録の受け手が先に閉じている。記録を書けなくても、記憶は書かれ、返事は返り、サーバーは正常に終わる。
+  // The reader of the log is gone. Failing to log must not stop the write, the reply, or a clean exit.
+  let fx = Fixture::new();
+  let mut child = Command::new(env!("CARGO_BIN_EXE_claudia-memory"))
+    .arg("--root")
+    .arg(fx.root())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  drop(child.stderr.take());
+  {
+    let stdin = child.stdin.as_mut().unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      call_tool(1, "claudia_memory_remember", new_memory())
+    )
+    .unwrap();
+    writeln!(
+      stdin,
+      "{}",
+      call(2, json!({ "path": "home/cafe-wifi-is-slow.md" }))
+    )
+    .unwrap();
+  }
+  let output = child.wait_with_output().unwrap();
+  assert!(output.status.success(), "exit status: {:?}", output.status);
+  let replies: Vec<Value> = String::from_utf8(output.stdout)
+    .unwrap()
+    .lines()
+    .map(|l| serde_json::from_str(l).unwrap())
+    .collect();
+  assert_eq!(replies.len(), 2);
+  assert!(!is_error(&replies[0]), "{}", text_of(&replies[0]));
+  assert!(!is_error(&replies[1]), "{}", text_of(&replies[1]));
+  assert!(fx.exists("AgentMemory/home/cafe-wifi-is-slow.md"));
+}
+
+#[test]
+fn a_refused_remember_logs_the_memory_it_was_aimed_at() {
+  let fx = Fixture::new();
+  let (replies, log) = talk_with_log(
+    &fx.root(),
+    &[
+      // 同じ名前の記憶が既にある。 / A memory of that name already exists.
+      call_tool(
+        1,
+        "claudia_memory_remember",
+        new_memory_with("name", "sudo"),
+      ),
+      // 受信箱の無い枝。 / A branch without an inbox.
+      call_tool(
+        2,
+        "claudia_memory_remember",
+        new_memory_with("branch", "sessions"),
+      ),
+      // 層のゲートが拒否する枝。 / A branch the layer gate refuses.
+      call_tool(
+        3,
+        "claudia_memory_remember",
+        new_memory_with("branch", "core"),
+      ),
+      // name の形が決まりに合わない。パスにできないので、出さない。 / A malformed name yields no path.
+      call_tool(
+        4,
+        "claudia_memory_remember",
+        new_memory_with("name", "../escape"),
+      ),
+    ],
+  );
+  for reply in &replies {
+    assert!(is_error(reply), "{}", text_of(reply));
+  }
+  assert_eq!(
+    log,
+    vec![
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=input path=home/sudo.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=index path=sessions/cafe-wifi-is-slow.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=layer path=core/cafe-wifi-is-slow.md",
+      "claudia-memory: call tool=claudia_memory_remember result=refused reason=schema",
+    ]
+  );
 }
