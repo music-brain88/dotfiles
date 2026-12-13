@@ -1,6 +1,6 @@
 # /wt の決まりの全文(縮める前)
 
-このファイルは、`/wt` の本体(`SKILL.md`)の決まりを縮める前の全文で、決まりごとの理由・実測・事故の経緯の記録である。本体の決まりの末尾の `[W-nnn]` は、このファイルの行頭の同じ番号に対応し、決まりの正は本体である(W-069・W-076・W-118 は、縮めるときに本体の側で、移した先の置き場に合わせて中身を直した)。ただし、W-069・W-070 は `references/thresholds.md` に、W-071〜W-077 は `references/parallel_edit.md` に、W-113〜W-116 は `templates/verdict.md` に、W-117〜W-120 は `references/self_update.md` に、本体の文のまま移した。これらの番号は本体の発火の決まりに残り、決まりの正は移した先の文である。番号の無い「指示書と申し送りを file:line で書く」の本文は、`templates/worker-brief.md` の前書きに移した(#931)。司令塔は、決まりの理由を確かめたいとき、決まりを変えるとき、本体の決まりだけでは場面に当てはめられないときに、同じ番号の行を読む。本文の中の「下記」「上記」「手順4」などは縮める前の本体の中の位置を指し、「Troubleshooting「…」」は `~/.claude/skills/wt/references/troubleshooting.md` の同じ見出しを指す。
+このファイルは、`/wt` の本体(`SKILL.md`)の決まりを縮める前の全文で、決まりごとの理由・実測・事故の経緯の記録である。本体の決まりの末尾の `[W-nnn]` は、このファイルの行頭の同じ番号に対応し、決まりの正は本体である(W-069・W-076・W-118 は、縮めるときに本体の側で、移した先の置き場に合わせて中身を直した)。ただし、W-069・W-070 は `references/thresholds.md` に、W-071〜W-077 は `references/parallel_edit.md` に、W-113〜W-116 は `templates/verdict.md` に、W-117〜W-120 は `references/self_update.md` に、本体の文のまま移した。これらの番号は本体の発火の決まりに残り、決まりの正は移した先の文である。廃止した番号(W-020・W-081)は、番号を詰めずに行を残し、代わりの決まりの番号を書いた(#947)。番号の無い「指示書と申し送りを file:line で書く」の本文は、`templates/worker-brief.md` の前書きに移した(#931)。司令塔は、決まりの理由を確かめたいとき、決まりを変えるとき、本体の決まりだけでは場面に当てはめられないときに、同じ番号の行を読む。本文の中の「下記」「上記」「手順4」などは縮める前の本体の中の位置を指し、「Troubleshooting「…」」は `~/.claude/skills/wt/references/troubleshooting.md` の同じ見出しを指す。
 
 ## Steps
 
@@ -62,7 +62,7 @@ bash ~/.claude/skills/wt/commander_rename.sh
 - [W-017] **MUST**: 司令塔は、`/wt` を始めるたびにスクリプトを呼ぶ。スクリプトは、自分の pane が既に `commander-<repo名>` か `commander-<repo名>-` で始まる名前を持っていれば、付け直さずにその名前を出す。前のセッションの worker が、その名前あてに push を送ってくることがあるためである。同じセッションで `/wtload` と `/wt` の両方が呼んでも、名前は変わらない
 - [W-018] **MUST**: 自分の pane がまだ名前を持っていなければ、スクリプトは `commander-<repo名>`、`commander-<repo名>-2`、`-3`…の順に `herdr agent rename "$HERDR_PANE_ID" <名前>` を試し、`agent_name_taken` で断られなかった最初の名前を採る。rename は herdr デーモン再起動・セッション終了を跨いで pane に名前が残るため、過去セッションの pane が同名を保持していることがある(実例3件: #427)。`agent_name_taken` 以外の失敗では、スクリプトは次の候補を試さずに終了コード 1 で止まる
 - [W-019] **MAY**: 同一リポジトリで複数司令塔が同時稼働している場合、どの司令塔か人間が識別しやすいように、タスク由来の意味サフィックスを `--suffix <語>` で付けてよい(例: `--suffix dpp` で `commander-dotfiles-dpp`。取られていれば `commander-dotfiles-dpp-2`…)。要件はユニークであることのみ
-- [W-020] **MUST**: サフィックス付き名を採用した場合、以降そのセッションで使う「作業指示プロンプト」内の司令塔宛先(手順4テンプレートの `commander-<repo名>` 箇所すべて。【相談】【報告】の push 2箇所と、「## 相談」の無応答フォールバックの `herdr agent get` の計3箇所)を、スクリプトが出した名前に統一する
+- [W-020] 廃止(#947)。代わりの決まりは W-128。worker の【相談】【報告】は郵便受けに入り、宛先は `claude_mail.sh` が worker の居るリポジトリから求めるので、作業指示に司令塔の名前を埋めない(廃止の前の決まり: サフィックス付き名を採用した場合、作業指示の司令塔宛先 3 箇所を、スクリプトが出した名前に統一する)
 - [W-021] **MUST**: 終了コード 1 のときは、名前を持っている古い pane を閉じるかを利用者に相談する。終了コード 2 で herdr の外と出たときは、herdr の pane の中で呼び直す
 - [W-022] **MUST NOT**: 名前を付けるのは司令塔自身(`$HERDR_PANE_ID`)の pane だけである。スクリプトも自分の pane だけを rename する。作業者や他ペインの名前を司令塔側から書き換えない
 
@@ -297,11 +297,12 @@ worker は自動の要約の窓 400k(`--autocompact 400k`)で動き、司令塔�
 - [W-078] **SHOULD**: 背景と完了条件を具体的に書く(書くほど作業品質が安定する)
 - [W-079] **MUST**: テンプレートの `## 制約` の context の閾値(300,000 トークン)と、自動の要約の後の指示書の読み直しの 2 行を削らない。閾値は、worker の窓 400k から決めた既定値である(上記「worker の自動の要約の窓と context の閾値」参照)。司令塔が作業の段に合わせて値を下げるときは、その行に理由を 1 行足す
 - [W-080] **MUST**: 司令塔は、上記「指示書と申し送りを file:line で書く」の決まりに沿って指示書を書く(対象は、読む場所・直す場所・前提と期待の根拠の 3 つ)。読む量の上限の数字だけを書いて済ませない
-- [W-081] **MUST**: テンプレート中の `commander-<repo名>`(【相談】【報告】の push 2箇所と、「## 相談」の無応答フォールバックの `herdr agent get` の計3箇所)はプレースホルダ。司令塔が手順3で実際に名乗った名前(サフィックス付きの場合はそれを含む)に置き換えてから作業者に渡す
+- [W-081] 廃止(#947)。代わりの決まりは W-128(廃止の前の決まり: テンプレートの `commander-<repo名>` 3 箇所を、司令塔が手順3で名乗った名前に置き換えてから作業者に渡す)
+- [W-128] **MUST**: 司令塔は、テンプレートの差出人 `<sender>`(【相談】と【報告】の `claude_mail.sh post` の 2 箇所)に worker の herdr の名前(手順4のユニーク名)を埋めてから作業者に渡す。名前が付かなかった worker では、ブランチ名の `/` を `-` に置き換えた名前を埋める。`claude_mail.sh` は、英数字で始まり英数字と `.`・`_`・`-` だけでできた 100 バイトまでの差出人を受け、`/` を拒否するためである。宛先は作業指示に埋めない。`claude_mail.sh` が worker の居るリポジトリ(linked worktree でも元のリポジトリ)から `commander-<project>` を求めるためで、herdr の司令塔の名前は切り詰めとサフィックスが付くので、宛先に使うと郵便受けの名前と合わない(#913 の決定 6・7)。差出人が司令塔の持つ worker の名前と合うので、司令塔は W-129 で自分の worker の手紙を見分けられる
 
 ### 5. 対話プロトコル(委任後の監視と対話)
 
-エージェント起動後、司令塔(このセッション)と作業者エージェントの間のやり取りは、以下の4本柱からなる対話プロトコルとして運用する(設計の背景は #332、上り=内容の push 設計は #341 参照)。(4) 供養 は `/wtclean` 側で扱う。
+エージェント起動後、司令塔(このセッション)と作業者エージェントの間のやり取りは、以下の4本柱からなる対話プロトコルとして運用する(設計の背景は #332、上り=内容の push 設計は #341、push から郵便受けへの切り替えは #913・#947 参照)。(4) 供養 は `/wtclean` 側で扱う。
 
 #### (1) 下り=指示
 
@@ -315,8 +316,8 @@ herdr agent prompt <agent-name> "<追加指示のテキスト>"
 - [W-082] **MUST**: `<agent-name>` は手順4でエージェントに付けたユニーク名をそのまま使う。pane-id の引き直しは不要
 - [W-083] **MUST**: 実行前に対象の agent 名を必ず確認する(宛先を誤ると、無関係なエージェントに指示が届いてしまう。`agent prompt` はテキストを引数としてそのまま送るだけで、確認や取り消しは挟まらない)
 - [W-084] **MUST**: 送信前に `herdr agent read` で対象 pane の状態を確認する。AskUserQuestion 等のメニューが表示中は `agent prompt` を使わない(chat 入力欄への送信になるため、ハイライトされている選択肢を誤確定させる罠がある。`send-text` + Enter でこの誤確定による実害が実際に出ており(詳細: Troubleshooting「AskUserQuestion メニュー表示中の誤確定事故」参照)、`agent prompt` も同じくメニュー表示中の pane に送信する以上、予防的に避ける)。メニューの選択肢確定自体は従来どおり `herdr pane send-keys <pane-id> Enter` で行う(pane-id は `herdr agent get <agent-name>` で都度引く。詳細: Troubleshooting「pane-id は非永続」参照)。ダイアログを `send-keys` で操作した直後は、数秒置いて再 read する。閉じた直後は表示が遅れてダイアログが残って見えることがあるため、ダイアログが消えたことを確かめてから次のキーや `agent prompt` を送る(詳細: Troubleshooting「新規 worker に出る「Teach auto mode about your environment?」ダイアログで blocked になる」参照)
-- [W-085] **MUST**: 送信前の `herdr agent read` では、メニュー表示の有無に加えて**入力欄の pending テキストの有無**も確認する。`agent prompt` は入力欄の pending テキストを新テキストで置換するため、ユーザー由来と思われるテキスト(【相談】【報告】プレフィックスが付いていない未送信テキスト)が残っている場合は置換で消さず、ユーザーに確認するか、送達(手動 Enter)を待ってから送る(詳細: Troubleshooting「agent prompt がユーザー由来の pending テキストを置換で消しうる」参照)。ただし Claude Code は直前の assistant 出力から次のプロンプト候補(placeholder)を生成して入力欄に薄字で表示し、`herdr agent read` や `herdr pane read` のテキスト出力では placeholder とユーザーが手で打った未送信テキスト(実入力)を区別できない。pending テキストを見つけたら、次の Constraint の基準で placeholder か実入力かを判別してから扱いを決める
-- [W-086] **MUST**: pending テキストが placeholder か実入力かは次の基準で判別する。placeholder の特徴は、(a) worker のターン終了直後に出現し、内容が worker の最終出力の続きとして自然である(例: 最終報告で PR を作った直後の「CI 終わったら報告して」「PRのマージをお願い」)、(b) 【相談】【報告】プレフィックスが無い、(c) 時間を置いて `herdr pane read <pane-id> --source visible` を取り直すと内容が変わるか消える、の 3 点である。実入力の特徴は、ターンをまたいでも同じ文言が残ること、ユーザーが在席していることの 2 点である。placeholder と判別できたテキストは置換してよく、そのまま `agent prompt` を送る。ユーザーへの確認は判別に迷う場合に限る。ユーザーが不在で判別できない場合は placeholder とみなして送ってよいが、送る前に置換で消える文言を司令塔のログ(会話内の出力)にそのまま書き残し、実入力だった場合にユーザーが復元できるようにする
+- [W-085] **MUST**: 送信前の `herdr agent read` では、メニュー表示の有無に加えて**入力欄の pending テキストの有無**も確認する。`agent prompt` は入力欄の pending テキストを消さず、その後ろに新テキストを連結して送信する(2026-12-12 に herdr 0.9.5 と Claude Code 2.1.346 で確かめた。#913。herdr 0.7.5 では置き換えると記録されていた)。ユーザー由来と思われるテキスト(【相談】【報告】プレフィックスが付いていない未送信テキスト)が残っている場合は、ユーザーの書きかけの文が指示と 1 通になって worker に届くので、そのまま送らず、ユーザーに確認するか、送達(手動 Enter)を待ってから送る(詳細: Troubleshooting「agent prompt が入力欄の未送信のテキストに連結して送信する(herdr 0.9.5)」と「agent prompt がユーザー由来の pending テキストを置換で消しうる」参照)。ただし Claude Code は直前の assistant 出力から次のプロンプト候補(placeholder)を生成して入力欄に薄字で表示し、`herdr agent read` や `herdr pane read` のテキスト出力では placeholder とユーザーが手で打った未送信テキスト(実入力)を区別できない。pending テキストを見つけたら、次の Constraint の基準で placeholder か実入力かを判別してから扱いを決める
+- [W-086] **MUST**: pending テキストが placeholder か実入力かは次の基準で判別する。placeholder の特徴は、(a) worker のターン終了直後に出現し、内容が worker の最終出力の続きとして自然である(例: 最終報告で PR を作った直後の「CI 終わったら報告して」「PRのマージをお願い」)、(b) 【相談】【報告】プレフィックスが無い、(c) 時間を置いて `herdr pane read <pane-id> --source visible` を取り直すと内容が変わるか消える、の 3 点である。実入力の特徴は、ターンをまたいでも同じ文言が残ること、ユーザーが在席していることの 2 点である。placeholder と判別できたテキストがあるときは、そのまま `agent prompt` を送ってよい。ユーザーへの確認は判別に迷う場合に限る。ユーザーが不在で判別できない場合は placeholder とみなして送ってよいが、送る前に、連結されうる文言を司令塔のログ(会話内の出力)にそのまま書き残し、実入力だった場合に、指示に混ざった文言をユーザーが見分けられるようにする
 - [W-087] **SHOULD**: placeholder と実入力の判別は、まず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で ANSI 属性を見て機械的に行う(pane-id は `herdr agent get <agent-name>` で引く)。Claude Code は placeholder を dim(SGR 2)で描画し、herdr の ANSI 出力はそれを `\e[2m` のまま返すため、`❯` の後ろに続く SGR 0 のリセット(`^[[0m`)を読み飛ばし、その次が `^[[2m` で始まる薄字だけなら placeholder であり(実測では `❯ ^[[0m^[[2m<文言>` の形)、SGR の付かない文字が続けば実入力である(Claude Code 2.1.289 + herdr 0.9.1 で実測。詳細: Troubleshooting「agent prompt がユーザー由来の pending テキストを置換で消しうる」参照)。ターン終了後のプロンプト候補のほか、起動直後の例文(`Try "..."`)や、キューに入ったメッセージの案内(`Press up to edit queued messages`)も同じ dim の placeholder である。ANSI 属性で判別できた場合は、上記 (c) の時間を置いた取り直しを省いてよい。Claude Code や herdr の版上げで描画が変わり、ANSI 出力に `\e[2m` が見当たらなくなった場合は、上記 (a)〜(c) の基準に戻る
 - [W-088] **MUST**: `agent prompt` 送信後は `herdr agent get <agent-name>` で `working` へ遷移したことを確認する。コマンドは `agent_prompted` を正常に返すが、それだけでは submit の成否を判定できない(詳細: Troubleshooting「send-keys Enter が chat 入力を submit できないことがある」参照)。遷移せずテキストが入力欄に残っている場合は、`herdr agent read` で pane の状態(メニュー非表示であること。上記 Constraint 参照)を確認したうえで `herdr pane send-keys <pane-id> Enter` で submit する(pane-id は `herdr agent get <agent-name>` で引く)
 - [W-089] **MUST**: レビュー差し戻し等、委任後に追加の作業ラウンドを送る前に、司令塔は `herdr-ctx list` の出力から対象の worker の行を `name` で選び、context のトークン数の `ctx_tokens` が 300000 未満であることを確かめる。境界の 300000 は、`herdr-ctx self` が worker に引き継ぎの助言を出す条件(300,000 トークン以上)と同じ側に置いている(300,000 トークンの根拠と、`pct` で判定しない理由は手順4「worker の自動の要約の窓と context の閾値」参照)。コマンドは `herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` で、出力は `{"ctx_tokens":128338,"pct":32,"stale":false,"session_match":true,"note":null}` の形の 1 行になる。行を `name` で選ぶのは、herdr が同じ名前の agent を `agent_name_taken` で拒むので名前で 1 行に決まり、非永続の `pane_id` と違って `herdr agent get` で引き直さずに済むからである(`herdr-ctx list` の鍵と値が欠けるときの出力は `tools/herdr-ctx/README.md` の「### list」参照)。300,000 トークン以上の場合は追加ラウンドを送らず、(a) 司令塔が直接対応する、(b) 新 worker へ引き継ぐ(引き継ぎブリーフ = 元ブリーフ + ここまでの成果物参照(PR URL / コミット)+ 残作業のみ。引き継ぎ指示・HANDOFF.md・後任ブリーフの具体手順は手順8「引き継ぎモード」参照)、のいずれかを選ぶ。ユーザーより先に司令塔が検知すべきシグナルであり、使用率が閾値に達したことを検知したら対応方針とあわせてユーザーに報告する(詳細: Troubleshooting「レビュー差し戻しラウンドによる worker context の逼迫」参照)
@@ -370,14 +371,15 @@ herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドデ
 
 作業者からの報告内容そのもの(進捗・完了・気づき)を受け取るチャネル。主チャネルはあくまで手順5(2)の `herdr agent wait` で、作業者が `idle`/`blocked` に遷移したのを検知してから `herdr agent read "$AGENT_NAME" --source recent --lines 50` で会話内容を読みに行くプル型。
 
-作業者は完了時、上記のプル型に加えて司令塔へ1行の push 報告も送る(作業指示プロンプトの「## 報告」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。push はこのプロトコルの主チャネルではなく、agent wait が発火する前に司令塔の手が空いていた場合などに拾える即時性のための副次的な冗長化と位置づける。
+作業者は完了時、上記のプル型に加えて司令塔の郵便受けに 1 行の【報告】も入れる(`bash ~/.claude/scripts/claude_mail.sh post report <sender> "<用件>"`。作業指示プロンプトの「## 報告」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。郵便受けはこのプロトコルの主チャネルではなく、司令塔が報告を見落とさないための副次的な冗長化と位置づける。#947 より前は、作業者が `herdr agent prompt` で司令塔の pane の入力欄に push を送っていた。push は決定者が打っている途中の文に連結して届き、決定者の決定と取り違えられたので、郵便受けに替えた(#913)。切り替えの前の作業指示で動いている作業者は、まだ push を送ってくることがある。
 
-作業者はこれとは別に、完了を待たず判断に迷った時点で【相談】push を送ることがある(作業指示プロンプトの「## 相談」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。【報告】が完了時の事後報告なのに対し、【相談】は判断時点でのエスカレーションで、送信後に作業者が `idle` 化する点が異なる。判別と応答の手順は上記(2)「相談 idle の判別」を参照。
+作業者はこれとは別に、完了を待たず判断に迷った時点で郵便受けに【相談】を入れることがある(`post consult`。作業指示プロンプトの「## 相談」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。【報告】が完了時の事後報告なのに対し、【相談】は判断時点でのエスカレーションで、置いた後に作業者がターンを終えて `idle` 化する点が異なる。作業者が自分の推奨案で進めるのは、【相談】を置けなかった(`post` の終了コードが 0 以外の)ときだけである(#913 の決定 8)。判別と応答の手順は上記(2)「相談 idle の判別」を参照。
 
 **Constraints:**
-- [W-106] **MUST**: `idle`/`blocked` の検知は push の有無に関わらず `herdr agent wait`(手順5(2))で行う。push は agent wait を代替しない
-- [W-107] **MUST**: 報告フォーマットは `【報告】<branch>: <一行サマリ>（<PR URL>）`。詳細は会話内報告(プル型で回収する側)に書き、push は要約1行のみ
-- [W-108] **MUST NOT**: push の失敗(`commander-<repo名>` が見つからない等)を理由に作業者の完了報告そのものを止めない。push はベストエフォートで、失敗時は会話内報告のみに縮退する
+- [W-106] **MUST**: `idle`/`blocked` の検知は `herdr agent wait`(手順5(2))で行う。郵便受けの手紙は agent wait を代替しない。wait が返って `herdr agent read` で worker の会話を読むときに、司令塔は郵便受けも `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` で読む。`post` は同期せずに置くので、同じ機械の worker の手紙は `--no-sync` で atuin の同期を省いても読める。決定者が何かを送ったときは UserPromptSubmit の hook が、セッションを始めたときは SessionStart の hook と /wtload が、未読の手紙を司令塔に渡す(#913 の「移した後の流れ」)
+- [W-107] **MUST**: 【相談】【報告】の正は worker の会話内の報告(プル型で回収する側)で、郵便受けの手紙は用件 1 行の要約である(用件の形は `<branch>: <一行サマリ>（<PR URL>）` などで、種別は `list` の行の頭の【相談】【報告】が示す)。司令塔は、手紙を扱い終えたら(【相談】に回答したら、【報告】の PR を受け取ったら)、`list` の行の末尾に出る `bash ~/.claude/scripts/claude_mail.sh ack <宛先> <キー>` で消す。消さない手紙は、次のセッションの SessionStart の hook と /wtload が出し続け、【相談】は /wtclose の検問も注意として出す
+- [W-108] **MUST NOT**: 郵便受けに【報告】が無いことを理由に、作業者の完了報告そのものを止めない(待たない)。`post` はベストエフォートで、作業者は終了コードが 0 以外なら会話内報告のみに縮退する
+- [W-129] **MUST**: 同じプロジェクトに司令塔が 2 つ在るとき、2 つの司令塔は同じ郵便受け `commander-<project>` を読む(宛先は herdr の名前でなくプロジェクトで決まる)。司令塔は、差出人が自分の起こした worker の名前(W-128 で作業指示に埋めた名前)の手紙だけを扱い、ほかの差出人の手紙は ack しない。ほかの司令塔の worker の手紙を消すと、その司令塔が読む前に手紙が無くなるためである
 
 ### 6. PR のマージ世話
 
@@ -397,7 +399,7 @@ Copilot などのレビュー指摘を作業者に差し戻すとき、司令塔
 
 **Constraints:**
 - [W-113] **MUST**: 未解決の review thread を作業者へ差し戻すときは、司令塔が各 thread を読んで判定(直す・一部直す・直さない)を決め、判定表を作業記憶に `<YYYYMMDD>-verdict-<branch-slug>.md`(frontmatter の `kind: verdict`。ファイル名と frontmatter の規約は手順4「作業物の置き場」に従う)として書く。表の列は、場所・thread id・判定・やること(足すテストを含む)にする。thread id は `reviewThreads(first:100){nodes{id isResolved line}}` の GraphQL で引ける。判定表に載せると作業者が引き直さずに済む
-- [W-114] **MUST**: 判定表の「手順」に、返信と resolve のコマンド(`gh api graphql` の `addPullRequestReviewThreadReply` と `resolveReviewThread`)、新しいコミットを積む(amend しない)こと、PR 本文の更新、CI 待ち(テンプレートの `## 制約` の CI 待ちの行と同じく、`ci_wait.sh` を run_in_background で呼び、最後の 1 行と終了コードで成否を読む形)と【報告】の push を書く
+- [W-114] **MUST**: 判定表の「手順」に、返信と resolve のコマンド(`gh api graphql` の `addPullRequestReviewThreadReply` と `resolveReviewThread`)、新しいコミットを積む(amend しない)こと、PR 本文の更新、CI 待ち(テンプレートの `## 制約` の CI 待ちの行と同じく、`ci_wait.sh` を run_in_background で呼び、最後の 1 行と終了コードで成否を読む形)と、郵便受けへの【報告】(`bash ~/.claude/scripts/claude_mail.sh post report <sender> "<用件>"`。`<sender>` は作業指示と同じ差出人。#947)を書く
 - [W-115] **MUST**: 差し戻しは手順5(1) の手順で送る(context 300,000 トークンの確認を含む)。起動プロンプトは「<判定表の絶対パス> をあなた自身が読み(サブエージェントに委任しない)、PR #<番号> のレビュー対応として忠実に実行してください。」の 1 行にする
 - [W-116] **SHOULD**: 「直さない」判定は、thread に理由を返信して resolve させる。仕様の読み違いによる指摘は、コードではなく docstring や docs の明文化で応える
 
