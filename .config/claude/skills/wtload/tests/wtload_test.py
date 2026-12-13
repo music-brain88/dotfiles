@@ -143,9 +143,29 @@ case "${FAKE_GPG:-ok}" in
 esac
 """
 
+# FAKE_MAIL_OUT holds bells and letters, one a line. Like claude_mail.sh, list
+# prints only the lines of the kinds given with --kind: a line that starts with
+# 【相談】 is a consult, 【報告】 a report, and any other line a bell (notice).
+# FAKE_MAIL_OUT は呼び鈴と手紙を 1 行ずつ持つ。claude_mail.sh と同じく、list は
+# --kind の種別の行だけを出す。【相談】で始まる行は consult、【報告】で始まる行は
+# report、ほかの行は呼び鈴(notice)である。
 FAKE_MAIL = """#!/usr/bin/env bash
 echo "claude_mail $*" >>"$FAKE_LOG"
-[ -z "${FAKE_MAIL_OUT:-}" ] || printf '%s\\n' "$FAKE_MAIL_OUT"
+kinds=notice,consult,report
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --kind ] && [ "$#" -ge 2 ]; then kinds="$2"; shift; fi
+  shift
+done
+if [ -n "${FAKE_MAIL_OUT:-}" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      【相談】*) kind=consult ;;
+      【報告】*) kind=report ;;
+      *) kind=notice ;;
+    esac
+    [[ ",$kinds," != *",$kind,"* ]] || printf '%s\\n' "$line"
+  done <<<"$FAKE_MAIL_OUT"
+fi
 [ -z "${FAKE_MAIL_ERR:-}" ] || printf '%s\\n' "$FAKE_MAIL_ERR" >&2
 exit 0
 """
@@ -465,6 +485,152 @@ class OrderTest(Base):
     self.assertIn("■ feat/done — 留守のあいだに動いた", out)
     self.assertIn("返事が履歴に無いまま worker は先へ進んだ: feat/done: A か B か", out)
     self.assertIn("【報告】as_of より後", out)
+
+
+# ---------------------------------------------------------------------------
+# Letters in the mailbox (#947) / 郵便受けの手紙
+# ---------------------------------------------------------------------------
+def letter(kind, key, sender, subject, at=AS_OF + HOUR):
+  """One line as claude_mail.sh list prints a letter / claude_mail.sh list が出す手紙の 1 行"""
+  when = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(at))
+  ack = f"bash ~/.claude/scripts/claude_mail.sh ack commander-proj {key}"
+  return f"{kind} {key} 宛先=commander-proj 差出人={sender} 時刻={when} 用件={subject} | 扱い終えたら: {ack}"
+
+
+ASK_KEY = "20261118-010000-claude-ask-0001"
+ACK = "| 扱い終えたら: bash ~/.claude/scripts/claude_mail.sh ack commander-proj "
+
+
+class MailboxTest(Base):
+  def _ask_unit(self):
+    fx = self.fx
+    wt = fx.worktree("ask")
+    fx.agent("claude-ask", "w2:p2", wt)
+    return wt
+
+  def test_consult_in_the_mailbox_waits_in_its_unit_only(self):
+    """Step 4 shows a consult left in the mailbox; step 6 shows only the bells"""
+    self._ask_unit()
+    self.fx.state()
+    bell = "呼び鈴 20261118-000000-commander-other-1 宛先=commander-proj 差出人=commander-other 用件=見て"
+    consult = letter("【相談】", ASK_KEY, "claude-ask", "feat/ask: A か B か。推奨は A")
+    out = self.run_ok(FAKE_MAIL_OUT=f"{bell}\n{consult}")
+    self.assertEqual(self.blocks(out), ["feat/ask"])
+    self.assertIn("■ feat/ask(worker claude-ask: idle) — 司令塔の番: 返事を待っている【相談】", out)
+    self.assertIn("【相談】11-18 02:06 郵便受け、差出人 claude-ask: feat/ask: A か B か。推奨は A "
+                  + ACK + ASK_KEY, out)
+    # The same consult is not shown twice / 同じ【相談】を 2 回出さない
+    self.assertEqual(out.count("A か B か。推奨は A"), 1)
+    self.assertLess(out.index("A か B か。推奨は A"), out.index("## 連絡"))
+    self.assertIn(f"- {bell}", out)
+    self.assertNotIn("見て", out.split("## 連絡")[0])
+    calls = self.fx.calls()
+    self.assertIn("claude_mail list --no-sync --kind consult,report", calls)
+    self.assertIn("claude_mail list --kind notice", calls)
+
+  def test_history_push_and_mailbox_consult_both_wait(self):
+    """A worker on an older brief pushes, a worker on a newer one posts: both are waiting asks"""
+    fx = self.fx
+    old = fx.worktree("old")
+    fx.row(AS_OF - DAY, 'herdr agent prompt "commander-proj" "【相談】feat/old: 古い形の相談" || true', old)
+    self._ask_unit()
+    fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", ASK_KEY, "claude-ask", "feat/ask: 新しい形の相談"))
+    self.assertEqual(sorted(self.blocks(out)), ["feat/ask", "feat/old"])
+    self.assertEqual(out.count("— 司令塔の番: 返事を待っている【相談】"), 2)
+    self.assertIn("古い形の相談", out)
+    self.assertIn("郵便受け、差出人 claude-ask: feat/ask: 新しい形の相談", out)
+
+  def test_sender_bound_through_the_state_file(self):
+    """A worker that herdr no longer lists is found by the state file's 稼働中の worker"""
+    wt = self.fx.worktree("ask")
+    self.fx.state(workers=f"- claude-ask(pane w2:p2、worktree {wt}、待っているもの: 相談)")
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", ASK_KEY, "claude-ask", "feat/ask: どうする"))
+    self.assertIn("■ feat/ask(worker claude-ask: herdr に居ない) — 司令塔の番: 返事を待っている【相談】", out)
+
+  def test_sender_of_a_worker_without_a_name_is_the_branch(self):
+    """W-128: a worker without a herdr name signs with the branch, "/" turned into "-" """
+    self.fx.worktree("ask")
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", "20261118-010000-feat-ask-0001", "feat-ask", "feat/ask: どうする"))
+    self.assertIn("■ feat/ask — 司令塔の番: 返事を待っている【相談】", out)
+    self.assertIn("郵便受け、差出人 feat-ask: feat/ask: どうする", out)
+
+  def test_letter_without_a_unit_is_named_at_the_top(self):
+    """A letter no unit claims breaks the quiet and is named before the units"""
+    fx = self.fx
+    quiet = fx.worktree("quiet")
+    fx.row(AS_OF - DAY, "git status", quiet)
+    fx.state()
+    self.assertIn("留守のあいだの出来事なし", self.run_ok())
+    stray = letter("【相談】", "20261118-010000-claude-gone-0001", "claude-gone", "feat/gone: A か B か")
+    out = self.run_ok(FAKE_MAIL_OUT=stray)
+    self.assertNotIn("留守のあいだの出来事なし", out)
+    lines = out.splitlines()
+    head = next(i for i, l in enumerate(lines) if l.startswith("## 作業単位"))
+    self.assertTrue(lines[head + 1].startswith("【相談】11-18 02:06 差出人 claude-gone の作業単位を引けない: "
+                                               "feat/gone: A か B か " + ACK), lines[head + 1])
+
+  def test_letter_without_any_unit(self):
+    self.fx.state()
+    stray = letter("【報告】", "20261118-010000-claude-gone-0001", "claude-gone", "feat/gone: 済")
+    out = self.run_ok(FAKE_MAIL_OUT=stray)
+    self.assertIn("差出人 claude-gone の作業単位を引けない: feat/gone: 済", out)
+    self.assertIn("作業単位なし", out)
+    self.assertLess(out.index("作業単位を引けない"), out.index("作業単位なし"))
+
+  def _branch_worktree(self, branch, name):
+    path = os.path.join(self.fx.home, ".herdr", "worktrees", "proj", name)
+    self.fx.git("-C", self.fx.main, "worktree", "add", "-q", "-b", branch, path)
+    return path
+
+  def test_worker_name_wins_over_a_branch_of_the_same_spelling(self):
+    """The worker name is matched first, whatever the order of the units (review of #953)"""
+    self._branch_worktree("claude/ask", "a-claude-ask")  # sorts before "ask" / 「ask」より前に並ぶ
+    self._ask_unit()
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", ASK_KEY, "claude-ask", "feat/ask: どうする"))
+    self.assertIn("■ feat/ask(worker claude-ask: idle) — 司令塔の番: 返事を待っている【相談】", out)
+    self.assertEqual(out.count("返事を待っている【相談】"), 1)
+    self.assertEqual(out.count("郵便受け、差出人 claude-ask: feat/ask: どうする"), 1)
+    self.assertNotIn("作業単位を引けない", out)
+
+  def test_two_branches_of_the_same_sender_bind_nothing(self):
+    """feat/a-b and feat/a/b both give feat-a-b: the letter is named at the top instead"""
+    self._branch_worktree("feat/a-b", "a-b")
+    self._branch_worktree("feat/a/b", "a-slash-b")
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", "20261118-010000-feat-a-b-0001", "feat-a-b", "feat/a-b: どうする"))
+    self.assertIn("【相談】11-18 02:06 差出人 feat-a-b の作業単位を引けない: feat/a-b: どうする " + ACK, out)
+    self.assertNotIn("返事を待っている【相談】", out)
+
+  def test_report_in_the_mailbox_names_its_unit_without_the_ask_rank(self):
+    """A report waits for an ack: its unit is named, but it is not a waiting ask"""
+    fx = self.fx
+    wt = self._ask_unit()
+    fx.row(AS_OF - DAY, "git status", wt)
+    fx.pr(4, "feat/ask", state="MERGED", merged=AS_OF - HOUR)
+    fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【報告】", ASK_KEY, "claude-ask", "feat/ask: PR を出した"))
+    self.assertIn("■ feat/ask(worker claude-ask: idle) — 片付けを待っている(/wtclean)", out)
+    self.assertIn("【報告】11-18 02:06 郵便受け、差出人 claude-ask: feat/ask: PR を出した " + ACK + ASK_KEY, out)
+    self.assertNotIn("返事を待っている", out)
+
+  def test_unreadable_line_and_failure_are_notes(self):
+    self._ask_unit()
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT="【相談】 形の違う行")
+    self.assertIn("注意: 郵便受けの行を手紙として読めなかった: 【相談】 形の違う行", out)
+    out = self.run_ok(FAKE_MAIL_ERR="claude_mail.sh: atuin kv list failed / 一覧を読めなかった")
+    self.assertIn("注意: 郵便受けの【相談】【報告】を確かめられなかった(一覧を読めなかった)", out)
+
+  def test_parse_letter(self):
+    line = letter("【相談】", ASK_KEY, "claude-ask", "a | b")
+    got = wtload.parse_letter(line)
+    self.assertEqual((got.kind, got.key, got.sender, got.subject), ("【相談】", ASK_KEY, "claude-ask", "a | b"))
+    self.assertEqual(got.ack, f"bash ~/.claude/scripts/claude_mail.sh ack commander-proj {ASK_KEY}")
+    self.assertEqual(got.ts, (AS_OF + HOUR) * wtload.NS)
+    self.assertIsNone(wtload.parse_letter("呼び鈴 x 宛先=commander-proj 差出人=y 用件=z"))
 
 
 class QuietConditionTest(Base):

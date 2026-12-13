@@ -41,7 +41,6 @@ stdout と終了コードの意味はスクリプトの先頭のコメントに�
 - MUST: 名前の元 `commander-<repo名>` の直し方・19 文字での切り詰め・`--suffix` の制限(終了コード 64)はスクリプトが持ち、司令塔は名前を組み立てず出力(元は `--base`)を使う[W-012][W-013][W-014][W-015][W-016]
 - MUST: `/wt` のたびに worktree を作る前にスクリプトを呼ぶ。スクリプトは自分の pane が既に持つ `commander-<repo名>` か `commander-<repo名>-` で始まる名前を出し、無ければ `-2`・`-3`…と試して `agent_name_taken` でない最初の名前を採る(ほかの失敗は終了コード 1)[W-017][W-018]
 - MAY: 同じリポジトリで司令塔が複数動くときは `--suffix <語>` を付けてよい[W-019]
-- MUST: サフィックス付きの名前なら、作業指示の宛先 3 箇所もその名前にする[W-020]
 - MUST: 終了コード 1 なら古い pane を閉じるかを利用者に相談し、2 で herdr の外なら herdr の pane で呼び直す[W-021]
 - MUST NOT: 自分の pane 以外(作業者など)の名前を書き換えない[W-022]
 ```bash
@@ -165,7 +164,7 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - SHOULD: 背景と完了条件を具体的に書く[W-078]
 - MUST: `## 制約` の context の閾値(300,000 トークン)と要約の後の読み直しの 2 行を削らない。値を下げるときはその行に理由を 1 行足す[W-079]
 - MUST: 指示書は `templates/worker-brief.md` の前書きの file:line の決まりに沿って書き、読む量の上限の数字だけで済ませない[W-080]
-- MUST: テンプレートの `commander-<repo名>`(3 箇所)は手順3で名乗った名前に置き換える[W-081]
+- MUST: テンプレートの差出人 `<sender>`(2 箇所)には worker の herdr の名前を、名前が無ければブランチ名の `/` を `-` にした名前を埋める[W-128]
 
 ### 5. 対話プロトコル(委任後の監視と対話)
 
@@ -173,8 +172,8 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 追加の指示と【相談】への回答は `herdr agent prompt <agent-name> "<追加指示のテキスト>"` で送る。
 - MUST: 宛先は手順4のユニーク名で、実行前に確かめる[W-082][W-083]
 - MUST: 送信前に `herdr agent read` で見る。メニュー表示中は `agent prompt` を使わない。blocked は代理承認せず、即検知して人間に知らせる。選択肢を確定するときは `herdr pane send-keys <pane-id> Enter`(pane-id は都度 `herdr agent get` で引く)を使い、ダイアログの操作後は数秒置いて消えたのを確かめてから次を送る[W-084]
-- MUST: 入力欄の【相談】【報告】の無い未送信テキストは、placeholder か実入力かを判別するまで置換しない[W-085]
-- MUST: placeholder((a) ターン終了直後の最終出力の続き、(b)【相談】【報告】が無い、(c) 取り直すと変わる)は置換してよく、実入力(ターンをまたいで残る・ユーザー在席)はユーザーに確かめるか送達を待つ。判別に迷えばユーザーに確かめ、不在なら消える文言を会話に残して送る[W-086]
+- MUST: `agent prompt` は未送信テキストの後ろに連結して送るので、【相談】【報告】の無い未送信テキストは placeholder か実入力かを判別するまで送らない[W-085]
+- MUST: placeholder((a) ターン終了直後の最終出力の続き、(b)【相談】【報告】が無い、(c) 取り直すと変わる)なら送ってよく、実入力(ターンをまたいで残る・ユーザー在席)はユーザーに確かめるか送達を待つ。判別に迷えばユーザーに確かめ、不在なら連結されうる文言を会話に残して送る[W-086]
 - SHOULD: 判別はまず `herdr pane read <pane-id> --source visible --format ansi | grep -a '❯' | tail -1 | cat -v` で、`❯` の後が `^[[0m^[[2m` の薄字だけなら placeholder とし、`^[[2m` が見当たらなければ (a)〜(c) に戻る[W-087]
 - MUST: 送信後は `herdr agent get` で `working` を確かめ、`working` にならずテキストが残れば、メニューが無いのを確かめて `herdr pane send-keys <pane-id> Enter` で submit する[W-088]
 - MUST: 追加の作業ラウンドの前に、`herdr-ctx list | jq -c 'select(.name == "<agent-name>") | {ctx_tokens, pct, stale, session_match, note}'` の `ctx_tokens` が 300000 未満かを確かめ、以上なら送らず (a) 直接対応か (b) 引き継ぎ(手順8)を選んで報告する[W-089]
@@ -208,9 +207,10 @@ herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドデ
 - MUST: (3) は `working` を `herdr agent get` で確かめてから、(1) は手順5(1)で回答して `working` を確かめてから wait を仕掛け直し、(4) は確かめずに W-101 の連結 wait を張る[W-103][W-105][W-104]
 
 #### (3) 上り=内容
-- MUST: `idle`/`blocked` の検知は push の有無に関わらず `herdr agent wait` で行う[W-106]
-- MUST: 報告の形は `【報告】<branch>: <一行サマリ>（<PR URL>）` で、push は要約 1 行にする[W-107]
-- MUST NOT: push の失敗で完了報告を止めない(会話内報告に縮退する)[W-108]
+- MUST: `idle`/`blocked` の検知は `herdr agent wait` で行い、`herdr agent read` で会話を読むときに郵便受けも `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` で読む[W-106]
+- MUST: 【相談】【報告】の正は会話で、手紙は要約 1 行である。扱い終えた手紙は行の末尾の `ack` で消す[W-107]
+- MUST NOT: 郵便受けに【報告】が無いことで完了報告を止めない(worker は置けなければ会話内報告に縮退する)[W-108]
+- MUST: 同じプロジェクトに司令塔が 2 つ在るときは、差出人が自分の起こした worker の手紙だけを扱い、ほかは ack しない[W-129]
 
 ### 6. PR のマージ世話
 PR 作成の報告を受けたらマージ可否を判断する(関所とマージの正は `~/.claude/agents/secretary.md` の定型 2・3 と「罠」)。

@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 # Name the /wt commander's own herdr pane / /wt の司令塔が自分の herdr の pane に名前を付ける
 #
-# Workers send their pushes (【報告】 and 【相談】) to the commander by its herdr
-# agent name, so the commander names its own pane before anything else. Both
-# step 3 of /wt and step 1 of /wtload call this script, so that the naming rule
-# has one place to change (#842).
-# worker は、司令塔の herdr の agent 名を宛先にして push(【報告】と【相談】)を
-# 送る。そのため司令塔は、ほかの手順より先に自分の pane に名前を付ける。/wt の
+# The commander names its own pane before anything else. herdr-ctx gives its
+# context advice and notices to agents whose name starts with "commander-",
+# /wtload and /wtclean find another commander of the same project by the name,
+# and the decision maker tells the commander's pane apart by it. Workers no
+# longer push 【報告】 and 【相談】 to this name: they post them with
+# claude_mail.sh to the mailbox commander-<project>, whose address comes from
+# the repository, not from this name (#947). Workers started with an older
+# brief may still push to this name. Both step 3 of /wt and step 1 of /wtload
+# call this script, so that the naming rule has one place to change (#842).
+# 司令塔は、ほかの手順より先に自分の pane に名前を付ける。herdr-ctx は、名前が
+# 「commander-」で始まるエージェントに context の助言と通知を出す。/wtload と
+# /wtclean は、同じプロジェクトの別の司令塔を名前で見つける。決定者は、名前で
+# 司令塔の pane を見分ける。worker は【報告】と【相談】をこの名前あてに push
+# せず、claude_mail.sh で郵便受け commander-<project> に入れる。郵便受けの宛先は
+# リポジトリから決まり、この名前からは決まらない(#947)。切り替えの前の作業指示で
+# 動いている worker は、まだこの名前あてに push を送ってくることがある。/wt の
 # 手順 3 と /wtload の手順 1 がどちらもこのスクリプトを呼ぶので、名前の規則を
 # 直す場所は 1 か所になる(#842)。
 #
@@ -30,10 +40,12 @@
 #      長いときは 14 文字で切り、「-」と、元の basename のチェックサムの 16 進
 #      4 桁を付ける。頭が同じ長い名前の 2 つが、同じ base にならないためである。
 #   1. When the own pane already has base, or a name that starts with "base-",
-#      keep it and rename nothing. Workers of the previous session may still
-#      push to that name.
+#      keep it and rename nothing. The decision maker already knows the pane
+#      by that name, and workers of the previous session started with an
+#      older brief may still push to it.
 #      自分の pane が既に base か「base-」で始まる名前を持っていれば、付け直さず
-#      にその名前を使う。前のセッションの worker が、その名前あてに push を送って
+#      にその名前を使う。決定者はその名前で pane を見分けており、前のセッションの
+#      切り替えの前の作業指示で動いている worker が、その名前あてに push を送って
 #      くることがあるため。
 #      The same holds for the name before rule b: commander-<repo> with the
 #      uncut <repo> of 20 to 22 characters was a name herdr accepted before
