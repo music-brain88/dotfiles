@@ -147,6 +147,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/scripts/claude_mail.sh hook 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

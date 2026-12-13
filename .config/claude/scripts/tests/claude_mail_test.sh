@@ -33,7 +33,9 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 unset WTCLOSE_VAULT WTCLOSE_PROJECT WTCLOSE_GIT WTCLOSE_NOW
-unset CLAUDE_MAIL_SYNC_TIMEOUT CLAUDE_MAIL_KV_TIMEOUT CLAUDE_MAIL_TOTAL_TIMEOUT
+unset CLAUDE_MAIL_SYNC_TIMEOUT CLAUDE_MAIL_KV_TIMEOUT CLAUDE_MAIL_TOTAL_TIMEOUT CLAUDE_MAIL_MACHINE
+# What a session has seen goes under $HOME/.local/state / セッションに出したものは $HOME/.local/state に置く
+unset XDG_STATE_HOME
 
 mkdir -p "$HOME/.claude/scripts" "$HOME/.claude/skills/wtclose" "$root/bin"
 cp "$config_dir/scripts/claude_mail.sh" "$HOME/.claude/scripts/claude_mail.sh"
@@ -52,14 +54,19 @@ vault="$HOME/Documents/Obsidian"
 # FAKE_SYNC   : ok | fail | hang | quiet (exit 0 without "Sync complete!")
 # FAKE_KV_FAIL: the kv subcommand that fails / 失敗させる kv のサブコマンド
 # FAKE_KV_HANG: the kv subcommand that hangs / 止まらせる kv のサブコマンド
-# Every call appends its arguments to $FAKE_LOCAL/calls.
-# 呼ばれるたびに、引数を $FAKE_LOCAL/calls に足す。
+# Every call appends its arguments to $FAKE_LOCAL/calls, and every kv call
+# appends "<ATUIN_AUTO_SYNC> <arguments>" to $FAKE_LOCAL/kv_env.
+# 呼ばれるたびに、引数を $FAKE_LOCAL/calls に足す。kv の呼び出しは、
+# 「<ATUIN_AUTO_SYNC> <引数>」も $FAKE_LOCAL/kv_env に足す。
+# "kv list -a" prints "<namespace>.<key>" per line, as atuin 18.24.8 does.
+# 「kv list -a」は、atuin 18.24.8 と同じく 1 行に「<名前空間>.<キー>」を出す。
 # ---------------------------------------------------------------------------
 cat >"$root/bin/atuin" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p "$FAKE_LOCAL/state" "$FAKE_LOCAL/pending" "$FAKE_REMOTE"
 printf '%s\n' "$*" >>"$FAKE_LOCAL/calls"
+[ "$1" != kv ] || printf '%s %s\n' "${ATUIN_AUTO_SYNC-unset}" "$*" >>"$FAKE_LOCAL/kv_env"
 apply() { # apply <op file>
   local op ns key
   { IFS= read -r op; IFS= read -r ns; IFS= read -r key; } <"$1"
@@ -90,10 +97,12 @@ shift 2
 [ "${FAKE_KV_HANG:-}" != "$sub" ] || exec sleep 60
 ns=default
 key=''
+all=''
 pos=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -n) ns="$2"; shift ;;
+    -a) [ "$sub" = list ] || exit 2; all=1 ;;
     -k) [ "$sub" = set ] || exit 2; key="$2"; shift ;;
     *) pos+=("$1") ;;
   esac
@@ -112,11 +121,35 @@ case "$sub" in
     printf 'delete\n%s\n%s\n' "$ns" "${pos[0]}" >"$op"
     apply "$op"
     ;;
-  list) [ ! -d "$FAKE_LOCAL/state/$ns" ] || ls "$FAKE_LOCAL/state/$ns" ;;
+  list)
+    if [ -n "$all" ]; then
+      for d in "$FAKE_LOCAL/state"/*/; do
+        [ -d "$d" ] || continue
+        for f in "$d"*; do [ ! -f "$f" ] || printf '%s.%s\n' "$(basename "$d")" "$(basename "$f")"; done
+      done
+    else
+      [ ! -d "$FAKE_LOCAL/state/$ns" ] || ls "$FAKE_LOCAL/state/$ns"
+    fi
+    ;;
   *) exit 64 ;;
 esac
 EOF
 chmod +x "$root/bin/atuin"
+
+# ---------------------------------------------------------------------------
+# Fake herdr / 偽の herdr
+# The real herdr is never called, so no notification reaches the user's screen.
+# Every call appends its arguments to $FAKE_LOCAL/herdr; FAKE_HERDR_FAIL=1 fails.
+# 実物の herdr は呼ばないので、利用者の画面に通知は出ない。呼ばれるたびに引数を
+# $FAKE_LOCAL/herdr に足す。FAKE_HERDR_FAIL=1 で失敗する。
+# ---------------------------------------------------------------------------
+cat >"$root/bin/herdr" <<'EOF'
+#!/usr/bin/env bash
+mkdir -p "$FAKE_LOCAL"
+printf '%s\n' "$*" >>"$FAKE_LOCAL/herdr"
+[ -z "${FAKE_HERDR_FAIL:-}" ] || { echo 'Error: herdr is not running' >&2; exit 1; }
+EOF
+chmod +x "$root/bin/herdr"
 export PATH="$root/bin:$PATH"
 [ "$(command -v atuin)" = "$root/bin/atuin" ] || { echo 'the fake atuin is not first on PATH' >&2; exit 1; }
 
@@ -153,6 +186,8 @@ new_case() {
   local r
   case_dir="$(mktemp -d "$root/case.XXXXXX")"
   rm -rf "$vault"
+  chmod -R u+w "$HOME/.local/state" 2>/dev/null || true
+  rm -rf "$HOME/.local/state/claude_mail"
   alpha="$case_dir/alpha"
   beta="$case_dir/beta"
   for r in alpha beta; do
@@ -166,7 +201,11 @@ new_case() {
   on_machine A
 }
 
-on_machine() { export FAKE_LOCAL="$case_dir/machine-$1"; }
+# on_machine <A|B>: the data and the name of one machine / 1 台の機械のデータと名前
+on_machine() {
+  export FAKE_LOCAL="$case_dir/machine-$1"
+  export CLAUDE_MAIL_MACHINE="host-$1"
+}
 
 out=''
 err=''
@@ -771,9 +810,13 @@ test_list_is_silent_without_a_vault() {
 }
 
 # The SessionStart hook runs in every session: no sync for a repository that has
-# no memory in the vault. An explicit --to (the gate) still reads.
+# no memory in the vault. It still reads this machine's letters without a sync
+# (#946). An explicit --to (the gate) still reads.
 # SessionStart の hook は全部のセッションで走る。vault に記憶を持たないリポジトリでは
-# 同期しない。--to を明示した形(検問)は、今までどおり読む。
+# 同期しない。この機械の手紙は、同期せずに読む(#946)。--to を明示した形(検問)は、
+# 今までどおり読む。
+assert_no_sync() { ! grep -q '^sync' <<<"$(calls)" || flunk "atuin sync was called: $(calls)"; }
+
 test_list_is_silent_for_a_project_without_memory() {
   new_case
   run "$alpha" send commander-beta "$doc" '用件'
@@ -783,12 +826,12 @@ test_list_is_silent_for_a_project_without_memory() {
   git -C "$case_dir/gamma" commit -q --allow-empty -m init
   run "$case_dir/gamma" list
   assert_silent
-  [ -z "$(calls)" ] || flunk "atuin was called: $(calls)"
+  assert_no_sync
   # A workbench alone is not a memory / 作業記憶だけでは、記憶があることにならない
   mkdir -p "$vault/AgentMemory/workbench/gamma"
   run "$case_dir/gamma" list
   assert_silent
-  [ -z "$(calls)" ] || flunk "atuin was called: $(calls)"
+  assert_no_sync
   run "$case_dir/gamma" list --to commander-beta
   assert_exit 0
   assert_out_has '用件=用件'
@@ -904,6 +947,587 @@ test_wrong_usage() {
   assert_exit 0
   assert_out_has 'Exit codes / 終了コード'
   assert_untouched
+}
+
+# ---------------------------------------------------------------------------
+# post: letters from workers on this machine (#946)
+# post: 同じ機械の worker からの手紙(#946)
+# ---------------------------------------------------------------------------
+posted_key() { sed -n 's/^posted [^ ]* //p' <<<"$1"; }
+# post_at <epoch> <arguments of post>: a post at a given time, from beta, so that
+# the order of keys does not depend on the random part.
+# 決まった時刻に beta から post する。キーの並びを乱数の部分に左右させないため。
+post_at() {
+  local at="$1"
+  shift
+  run_in "$beta" env "PATH=$case_dir/bin:$PATH" "FAKE_EPOCH=$at" bash "$mail" post "$@"
+}
+herdr_calls() { cat "$FAKE_LOCAL/herdr" 2>/dev/null || true; }
+assert_kv_without_auto_sync() {
+  [ -s "$FAKE_LOCAL/kv_env" ] || flunk 'atuin kv was not called'
+  ! grep -qv '^false ' "$FAKE_LOCAL/kv_env" || flunk "atuin kv ran without ATUIN_AUTO_SYNC=false: $(cat "$FAKE_LOCAL/kv_env")"
+}
+new_repo() { # new_repo <name>: a repository with no memory in the vault / vault に記憶の無いリポジトリ
+  mkdir -p "$case_dir/$1"
+  git -C "$case_dir/$1" init -q -b main
+  git -C "$case_dir/$1" commit -q --allow-empty -m init
+}
+
+test_post_puts_a_v2_letter_without_a_sync_or_a_document() {
+  new_case
+  run "$beta" post report claude-w1 '作業を終えた(PR #1)'
+  assert_exit 0
+  assert_no_err
+  local key value
+  key="$(posted_key "$out")"
+  [[ "$key" =~ ^[0-9]{8}-[0-9]{6}-claude-w1-[0-9a-f]{8}$ ]] || flunk "unexpected key: $key"
+  [ "$(calls)" = "$(calls | grep '^kv set -n mail-commander-beta -k ')" ] || flunk "post must only set: $(calls)"
+  assert_kv_without_auto_sync
+  value="$(cat "$FAKE_LOCAL/state/mail-commander-beta/$key")"
+  [[ "$value" == v2$'\t'claude-w1$'\t'20*$'\t'host-A$'\t'report$'\t'$'\t''作業を終えた(PR #1)' ]] || flunk "unexpected value: $value"
+  [ -z "$(herdr_calls)" ] || flunk "a report must not notify: $(herdr_calls)"
+
+  run "$beta" list --no-sync
+  assert_exit 0
+  assert_no_err
+  [ "$(lines "$out")" -eq 1 ] || flunk 'one letter must be one line'
+  assert_out_has "【報告】 $key 宛先=commander-beta 差出人=claude-w1 時刻=20"
+  assert_out_has "用件=作業を終えた(PR #1) | 扱い終えたら: bash ~/.claude/scripts/claude_mail.sh ack commander-beta $key"
+  assert_no_sync
+  run "$beta" ack commander-beta "$key"
+  assert_exit 0
+  run "$beta" list --no-sync
+  assert_no_out
+}
+
+test_post_consult_notifies_the_decision_maker() {
+  new_case
+  run "$beta" post consult claude-w1 'A と B のどちらにするか。推奨は A'
+  assert_exit 0
+  assert_no_err
+  local key
+  key="$(posted_key "$out")"
+  [ "$(lines "$(herdr_calls)")" -eq 1 ] || flunk "one notification: $(herdr_calls)"
+  [ "$(herdr_calls)" = 'notification show --sound request --body=claude-w1: A と B のどちらにするか。推奨は A 【相談】commander-beta あて' ] \
+    || flunk "unexpected notification: $(herdr_calls)"
+  run "$beta" list --no-sync
+  assert_out_has "【相談】 $key 宛先=commander-beta 差出人=claude-w1"
+}
+
+test_post_goes_to_the_main_project_from_a_linked_worktree() {
+  new_case
+  git -C "$beta" worktree add -q -b feat/x "$case_dir/beta-wt"
+  run "$case_dir/beta-wt" post report claude-w1 'worktree から'
+  assert_exit 0
+  assert_out_has 'posted commander-beta '
+  run "$beta" list
+  assert_out_has '用件=worktree から'
+  : >"$FAKE_LOCAL/calls"
+  run "$case_dir/beta-wt" list
+  assert_silent
+}
+
+test_post_and_list_without_a_vault_or_a_memory() {
+  new_case
+  new_repo gamma
+  run "$case_dir/gamma" post report claude-w1 'gamma の報告'
+  assert_exit 0
+  assert_out_has 'posted commander-gamma '
+  run "$case_dir/gamma" list
+  assert_exit 0
+  assert_out_has '用件=gamma の報告'
+  assert_no_sync
+  rm -rf "$vault"
+  run "$beta" post report claude-w1 'vault の無い機械から'
+  assert_exit 0
+  assert_out_has 'posted commander-beta '
+  for args in list 'list --to commander-beta' 'list --no-sync'; do
+    # shellcheck disable=SC2086 # split on purpose / わざと分ける
+    run "$beta" $args
+    assert_exit 0
+    assert_no_err
+    assert_out_has '用件=vault の無い機械から'
+    assert_no_sync
+  done
+}
+
+test_post_refusals_notify_the_decision_maker() {
+  new_case
+  local bad
+  for bad in notice '相談' '' 'Consult'; do
+    run "$beta" post "$bad" claude-w1 '用件'
+    assert_exit 1
+    assert_one_err_line
+    assert_err_has '種別を拒否した'
+  done
+  for bad in feat/x -x '' 'with space' "w$(printf 'x%.0s' $(seq 1 100))" $'w\tx'; do
+    run "$beta" post report "$bad" '用件'
+    assert_exit 1
+    assert_one_err_line
+    assert_err_has '差出人を拒否した'
+  done
+  for bad in '' $'改行\nあり' "$(printf 'あ%.0s' $(seq 1 201))"; do
+    run "$beta" post report claude-w1 "$bad"
+    assert_exit 1
+    assert_err_has '用件を拒否した'
+  done
+  run "$beta" post report claude-w1
+  assert_exit 64
+  assert_untouched
+  [ -z "$(calls)" ] || flunk "atuin was called: $(calls)"
+  [ "$(lines "$(herdr_calls)")" -eq 14 ] || flunk "every refusal must notify: $(herdr_calls)"
+  ! grep -qv '^notification show --sound request --body=.* claude_mail.sh: 手紙を置けなかった$' <<<"$(herdr_calls)" \
+    || flunk "unexpected notification: $(herdr_calls)"
+  grep -qF -- '--body=feat/x の【報告】: 差出人を拒否した(feat/x)' <<<"$(herdr_calls)" || flunk "the reason is missing: $(herdr_calls)"
+}
+
+test_post_failures_notify_the_decision_maker() {
+  new_case
+  FAKE_KV_FAIL='set' run "$beta" post report claude-w1 '用件'
+  assert_exit 3
+  assert_no_out
+  assert_one_err_line
+  assert_err_has '手紙は置いていない'
+  grep -qF -- 'の【報告】: atuin kv set が失敗した' <<<"$(herdr_calls)" || flunk "no notification: $(herdr_calls)"
+  CLAUDE_MAIL_KV_TIMEOUT=1 FAKE_KV_HANG='set' run "$beta" post consult claude-w1 '用件'
+  assert_exit 3
+  assert_err_has '手紙を置けたかどうかは分からない'
+  mkdir -p "$case_dir/plain"
+  run "$case_dir/plain" post report claude-w1 '用件'
+  assert_exit 2
+  assert_err_has 'git リポジトリの外'
+  CLAUDE_MAIL_MACHINE='bad name' run "$beta" post report claude-w1 '用件'
+  assert_exit 2
+  assert_err_has 'この機械の名前を値に書けない'
+  run_in "$beta" env "PATH=$root/noatuin-bin" bash "$mail" post report claude-w1 '用件'
+  assert_exit 2
+  assert_err_has 'atuin が無い'
+  assert_err_has 'herdr が無いので、決定者に通知できなかった'
+  [ "$(lines "$(herdr_calls)")" -eq 4 ] || flunk "every failure but the last must notify: $(herdr_calls)"
+}
+
+test_post_succeeds_when_the_notification_fails() {
+  new_case
+  FAKE_HERDR_FAIL=1 run "$beta" post consult claude-w1 '用件'
+  assert_exit 0
+  assert_out_has 'posted commander-beta '
+  assert_one_err_line
+  assert_err_has 'herdr notification show が失敗した(終了コード 1: Error: herdr is not running)。決定者に通知できなかった'
+}
+
+test_post_names_this_machine_by_uname() {
+  new_case
+  run_in "$beta" env -u CLAUDE_MAIL_MACHINE bash "$mail" post report claude-w1 '用件'
+  assert_exit 0
+  local value
+  value="$(cat "$FAKE_LOCAL/state/mail-commander-beta/$(posted_key "$out")")"
+  [[ "$value" == v2$'\t'claude-w1$'\t'*$'\t'"$(uname -n)"$'\t'report$'\t'* ]] || flunk "unexpected machine: $value"
+}
+
+# ---------------------------------------------------------------------------
+# Which mail list shows / list が出す郵便
+# ---------------------------------------------------------------------------
+v2() { # v2 <sender> <machine> <kind> <document> <subject>
+  printf 'v2\t%s\t2026-11-24T09:00:15+0900\t%s\t%s\t%s\t%s' "$@"
+}
+
+test_list_shows_letters_of_this_machine_and_bells_of_others() {
+  new_case
+  run "$beta" post report w-a 'A の報告'
+  run "$alpha" send commander-beta "$doc" 'v1 の連絡'
+  raw_set mail-commander-beta 20261124-090001-commander-alpha-00000001 "$(v2 commander-alpha host-A notice '' 'A からの連絡')"
+  on_machine B
+  run "$beta" post report w-b 'B の報告'
+  raw_set mail-commander-beta 20261124-090002-commander-alpha-00000002 "$(v2 commander-alpha host-B notice '' 'B からの連絡')"
+
+  on_machine A
+  run "$beta" list
+  assert_exit 0
+  assert_no_err
+  [ "$(lines "$out")" -eq 3 ] || flunk 'A must see three'
+  assert_out_has '用件=A の報告'
+  assert_out_has '用件=v1 の連絡'
+  assert_out_has '機械=host-B 時刻=2026-11-24T09:00:15+0900 用件=B からの連絡 | 読んで対応したら: bash'
+  assert_out_lacks 'B の報告'
+  assert_out_lacks 'A からの連絡'
+
+  on_machine B
+  run "$beta" list
+  [ "$(lines "$out")" -eq 3 ] || flunk 'B must see three'
+  assert_out_has '用件=B の報告'
+  assert_out_has '用件=v1 の連絡'
+  assert_out_has '用件=A からの連絡'
+  assert_out_lacks 'A の報告'
+  assert_out_lacks 'B からの連絡'
+
+  run "$beta" list --all
+  assert_exit 0
+  [ "$(lines "$out")" -eq 6 ] || flunk '--all must show the header and all five'
+}
+
+test_list_kind_filter() {
+  new_case
+  run "$beta" post consult w-1 '相談 1'
+  run "$beta" post report w-1 '報告 1'
+  raw_set mail-commander-beta 20261124-090001-commander-alpha-00000001 "$(v2 commander-alpha host-B notice '' '連絡 1')"
+  raw_set mail-commander-beta 20261124-090002-commander-alpha-00000002 'broken'
+  run "$beta" list --kind notice
+  assert_exit 0
+  assert_out_has '連絡 1'
+  assert_out_has '値の形が合わない'
+  assert_out_lacks '相談 1'
+  assert_out_lacks '報告 1'
+  run "$beta" list --kind notice,consult
+  assert_out_has '連絡 1'
+  assert_out_has '相談 1'
+  assert_out_lacks '報告 1'
+  run "$beta" list --kind consult,report
+  assert_out_lacks '連絡 1'
+  assert_out_lacks '値の形が合わない'
+  assert_out_has '相談 1'
+  assert_out_has '報告 1'
+  local bad
+  for bad in '' bell 'notice,' ',report' 'notice,,report'; do
+    run "$beta" list --kind "$bad"
+    assert_exit 64
+  done
+}
+
+test_list_no_sync_reads_only_what_is_here() {
+  new_case
+  run "$alpha" send commander-beta "$doc" '用件'
+  on_machine B
+  run "$beta" list --no-sync
+  assert_exit 0
+  assert_no_out
+  assert_no_sync
+  assert_kv_without_auto_sync
+  run "$beta" list --to commander-beta --no-sync
+  assert_no_out
+  assert_no_sync
+  run "$beta" list
+  assert_out_has '用件=用件'
+  assert_kv_without_auto_sync
+}
+
+test_list_max_counts_the_rest_in_one_line() {
+  new_case
+  local i
+  fake_clock
+  for i in 1 2 3; do post_at "$((1795478415 + i))" report w-1 "報告 $i"; done
+  : >"$FAKE_LOCAL/calls"
+  run "$beta" list --no-sync --max 2
+  assert_exit 0
+  [ "$(lines "$out")" -eq 3 ] || flunk 'two letters and one line for the rest'
+  assert_out_has '報告 1'
+  assert_out_has '報告 2'
+  assert_out_lacks '報告 3'
+  assert_out_has 'ほかに 1 件の値を読んでいない(--max 2 で打ち切った。'
+  [ "$(grep -c '^kv get' <<<"$(calls)")" -eq 2 ] || flunk "only two values must be read: $(calls)"
+  run "$beta" list --max 0
+  assert_exit 64
+}
+
+test_v2_values_that_break_the_contract_are_shown_as_broken() {
+  new_case
+  local i=0 key value
+  for value in \
+    "$(v2 commander-alpha host-B other '' '種別が違う')" \
+    "$(v2 commander-alpha 'host B' notice '' '機械に空白')" \
+    "$(v2 '' host-A report '' '差出人が空')" \
+    "$(v2 w/1 host-A report '' '差出人に /')" \
+    "$(v2 commander-alpha host-B notice AgentMemory/workbench/../../x.md '外を指す')" \
+    "$(v2 commander-alpha host-B notice /etc/passwd '絶対パス')" \
+    $'v2\tcommander-alpha\t2026-11-24T09:00:15+0900\thost-B\tnotice\t用件だけで欄が足りない' \
+    $'v3\tcommander-alpha\t2026-11-24T09:00:15+0900\thost-B\tnotice\t\t版が違う'; do
+    new_case
+    i=$((i + 1))
+    key="20261124-09001$i-commander-alpha-00000001"
+    raw_set mail-commander-beta "$key" "$value"
+    run "$beta" list
+    assert_exit 0
+    [ "$(lines "$out")" -eq 1 ] || flunk "value $i must be shown as one line"
+    assert_out_has "呼び鈴 $key 宛先=commander-beta 値の形が合わない"
+    assert_out_lacks 'passwd'
+  done
+}
+
+test_v2_bell_with_a_document_and_a_bell_without_the_vault() {
+  new_case
+  local rel='AgentMemory/workbench/alpha/20261124-handoff-x.md'
+  raw_set mail-commander-beta 20261124-090001-commander-alpha-00000001 "$(v2 commander-alpha host-B notice "$rel" '文書つき')"
+  run "$beta" list
+  assert_exit 0
+  assert_out_has "差出人=commander-alpha 機械=host-B 時刻=2026-11-24T09:00:15+0900 文書=$doc 用件=文書つき | 読んで対応したら: bash"
+  rm -rf "$vault"
+  run "$beta" list --no-sync
+  assert_exit 0
+  assert_out_has "文書=$rel (この機械に vault が無いので読めない) 用件=文書つき"
+  assert_out_lacks 'ack'
+}
+
+# ---------------------------------------------------------------------------
+# list --all: one table for people / 人が見る 1 つの表
+# ---------------------------------------------------------------------------
+test_list_all_is_one_table_of_every_address() {
+  new_case
+  fake_clock
+  export FAKE_EPOCH=1795485615 # 2026-11-24T02:00:15Z
+  raw_set mail-commander-beta 20261124-020000-w-1-00000001 "$(v2 w-1 host-B consult '' '相談の用件')"
+  raw_set mail-commander-beta 20261123-020015-commander-alpha-00000002 $'v1\tcommander-alpha\t2026-11-23T11:00:15+0900\tAgentMemory/workbench/alpha/20261124-handoff-x.md\t一日前の連絡'
+  raw_set mail-commander-alpha 20261124-000015-w-2-00000003 "$(v2 w-2 host-A report '' '報告の用件')"
+  raw_set mail-commander-a.b 20261124-015915-w-3-00000004 'broken'
+  raw_set mail-other 20261124-000000-x-1 'not mail'
+  raw_set other.ns 'a.b' 'not mail'
+  mkdir -p "$case_dir/plain"
+  : >"$FAKE_LOCAL/calls"
+  run_in "$case_dir/plain" env "PATH=$case_dir/bin:$PATH" bash "$mail" list --all
+  assert_exit 0
+  assert_no_err
+  local want
+  want="$(printf '%s\n' \
+    $'宛先\t種別\t差出人\t機械\t置いてから\t用件' \
+    $'commander-a.b\t?\t-\t-\t1分\t(値の形が合わない。キー 20261124-015915-w-3-00000004)' \
+    $'commander-alpha\t【報告】\tw-2\thost-A\t2時間\t報告の用件' \
+    $'commander-beta\t連絡\tcommander-alpha\t-\t1日\t一日前の連絡' \
+    $'commander-beta\t【相談】\tw-1\thost-B\t0分\t相談の用件')"
+  [ "$out" = "$want" ] || flunk "unexpected table"
+  [ "$(calls | sed -n 1p)" = sync ] || flunk '--all must sync first'
+  : >"$FAKE_LOCAL/calls"
+  : >"$FAKE_LOCAL/kv_env"
+  run_in "$case_dir/plain" env "PATH=$case_dir/bin:$PATH" bash "$mail" list --all --no-sync
+  [ "$out" = "$want" ] || flunk "unexpected table without a sync"
+  assert_no_sync
+  assert_kv_without_auto_sync
+}
+
+test_list_all_is_silent_without_mail_and_refuses_other_options() {
+  new_case
+  run "$beta" list --all
+  assert_exit 0
+  assert_no_out
+  assert_no_err
+  local bad
+  for bad in '--to commander-beta' '--kind notice' '--max 3' '--session s1'; do
+    # shellcheck disable=SC2086 # split on purpose / わざと分ける
+    run "$beta" list --all $bad
+    assert_exit 64
+  done
+  FAKE_SYNC=fail run "$beta" list --all
+  assert_exit 0
+  assert_no_out
+  assert_err_has '--no-sync を付けると'
+}
+
+# ---------------------------------------------------------------------------
+# --session: hand new mail in full, the rest in one line
+# --session: 新しい郵便は全文で、残りは 1 行で渡す
+# ---------------------------------------------------------------------------
+seen_file() { printf '%s/.local/state/claude_mail/seen-%s' "$HOME" "$1"; }
+
+test_session_hands_new_mail_in_full_and_the_rest_in_one_line() {
+  new_case
+  rm -rf "$HOME/.local/state/claude_mail"
+  run "$beta" post report w-1 '1 通目'
+  local k1
+  k1="$(posted_key "$out")"
+  run "$beta" list --no-sync --session s1
+  assert_exit 0
+  assert_no_err
+  [ "$(lines "$out")" -eq 1 ] || flunk 'the first call hands the letter in full'
+  assert_out_has '用件=1 通目'
+  run "$beta" list --no-sync --session s1
+  [ "$out" = '既に渡した未読が 1 通ある(読み直すときは bash ~/.claude/scripts/claude_mail.sh list --no-sync --to commander-beta)' ] \
+    || flunk 'the second call must be one line'
+  run "$beta" post report w-1 '2 通目'
+  run "$beta" list --no-sync --session s1
+  [ "$(lines "$out")" -eq 2 ] || flunk 'the new letter in full and one line'
+  assert_out_has '用件=2 通目'
+  assert_out_lacks '1 通目'
+  assert_out_has '既に渡した未読が 1 通ある'
+  run "$beta" ack commander-beta "$k1"
+  run "$beta" list --no-sync --session s1
+  assert_out_has '既に渡した未読が 1 通ある'
+  ! grep -qF "$k1" "$(seen_file s1)" || flunk 'an acked key must be forgotten'
+  # Another session sees everything / 別のセッションには全部を出す
+  run "$beta" list --no-sync --session s2
+  assert_out_has '用件=2 通目'
+  # A list without --session is not changed / --session の無い list は変わらない
+  run "$beta" list --no-sync
+  assert_out_has '用件=2 通目'
+}
+
+# A broken record hands over everything / 記録が壊れたら全部を渡す
+test_session_record_that_is_gone_or_broken_hands_over_everything() {
+  new_case
+  run "$beta" post report w-1 '用件 1'
+  run "$beta" list --no-sync --session s1
+  rm -f "$(seen_file s1)"
+  run "$beta" list --no-sync --session s1
+  assert_out_has '用件=用件 1'
+  printf 'garbage\nshown not-a-key\n' >"$(seen_file s1)"
+  run "$beta" list --no-sync --session s1
+  assert_out_has '用件=用件 1'
+  # Permissions do not stop root / root は権限で止まらない
+  [ "$(id -u)" -ne 0 ] || return 0
+  chmod 000 "$(seen_file s1)"
+  run "$beta" list --no-sync --session s1
+  assert_out_has '用件=用件 1'
+  chmod 600 "$(seen_file s1)"
+  chmod 500 "$HOME/.local/state/claude_mail"
+  run "$beta" list --no-sync --session s3
+  assert_exit 0
+  assert_out_has '用件=用件 1'
+  assert_err_has '記録できなかった。次も全部を渡す'
+  chmod 700 "$HOME/.local/state/claude_mail"
+}
+
+test_session_does_not_count_hidden_mail_and_retries_unread_values() {
+  new_case
+  on_machine B
+  run "$beta" post report w-b 'B の報告'
+  atuin sync >/dev/null
+  on_machine A
+  atuin sync >/dev/null
+  run "$beta" list --no-sync --session s1
+  assert_no_out
+  run "$beta" list --no-sync --session s1
+  assert_no_out
+  grep -q '^hidden ' "$(seen_file s1)" || flunk 'the letter of another machine must be remembered as hidden'
+  : >"$FAKE_LOCAL/calls"
+  run "$beta" list --no-sync --session s1
+  ! grep -q '^kv get' <<<"$(calls)" || flunk 'a hidden key must not be read again'
+  run "$beta" post report w-a 'A の報告'
+  FAKE_KV_FAIL='get' run "$beta" list --no-sync --session s1
+  assert_out_has '値を読めなかった'
+  run "$beta" list --no-sync --session s1
+  assert_out_has '用件=A の報告'
+}
+
+test_session_forgets_old_sessions() {
+  new_case
+  mkdir -p "$HOME/.local/state/claude_mail"
+  : >"$(seen_file old)"
+  touch -d '10 days ago' "$(seen_file old)"
+  : >"$(seen_file recent)"
+  run "$beta" post report w-1 '用件'
+  run "$beta" list --no-sync --session s1
+  [ ! -e "$(seen_file old)" ] || flunk 'an old record must be removed'
+  [ -e "$(seen_file recent)" ] || flunk 'a recent record must stay'
+}
+
+test_session_refusals() {
+  new_case
+  local bad
+  for bad in '' '../x' 'a/b' '-x' 'with space'; do
+    run "$beta" list --session "$bad"
+    assert_exit 64
+  done
+  run "$beta" list --session s1 --kind notice
+  assert_exit 64
+}
+
+# ---------------------------------------------------------------------------
+# The UserPromptSubmit hook / UserPromptSubmit の hook
+# ---------------------------------------------------------------------------
+prompt_hook_field() {
+  jq -r "[.hooks.UserPromptSubmit[] | select(.hooks[].command | test(\"claude_mail\"))] | if length == 1 then .[0]$1 else error(\"want one entry\") end" \
+    "$config_dir/settings.json"
+}
+
+# run_hook <dir> <stdin> / settings.json の command を、hook 入力を stdin に渡して走らせる
+run_hook() {
+  local dir="$1" input="$2" command
+  command="$(prompt_hook_field '.hooks[0].command')"
+  rc=0
+  (cd "$dir" && sh -c "$command") <<<"$input" >"$case_dir/out" 2>"$case_dir/err" || rc=$?
+  out="$(cat "$case_dir/out")"
+  err="$(cat "$case_dir/err")"
+}
+
+test_prompt_hook_hands_unread_mail_to_the_commander() {
+  new_case
+  local input='{"session_id":"sess-1","hook_event_name":"UserPromptSubmit","prompt":"続けて"}'
+  [ "$(prompt_hook_field '.hooks[0].timeout')" -eq 5 ] || flunk 'the hook timeout must be 5 seconds'
+  run_hook "$beta" "$input"
+  assert_exit 0
+  assert_no_out
+  assert_no_err
+  run "$beta" post consult w-1 '相談の用件'
+  run_hook "$beta" "$input"
+  assert_exit 0
+  assert_no_err
+  [ "$(lines "$out")" -eq 2 ] || flunk 'a header and one letter'
+  [[ "$(sed -n 1p <<<"$out")" == 郵便受けに未読がある*'決定者の入力ではない'* ]] || flunk 'unexpected header'
+  assert_out_has '【相談】 '
+  assert_out_has '用件=相談の用件'
+  run_hook "$beta" "$input"
+  [ "$(lines "$out")" -eq 2 ] || flunk 'a header and one line for what was handed'
+  assert_out_has '既に渡した未読が 1 通ある'
+  assert_no_sync
+  # Without a session id, everything every time / session id が無ければ毎回全部
+  run_hook "$beta" '{}'
+  assert_out_has '用件=相談の用件'
+  run_hook "$beta" 'not json'
+  assert_exit 0
+  assert_out_has '用件=相談の用件'
+  # Workers in a linked worktree get nothing / linked worktree の worker には何も渡さない
+  git -C "$beta" worktree add -q -b feat/x "$case_dir/beta-wt"
+  run_hook "$case_dir/beta-wt" "$input"
+  assert_exit 0
+  assert_no_out
+}
+
+test_prompt_hook_hands_at_most_ten_letters() {
+  new_case
+  local i
+  fake_clock
+  for i in $(seq 1 12); do post_at "$((1795478415 + i))" report w-1 "報告 $i"; done
+  run_hook "$beta" '{"session_id":"sess-1"}'
+  assert_exit 0
+  [ "$(lines "$out")" -eq 12 ] || flunk 'a header, ten letters and one line for the rest'
+  assert_out_has '用件=報告 10 '
+  assert_out_lacks '用件=報告 11 '
+  assert_out_has 'ほかに 2 件の値を読んでいない'
+  run_hook "$beta" '{"session_id":"sess-1"}'
+  assert_out_has '用件=報告 11 '
+  assert_out_has '用件=報告 12 '
+  assert_out_has '既に渡した未読が 10 通ある'
+}
+
+# A failure never stops the decision maker's prompt / 失敗しても決定者の入力を止めない
+test_prompt_hook_never_fails() {
+  new_case
+  run "$beta" post report w-1 '用件'
+  local fault
+  for fault in 'FAKE_KV_FAIL=list' 'FAKE_KV_HANG=list' 'CLAUDE_MAIL_TOTAL_TIMEOUT=abc'; do
+    # shellcheck disable=SC2163 # the name and the value together / 名前と値をまとめて
+    (export "$fault"; run_hook "$beta" '{"session_id":"sess-1"}'; assert_exit 0; assert_no_out; assert_no_err) || exit 1
+  done
+  mkdir -p "$case_dir/plain"
+  run_hook "$case_dir/plain" '{"session_id":"sess-1"}'
+  assert_exit 0
+  assert_no_out
+  assert_no_err
+}
+
+# The real gate counts a consult, but not a report (#946)
+# 本物の検問は【相談】を数え、【報告】は数えない(#946)
+test_gate_notes_consults_but_not_reports() {
+  new_case
+  run "$beta" post consult w-1 '検問で見る相談'
+  run "$beta" post report w-1 '検問で見ない報告'
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$case_dir/fake_gh"
+  chmod +x "$case_dir/fake_gh"
+  mkdir -p "$vault/Zettelkasten/ResearchNotes"
+  printf -- '---\nsession_id: s1\nas_of: 2026-11-24 18:00\n---\n\n## 稼働中の worker\n\nなし\n\n## 残っているもの\n\nなし\n\n## 次の入口\n\n- 次\n' \
+    >"$vault/AgentMemory/beta/state_commander-beta.md"
+  run_in "$beta" env 'WTCLOSE_NOW=2026-11-24 18:30' "WTCLOSE_GH=$case_dir/fake_gh" \
+    bash "$HOME/.claude/skills/wtclose/close_gate.sh" --check --session s1
+  assert_exit 0
+  assert_out_has '検問を通過した'
+  assert_out_has '検問で見る相談'
+  assert_out_lacks '検問で見ない報告'
 }
 
 # ---------------------------------------------------------------------------

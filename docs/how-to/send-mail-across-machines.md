@@ -59,8 +59,8 @@ bash ~/.claude/skills/wtclose/close_gate.sh --where project
 | 時点 | 仕組み | 見え方 |
 |---|---|---|
 | セッションの開始 | `settings.json` の SessionStart の hook が、`startup`・`resume`・`clear` のときに `claude_mail.sh list` を呼ぶ | 呼び鈴があれば、Claude の会話の文脈に入る。無ければ何も出ない |
-| `/wtload` の再開 | `wtload.py` が手順 6 で `claude_mail.sh list` を呼ぶ | 出力の「## 連絡」の節に 1 件 1 行で出る。無ければ節が出ない。司令塔は `wtload` の SKILL.md の手順 3 の順で扱う(文書を読む・利用者に伝えて対応するかを聞く・済んだら `ack` する・対応しない連絡は `ack` せずに残す)。`/wtload` は自動で `ack` しない |
-| `/wtclose` の検問 | `close_gate.sh` が `claude_mail.sh list --to commander-<project>` を呼ぶ | 「記録した注意」に出る。締めは止めない |
+| `/wtload` の再開 | `wtload.py` が手順 6 で `claude_mail.sh list --kind notice` を呼ぶ | 出力の「## 連絡」の節に 1 件 1 行で出る。無ければ節が出ない。司令塔は `wtload` の SKILL.md の手順 3 の順で扱う(文書を読む・利用者に伝えて対応するかを聞く・済んだら `ack` する・対応しない連絡は `ack` せずに残す)。`/wtload` は自動で `ack` しない |
+| `/wtclose` の検問 | `close_gate.sh` が `claude_mail.sh list --to commander-<project> --kind notice,consult` を呼ぶ | 「記録した注意」に出る。締めは止めない |
 
 司令塔は、`list` を手で実行して読むこともできます。`--to` を省くと、今いる場所の `commander-<project>` あての呼び鈴を読みます。
 
@@ -77,7 +77,7 @@ bash ~/.claude/scripts/claude_mail.sh list --to commander-dotfiles
 
 呼び鈴は、本文より先に届くことがあります。そのとき `list` は「本文がまだ届いていない」と出し、呼び鈴を残します。司令塔は、Obsidian Sync が本文を運ぶのを待ってから、もう一度 `list` を実行します。
 
-> **📝 worktree のセッションには出ません:** `--to` を省いた `list` は、linked worktree の中では何も出しません。`/wt` の作業者のセッションに、司令塔あての呼び鈴を見せないためです。vault が無い機械と、git リポジトリの外でも、何も出しません。vault に `AgentMemory/<project>` が無いリポジトリでも同期せずに終わるので、記憶を持たないリポジトリのセッションの開始は待たされません。
+> **📝 worktree のセッションには出ません:** `--to` を省いた `list` は、linked worktree の中では何も出しません。`/wt` の作業者のセッションに、司令塔あての呼び鈴を見せないためです。git リポジトリの外でも、何も出しません。vault が無い機械と、vault に `AgentMemory/<project>` が無いリポジトリでは、同期せずに、この機械にある同じ機械の worker の手紙だけを読みます。記憶を持たないリポジトリのセッションの開始は、同期で待たされません。
 
 ---
 
@@ -130,6 +130,8 @@ bash ~/.claude/scripts/claude_mail.sh ack commander-dotfiles 20261124-000015-com
 ---
 
 ## 🔗 Related Documentation
+
+- [reference/claude-mail.md](../reference/claude-mail.md) - `claude_mail.sh` の仕様(同じ機械の worker の手紙、一覧のコマンド `mailbox`、UserPromptSubmit の hook)
 
 - [sync-atuin-history-across-machines.md](./sync-atuin-history-across-machines.md) — atuin の register と login
 - [mise-tasks.md](../reference/mise-tasks.md) — `claude:mail-test` を含む mise タスクの一覧

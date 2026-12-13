@@ -58,6 +58,7 @@
 - [reference/fontconfig.md](./reference/fontconfig.md) - フォント設定
 - [reference/color-palette.md](./reference/color-palette.md) - カラーパレット基準表 (onedark)
 - [reference/tool-management-map.md](./reference/tool-management-map.md) - ツール管轄マップ(どのツールをどの層が管理するか)
+- [reference/claude-mail.md](./reference/claude-mail.md) - 司令塔の郵便受け `claude_mail.sh` の仕様(worker の【相談】【報告】、一覧のコマンド `mailbox`、UserPromptSubmit の hook)
 - [reference/terminal-browser.md](./reference/terminal-browser.md) - terminal-browser の導入と、device-auth の承認ページを開くラッパーの振り分け
 
 ---
