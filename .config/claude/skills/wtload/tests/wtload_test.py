@@ -579,6 +579,31 @@ class MailboxTest(Base):
     self.assertIn("作業単位なし", out)
     self.assertLess(out.index("作業単位を引けない"), out.index("作業単位なし"))
 
+  def _branch_worktree(self, branch, name):
+    path = os.path.join(self.fx.home, ".herdr", "worktrees", "proj", name)
+    self.fx.git("-C", self.fx.main, "worktree", "add", "-q", "-b", branch, path)
+    return path
+
+  def test_worker_name_wins_over_a_branch_of_the_same_spelling(self):
+    """The worker name is matched first, whatever the order of the units (review of #953)"""
+    self._branch_worktree("claude/ask", "a-claude-ask")  # sorts before "ask" / 「ask」より前に並ぶ
+    self._ask_unit()
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", ASK_KEY, "claude-ask", "feat/ask: どうする"))
+    self.assertIn("■ feat/ask(worker claude-ask: idle) — 司令塔の番: 返事を待っている【相談】", out)
+    self.assertEqual(out.count("返事を待っている【相談】"), 1)
+    self.assertEqual(out.count("郵便受け、差出人 claude-ask: feat/ask: どうする"), 1)
+    self.assertNotIn("作業単位を引けない", out)
+
+  def test_two_branches_of_the_same_sender_bind_nothing(self):
+    """feat/a-b and feat/a/b both give feat-a-b: the letter is named at the top instead"""
+    self._branch_worktree("feat/a-b", "a-b")
+    self._branch_worktree("feat/a/b", "a-slash-b")
+    self.fx.state()
+    out = self.run_ok(FAKE_MAIL_OUT=letter("【相談】", "20261118-010000-feat-a-b-0001", "feat-a-b", "feat/a-b: どうする"))
+    self.assertIn("【相談】11-18 02:06 差出人 feat-a-b の作業単位を引けない: feat/a-b: どうする " + ACK, out)
+    self.assertNotIn("返事を待っている【相談】", out)
+
   def test_report_in_the_mailbox_names_its_unit_without_the_ask_rank(self):
     """A report waits for an ack: its unit is named, but it is not a waiting ask"""
     fx = self.fx

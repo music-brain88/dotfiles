@@ -1455,21 +1455,31 @@ def bind_letters(units, letters):
 
   The sender is the name the commander wrote into the brief (/wt W-128): the
   worker's herdr name, or, for a worker without a name, the branch with "/"
-  turned into "-". The names of a unit come from bind_workers. A letter that
-  no unit claims is returned, to be named at the top of step 4.
+  turned into "-". The names of a unit come from bind_workers. The units are
+  matched in two passes: first the units whose worker names hold the sender;
+  only when there is none, the units whose branch with "/" turned into "-" is
+  the sender. One unit in a pass gets the letter. Two or more units in a pass
+  get nothing (feat/a-b and feat/a/b both give feat-a-b), so the order of the
+  units never decides. A letter that no unit claims is returned, to be named at
+  the top of step 4.
   差出人は、司令塔が作業指示に埋めた名前である(/wt の W-128)。worker の herdr の
   名前か、名前の無い worker ではブランチ名の「/」を「-」に置き換えたもの。作業単位の
-  名前は bind_workers が集める。どの作業単位にも結び付かない手紙は返し、手順 4 の
-  先頭に名指しで出す。
+  名前は bind_workers が集める。作業単位は 2 段で照らす。先に、worker の名前に差出人を
+  含む作業単位を集める。それが 1 つも無いときだけ、ブランチ名の「/」を「-」に置き換えた
+  名前が差出人と同じ作業単位を集める。その段の候補が 1 つなら、その作業単位に結び付ける。
+  2 つ以上なら結び付けない(feat/a-b と feat/a/b はどちらも feat-a-b になる)。作業単位の
+  並びの順では決めない。どの作業単位にも結び付かない手紙は返し、手順 4 の先頭に名指しで
+  出す。
   """
   rest = []
   for letter in letters:
-    unit = next((u for u in units
-                 if letter.sender in u.names or letter.sender == u.branch.replace("/", "-")), None)
-    if unit is None:
-      rest.append(letter)
+    found = [u for u in units if letter.sender in u.names]
+    if not found:
+      found = [u for u in units if letter.sender == u.branch.replace("/", "-")]
+    if len(found) == 1:
+      found[0].letters.append(letter)
     else:
-      unit.letters.append(letter)
+      rest.append(letter)
   return rest
 
 
