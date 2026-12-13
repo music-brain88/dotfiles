@@ -35,12 +35,7 @@ claude
 ```bash
 bash ~/.claude/skills/wt/commander_rename.sh
 ```
-| stdout | 終了コード | 意味(失敗の理由は stderr) |
-|---|---|---|
-| 採用した名前 | 0 | 付けた(既に持つ名前を含む) |
-| (なし) | 1 | 採れなかった |
-| (なし) | 2 | git か herdr の外か、herdr が無い |
-
+stdout と終了コードの意味はスクリプトの先頭のコメントに在る(失敗の理由は stderr)。
 - MUST: 名前はこのスクリプトで付け、`herdr agent rename` を手で打たない。規則はスクリプトとこの説明を一緒に直す[W-010]
 - MUST: 自分の pane は `$HERDR_PANE_ID` で識別する[W-011]
 - MUST: 名前の元 `commander-<repo名>` の直し方・19 文字での切り詰め・`--suffix` の制限(終了コード 64)はスクリプトが持ち、司令塔は名前を組み立てず出力(元は `--base`)を使う[W-012][W-013][W-014][W-015][W-016]
@@ -71,12 +66,7 @@ herdr worktree create --cwd <repo-root> --branch <branch-name> --base main --foc
 ```bash
 bash ~/.claude/skills/wt/gpg_cache_check.sh
 ```
-| stdout | 終了コード | 意味(失敗の理由は stderr) |
-|---|---|---|
-| `cached=1` | 0 | 署名が通った |
-| `cached=0` | 1 | 署名が失敗した |
-| (なし) | 2 | `user.signingkey` や gpg が無い・`GPG_CACHE_CHECK_TIMEOUT` が不正・時間切れ |
-
+stdout(`cached=1` は署名が通った、`cached=0` は失敗した)と終了コードの意味はスクリプトの先頭のコメントに在る(失敗の理由は stderr)。
 - MUST: 判定はこのスクリプトで行い(手書きのワンライナーにしない)、判定の手順(`--pinentry-mode error` の試しの署名 1 回)はスクリプトとこの説明を一緒に直す[W-032][W-033]
 - MUST: KEYINFO の `[S]` の cached の列で判定する方式に戻さない[W-034]
 - MUST: 終了コード 2 なら推測せず、stderr の理由を添えて確かめられなかったと報告する(時間切れは `cached=0` と別)[W-035]
@@ -164,23 +154,17 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 
 #### worker の自動の要約の窓と context の閾値
 worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000 トークン(手順5(1))、司令塔の歯止めは 600,000 トークンで、どれも割合でなくトークン数で持つ。300,000 は決定者が決めた上限なので、司令塔はこれより上げない。司令塔は歯止めを決めるとき、起動直後の固定費を先に引いて作業に使える量を見積もる。`herdr-ctx` の窓のずれの助言を受けた worker は、司令塔へ知らせる。
-- MUST: 閾値を変えるときは、この節・手順5(1)・手順9・`templates/worker-brief.md`・`references/` の `handoff.md`・`rationale.md`・`constraints.md`・`tools/herdr-ctx/` の `src/report.rs`(`WORKER_LIMIT_TOKENS`・`COMMANDER_LIMIT_TOKENS`・`COMMANDER_OVERDUE_TOKENS` と助言文)と `README.md`(「### self」「### watch」)を同じ PR でそろえる[W-069]
-- MUST: worker の窓を変えるときは、`report.rs` の `WORKER_WINDOW_TOKENS` と README の「### self」を同じ PR でそろえる[W-070]
+- MUST: 閾値か worker の窓を変えるときは、`references/thresholds.md` を Read して、一覧のファイルを同じ PR でそろえる[W-069][W-070]
 
 #### 同一ファイルの並列編集(区画分け)
 同じファイルへの独立した追記で 1 worker の context が逼迫するなら、区画に分けて並列で編集させてよい。
-- MUST: 挿入位置は見出しの名前で示して 1 節以上離し、末尾への追記は 1 worker に限り、ほかの区画を「編集禁止区画」と書き、`git diff main -- <file>` で区画の外に差分が無いかを確かめて結果を最終報告に書くことを完了条件に入れる[W-071][W-072][W-073][W-074]
-- MUST: 両 PR が出たら、`git fetch origin` のあと `git merge-tree --write-tree --merge-base <base> origin/<A> origin/<B>`(`<base>` は `git merge-base origin/<A> origin/<B>` で引く)の exit code 0 で clean merge を確かめる[W-075]
-- SHOULD: 先着 PR のマージの後、後着 PR への main の取り込み(`gh pr update-branch`)は手順 6 のとおり secretary に委ね、区画をまたぐ追記は worker がその場で書かずに最終報告に書き、司令塔が別 Issue に回す[W-076][W-077]
-
-#### 指示書と申し送りを file:line で書く
-司令塔は指示書に、前任の worker は HANDOFF.md に、読む場所・直す場所・前提と期待の根拠(仕様は reference、振る舞いは判定の関数、口や画面は道の定義の行)を file:line か関数名で書き、確かめていない前提と期待は「未確認」と書く。読み手は根拠の無いものと「未確認」のものを使う前に main の現物と照らす。司令塔は読む段と実装する段を分けるか読む範囲を名指し、前任の指示書を参照させずに要る行を写す。
+- MUST: 区画に分けるときは、指示書を書く前と両 PR が出たときに `references/parallel_edit.md` を Read して従う[W-071][W-072][W-073][W-074][W-075][W-076][W-077]
 
 #### 作業指示プロンプトのテンプレート
 作業指示は `templates/worker-brief.md` を Read し、4 つのバッククォートの囲みの中を埋める。
 - SHOULD: 背景と完了条件を具体的に書く[W-078]
 - MUST: `## 制約` の context の閾値(300,000 トークン)と要約の後の読み直しの 2 行を削らない。値を下げるときはその行に理由を 1 行足す[W-079]
-- MUST: 指示書は上記の file:line の決まりに沿って書き、読む量の上限の数字だけで済ませない[W-080]
+- MUST: 指示書は `templates/worker-brief.md` の前書きの file:line の決まりに沿って書き、読む量の上限の数字だけで済ませない[W-080]
 - MUST: テンプレートの `commander-<repo名>`(3 箇所)は手順3で名乗った名前に置き換える[W-081]
 
 ### 5. 対話プロトコル(委任後の監視と対話)
@@ -234,16 +218,10 @@ PR 作成の報告を受けたらマージ可否を判断する(関所とマー�
 - MUST: 関所を通らずに返った PR は、未解決の review thread が 1 件以上なら CI を待たずに即エスカレーションし(差し戻すか報告する)、0 件なら required checks の完了を待ち、`DIRTY` なら rebase/merge を差し戻すかエスカレーションする[W-110][W-111][W-112]
 
 #### 差し戻しの渡し方
-- MUST: レビュー指摘の各 thread を判定(直す・一部直す・直さない)し、作業記憶の `<YYYYMMDD>-verdict-<branch-slug>.md` に場所・thread id(`reviewThreads(first:100){nodes{id isResolved line}}`)・判定・やること(足すテスト込み)の表で書く[W-113]
-- MUST: 判定表の手順に、返信と resolve(`gh api graphql` の `addPullRequestReviewThreadReply`・`resolveReviewThread`)、amend しないコミット、PR 本文の更新、`ci_wait.sh` の CI 待ち、【報告】の push を書く[W-114]
-- MUST: 差し戻しは手順5(1)で(W-089 の 300,000 の確認を含む)1 行で送り、起動プロンプトは「<判定表の絶対パス> をあなた自身が読み(サブエージェントに委任しない)、PR #<番号> のレビュー対応として忠実に実行してください。」にする[W-115]
-- SHOULD: 「直さない」は理由を返信して resolve させ、仕様の読み違いの指摘は docstring や docs の明文化で応える[W-116]
+- MUST: 差し戻すときは `templates/verdict.md` を Read して作業記憶に `<YYYYMMDD>-verdict-<branch-slug>.md` を作り、手順5(1)で(W-089 の 300,000 の確認を含む)1 行のプロンプトを送る[W-113][W-114][W-115][W-116]
 
 ### 7. 自己更新(Self-update)
-SOP に還流する知見(作業者の気づき・`/wtclean` の供養・運用ミス)の置き場は、機械強制層(`*.sh`・`*.py`・`tools/*`・hook)→ 実務代行層(`agents/secretary.md`)→ オンデマンド参照層(`references/`・`templates/`)→ 常駐判断層(毎回踏む判断分岐のみ。本体の 25,000 バイト・300 行以内)の順で決める。
-- MUST: 「再発しうる」かつ「タスク横断的」な知見だけを、上の順で決めた置き場への diff 案として Issue 化する[W-117][W-118]
-- MUST: Issue 本文に、llm/context/outcomes.md(未整備なら Issue #395)の外部アウトカム①-③のどれに効くか(無ければ『プロセス改善のみ』)を 1 行で書く[W-119]
-- MUST: 実装は issue-first → 委任 → PR → 人間レビュー・マージの既存ゲートを通す[W-120]
+- MUST: SOP に還流する知見(作業者の気づき・`/wtclean` の供養・運用ミス)を Issue にするときは、`references/self_update.md` を Read して置き場の順と Issue の書き方に従う[W-117][W-118][W-119][W-120]
 - MUST NOT: 司令塔・作業者が自分でマージしない[W-121]
 - MUST: 本体の決まりを変えるときは、`references/constraints.md` の同じ番号の全文を同じ PR で直す。決まりを足すときは、続きの番号を両方に足す
 

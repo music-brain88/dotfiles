@@ -31,7 +31,7 @@ worktree ルートに以下の6点セットで書く:
 - (f) 読んだ範囲の要点: 後任が要る file:line と、そこから読み取った規則の要点。後任が同じファイルを読み直さずに済むように書く
 
 **Constraints:**
-- **MUST**: 6点とも省略しない((c)(d) は特に後任の手戻りを防ぐ。(d) と (f) を file:line で書く理由は、手順4の「指示書と申し送りを file:line で書く」参照)
+- **MUST**: 6点とも省略しない((c)(d) は特に後任の手戻りを防ぐ。(d) と (f) を file:line で書く理由は、`templates/worker-brief.md` の前書きの「指示書と申し送りを file:line で書く」参照)
 - **MUST**: HANDOFF.md はコミットに含めない(dotfiles を配備した機械では、グローバルの ignore が HANDOFF.md を除外する。仕組みは下記「HANDOFF.md のライフサイクル」参照)。
 
 ## 後任ブリーフ(新 worker へ)
