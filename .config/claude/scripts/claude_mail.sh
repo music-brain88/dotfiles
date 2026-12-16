@@ -29,21 +29,25 @@
 # Usage / 使い方:
 #   claude_mail.sh send <address> <document> <subject>
 #     Put a bell, then sync. <document> must be an existing .md file inside
-#     AgentMemory/workbench/ of the vault. The value is still v1.
+#     AgentMemory/workbench/ of the vault. The value is v2 and names this
+#     machine, so list on this machine does not show the bell; list --all does.
 #     呼び鈴を置いて同期する。<document> は、vault の AgentMemory/workbench/ の
-#     中に実在する md に限る。値は今も v1 で書く。
+#     中に実在する md に限る。値は v2 で書き、この機械の名前を入れる。そのため、
+#     この機械の list には出ない。見るときは list --all を使う。
 #   claude_mail.sh post <consult|report> <sender> <subject>
 #     Put a letter for this place's commander-<project>, with no document and
 #     no sync. The project comes from the main repository even in a linked
 #     worktree, and the vault is not needed. <sender> is the name the commander
 #     wrote into the worker's brief: letters, digits, ".", "_" and "-" only.
 #     herdr shows the decision maker a notification for a consult, and for a
-#     letter that could not be put.
+#     letter that could not be put. One that herdr did not show (rate limited,
+#     for example) is reported on stderr and not retried.
 #     この場所の commander-<project> あてに手紙を置く。文書は付けず、同期もしない。
 #     linked worktree の中でも元のリポジトリの project あてになり、vault は要らない。
 #     <差出人> は、司令塔が worker の作業指示に埋めた名前で、英数字と「.」「_」「-」
 #     だけを受ける。【相談】を置いたときと、手紙を置けなかったときは、herdr の通知で
-#     決定者に知らせる。
+#     決定者に知らせる。herdr が出さなかった通知(回数の制限など)は、stderr で
+#     知らせ、再送しない。
 #   claude_mail.sh list [--to <address>] [--no-sync] [--kind <kinds>] [--max <n>]
 #                       [--session <id>]
 #     Print the mail of one address: bells from other machines and letters from
@@ -86,8 +90,11 @@
 #     呼び鈴か手紙を 1 件消して同期する。文書は vault に残る。
 #
 # Output / 出力:
-#   stdout: send: "sent <address> <key>" / post: "posted <address> <key>"
-#           ack: "acked <address> <key>"
+#   stdout: send: "sent <address> <key>", then, once synced, one line saying
+#           that list on this machine does not show it
+#           send: 「sent <宛先> <キー>」。同期できたら、次の行で、この機械の list
+#           には出ないことを知らせる
+#           post: "posted <address> <key>" / ack: "acked <address> <key>"
 #           list: one line per bell or letter, oldest first; nothing when there
 #                 is none / 1 件を 1 行で、古い順に出す。無ければ何も出さない
 #   stderr: one line per problem, starting with "claude_mail.sh: "
@@ -331,7 +338,9 @@ find_machine() {
 # ---------------------------------------------------------------------------
 # notify <title> <body>
 notify() {
-  local out rc=0
+  local out reason rc=0
+  local not_shown_re='"shown"[[:space:]]*:[[:space:]]*false'
+  local reason_re='"reason"[[:space:]]*:[[:space:]]*"([^"]+)"'
   if ! command -v herdr >/dev/null 2>&1; then
     printf 'claude_mail.sh: herdr が無いので、決定者に通知できなかった\n' >&2
     return 0
@@ -340,9 +349,26 @@ notify() {
     printf 'claude_mail.sh: timeout コマンドが無いので、決定者に通知しなかった\n' >&2
     return 0
   fi
-  # --body=: a subject may start with "-" / 用件は「-」で始まりうる
-  out="$(timeout -k 1 "$notify_limit" herdr notification show --sound request "--body=$2" "$1" 2>&1 </dev/null)" || rc=$?
-  [ "$rc" -eq 0 ] || printf 'claude_mail.sh: herdr notification show が%s。決定者に通知できなかった\n' "$(why "$rc" "$out")" >&2
+  # herdr 0.9.5 takes the title first and each value as a separate argument. A
+  # body that starts with "-" is still read as the value (observed, #955).
+  # herdr 0.9.5 は、題を最初に、オプションの値を別の引数で受ける。「-」で始まる
+  # 本文も値として読む(実物で観測。#955)。
+  out="$(timeout -k 1 "$notify_limit" herdr notification show "$1" --body "$2" --sound request 2>&1 </dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'claude_mail.sh: herdr notification show が%s。決定者に通知できなかった\n' "$(why "$rc" "$out")" >&2
+    return 0
+  fi
+  # herdr exits 0 even when it shows nothing. No retry: a consult stays in the
+  # mailbox, and the exit code of post tells the worker about an unplaced letter.
+  # Read without jq, which this machine may lack.
+  # herdr は、通知を出さなくても 0 で終わる。再送はしない。【相談】は郵便受けに残り、
+  # 置けなかった手紙は post の終了コードで worker に伝わるためである。jq は無い機械が
+  # あるので使わない。
+  if [[ "$out" =~ $not_shown_re ]]; then
+    reason='不明'
+    ! [[ "$out" =~ $reason_re ]] || reason="$(printable "${BASH_REMATCH[1]}")"
+    printf 'claude_mail.sh: herdr が通知を出さなかった(理由: %s)。決定者に通知できなかった\n' "$reason" >&2
+  fi
 }
 
 notify_unplaced() {
@@ -523,18 +549,19 @@ cmd_send() {
 
   from="$addr_prefix$project"
   [[ "$from" =~ $addr_re ]] || stop 2 "差出人の名前を作れない($(printable "$from"))"
+  find_machine
   need_atuin
   new_key "$from"
-  # Still v1: a machine whose claude_mail.sh predates v2 would show a v2 value
-  # as broken. #950 switches send to v2, after every machine reads v2.
-  # 今も v1 で書く。v2 より前の claude_mail.sh が動く機械は、v2 の値を壊れた値として
-  # 出すためである。send を v2 に切り替えるのは、全部の機械に v2 を読む側を配備した
-  # 後の #950 である。
-  value="v1"$'\t'"$from"$'\t'"$time"$'\t'"$doc_rel"$'\t'"$subject"
+  value="v2"$'\t'"$from"$'\t'"$time"$'\t'"$machine"$'\t'notice$'\t'"$doc_rel"$'\t'"$subject"
   kv set -n "$ns_prefix$addr" -k "$key" "$value" || rc=$?
   [ "$rc" -eq 0 ] || stop 3 "atuin kv set が$(why "$rc" "$(cat "$err_file")")。$(timed_out "$rc" && printf '呼び鈴を置けたかどうかは分からない' || printf '呼び鈴は置いていない')"
   printf 'sent %s %s\n' "$addr" "$key"
   sync_now || stop 4 "$sync_error。呼び鈴はこの機械に置いた。次の atuin sync で相手に届くので、送り直さない(送り直すと 2 通になる)"
+  # visible_here hides it here, even from a commander of another project on this
+  # machine: that commander could ack a bell meant for another machine.
+  # visible_here は、この機械の別のプロジェクトの司令塔にも出さない。出すと、別の
+  # 機械あての呼び鈴を、その司令塔が先に ack で消しうるためである。
+  printf 'この呼び鈴は、同じ機械の list には出ない(見るときは list --all)\n'
   finish 0
 }
 

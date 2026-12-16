@@ -139,15 +139,41 @@ chmod +x "$root/bin/atuin"
 # ---------------------------------------------------------------------------
 # Fake herdr / 偽の herdr
 # The real herdr is never called, so no notification reaches the user's screen.
-# Every call appends its arguments to $FAKE_LOCAL/herdr; FAKE_HERDR_FAIL=1 fails.
+# Every call appends its arguments to $FAKE_LOCAL/herdr.
+# It parses the arguments as herdr 0.9.5 does (observed on 2026-12-16, #955):
+# the first one is the title whatever it looks like, and each option takes the
+# next argument as its value, even one that starts with "-". Anything else,
+# "--body=value" included, exits 2 with "unknown option".
+# FAKE_HERDR_FAIL=1 fails; FAKE_HERDR_NOT_SHOWN=1 exits 0 without showing.
 # 実物の herdr は呼ばないので、利用者の画面に通知は出ない。呼ばれるたびに引数を
-# $FAKE_LOCAL/herdr に足す。FAKE_HERDR_FAIL=1 で失敗する。
+# $FAKE_LOCAL/herdr に足す。
+# 引数は herdr 0.9.5 と同じ規則で読む(2026-12-16 に観測。#955)。最初の引数は、
+# どんな形でも題として取る。オプションは次の引数を値に取り、「-」で始まる値も受ける。
+# 「--body=値」を含むほかの形は、「unknown option」を出して終了コード 2 で終わる。
+# FAKE_HERDR_FAIL=1 で失敗し、FAKE_HERDR_NOT_SHOWN=1 で、通知を出さずに 0 で終わる。
 # ---------------------------------------------------------------------------
 cat >"$root/bin/herdr" <<'EOF'
 #!/usr/bin/env bash
 mkdir -p "$FAKE_LOCAL"
 printf '%s\n' "$*" >>"$FAKE_LOCAL/herdr"
+[ "${1:-} ${2:-}" = 'notification show' ] || exit 2
+shift 2
+[ "$#" -gt 0 ] || { echo 'missing title' >&2; exit 2; }
+shift
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --body | --sound)
+      [ "$#" -ge 2 ] || { printf 'missing value for %s\n' "$1" >&2; exit 2; }
+      shift 2
+      ;;
+    *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
 [ -z "${FAKE_HERDR_FAIL:-}" ] || { echo 'Error: herdr is not running' >&2; exit 1; }
+shown=true
+reason=shown
+[ -z "${FAKE_HERDR_NOT_SHOWN:-}" ] || { shown=false; reason=rate_limited; }
+printf '{"id":"cli:notification:show","result":{"reason":"%s","shown":%s,"type":"notification_show"}}\n' "$reason" "$shown"
 EOF
 chmod +x "$root/bin/herdr"
 export PATH="$root/bin:$PATH"
@@ -268,19 +294,34 @@ test_send_list_ack_across_two_machines() {
   assert_no_err
   local key
   key="$(sent_key "$out")"
+  [ "$out" = "sent commander-beta $key"$'\n''この呼び鈴は、同じ機械の list には出ない(見るときは list --all)' ] \
+    || flunk 'unexpected stdout'
   [[ "$key" =~ ^[0-9]{8}-[0-9]{6}-commander-alpha-[0-9a-f]{8}$ ]] || flunk "unexpected key: $key"
   [ "$(calls | sed -n 1p)" = "$(calls | grep '^kv set -n mail-commander-beta -k ')" ] || flunk 'set must come first'
   [ "$(calls | sed -n 2p)" = 'sync' ] || flunk 'sync must follow set'
   [ "$(lines "$(calls)")" -eq 2 ] || flunk "unexpected calls: $(calls)"
+  # The machine that sent it hides it from list, not from list --all.
+  # 送った機械では、list には出ず、list --all には出る。
+  run "$beta" list
+  assert_exit 0
+  assert_no_out
+  assert_no_err
+  run "$beta" list --all
+  assert_out_has $'commander-beta\t連絡\tcommander-alpha\thost-A\t'
 
   on_machine B
   run "$beta" list
   assert_exit 0
   assert_no_err
   [ "$(lines "$out")" -eq 1 ] || flunk 'one bell must be one line'
-  assert_out_has "呼び鈴 $key 宛先=commander-beta 差出人=commander-alpha 時刻=20"
+  assert_out_has "呼び鈴 $key 宛先=commander-beta 差出人=commander-alpha 機械=host-A 時刻=20"
   assert_out_has "文書=$doc 用件=この文書を読んでほしい"
   assert_out_has "bash ~/.claude/scripts/claude_mail.sh ack commander-beta $key"
+  run "$beta" list --all
+  assert_exit 0
+  [ "$(lines "$out")" -eq 2 ] || flunk '--all must show the header and the bell'
+  assert_out_has $'commander-beta\t連絡\tcommander-alpha\thost-A\t'
+  assert_out_has $'\tこの文書を読んでほしい'
 
   run "$beta" ack commander-beta "$key"
   assert_exit 0
@@ -292,8 +333,9 @@ test_send_list_ack_across_two_machines() {
   assert_no_out
   [ -f "$doc" ] || flunk 'the document must stay'
 
+  # --all, because list on A never shows it / A の list には元から出ないので、--all で見る
   on_machine A
-  run "$alpha" list --to commander-beta
+  run "$alpha" list --all
   assert_exit 0
   assert_no_out
 }
@@ -321,6 +363,7 @@ test_list_reads_only_its_own_address() {
   new_case
   run "$beta" send commander-alpha "$doc" 'alpha あて'
   run "$alpha" send commander-beta "$doc" 'beta あて'
+  on_machine B
   run "$beta" list
   assert_out_has 'beta あて'
   assert_out_lacks 'alpha あて'
@@ -359,6 +402,7 @@ test_order_does_not_depend_on_the_time_zone() {
   assert_exit 0
   FAKE_EPOCH=1795478425 run_in "$alpha" env TZ=UTC0 "PATH=$case_dir/bin:$PATH" bash "$mail" send commander-beta "$doc" '後'
   assert_exit 0
+  on_machine B
   run "$beta" list
   assert_exit 0
   [[ "$(sed -n 1p <<<"$out")" == *'時刻=2026-11-24T09:00:15+0900 '*'用件=先 '* ]] || flunk 'the bell sent first must come first'
@@ -378,6 +422,7 @@ test_two_sends_in_the_same_second_do_not_collide() {
   k2="$(sent_key "$out")"
   [[ "$k1" == 20261124-000015-* && "$k2" == 20261124-000015-* ]] || flunk "the fake date did not take effect: $k1 $k2"
   [ "$k1" != "$k2" ] || flunk 'the keys collide'
+  on_machine B
   run "$beta" list
   [ "$(lines "$out")" -eq 2 ] || flunk 'both bells must be there'
 }
@@ -420,7 +465,7 @@ test_value_holds_no_body_and_a_vault_relative_path() {
   local value
   value="$(cat "$FAKE_LOCAL/state/mail-commander-beta/$(sent_key "$out")")"
   [ "$(lines "$value")" -eq 1 ] || flunk 'the value must be one line'
-  [[ "$value" == v1$'\t'commander-alpha$'\t'20*$'\t'AgentMemory/workbench/alpha/20261124-handoff-x.md$'\t'用件 ]] || flunk "unexpected value: $value"
+  [[ "$value" == v2$'\t'commander-alpha$'\t'20*$'\t'host-A$'\t'notice$'\t'AgentMemory/workbench/alpha/20261124-handoff-x.md$'\t'用件 ]] || flunk "unexpected value: $value"
   [[ "$value" != *本文* && "$value" != *"$HOME"* ]] || flunk "the value leaks the body or a local path: $value"
 }
 
@@ -552,6 +597,7 @@ test_document_that_is_not_a_regular_md_is_not_offered_to_the_reader() {
   run "$alpha" send commander-beta "$doc" '用件'
   printf 'x\n' >"$vault/AgentMemory/workbench/alpha/note.txt"
   ln -sfn note.txt "$doc"
+  on_machine B
   run "$beta" list
   assert_exit 0
   assert_out_has '文書が通常の md ファイルではない。読まない'
@@ -598,6 +644,7 @@ test_document_may_be_relative_and_of_another_project() {
   (cd "$alpha" && ln -s "$vault/AgentMemory/workbench/beta" wb)
   run "$alpha" send commander-beta 'wb/日本語 の名前.md' '用件'
   assert_exit 0
+  on_machine B
   run "$beta" list
   assert_out_has "文書=$vault/AgentMemory/workbench/beta/日本語 の名前.md 用件"
 }
@@ -650,6 +697,7 @@ test_ack_refuses_bad_and_unknown_keys() {
   run "$beta" ack commander-alpha "$key"
   assert_exit 1
   assert_untouched
+  on_machine B
   run "$beta" list
   assert_out_has "$key"
 }
@@ -662,6 +710,7 @@ test_ack_deletes_only_one_bell() {
   run "$alpha" send commander-beta "$doc" '2 通目'
   run "$beta" ack commander-beta "$key"
   assert_exit 0
+  on_machine B
   run "$beta" list
   assert_out_lacks '1 通目'
   assert_out_has '2 通目'
@@ -691,7 +740,9 @@ assert_list_gives_up() { # <reason>
 
 test_list_when_sync_fails() {
   new_case
-  run "$alpha" send commander-beta "$doc" '用件'
+  # A v1 bell is visible here, so no output means that list gave up.
+  # v1 の呼び鈴はここで見えるので、何も出ないことは、list が諦めたことを表す。
+  raw_set mail-commander-beta 20261124-090015-commander-alpha-00000001 "$(v1 '用件')"
   FAKE_SYNC=fail run "$beta" list
   assert_list_gives_up 'atuin sync が失敗した(終了コード 1: Error: could not connect to the server)'
 }
@@ -876,6 +927,16 @@ test_send_and_ack_without_atuin() {
   assert_one_err_line
 }
 
+test_send_refuses_a_machine_name_that_breaks_the_value() {
+  new_case
+  CLAUDE_MAIL_MACHINE='bad name' run "$alpha" send commander-beta "$doc" '用件'
+  assert_exit 2
+  assert_no_out
+  assert_one_err_line
+  assert_err_has 'この機械の名前を値に書けない'
+  assert_untouched
+}
+
 test_send_when_kv_set_fails() {
   new_case
   FAKE_KV_FAIL='set' run "$alpha" send commander-beta "$doc" '用件'
@@ -898,6 +959,7 @@ test_send_when_sync_fails_keeps_the_bell_for_the_next_sync() {
   FAKE_SYNC=fail run "$alpha" send commander-beta "$doc" '用件'
   assert_exit 4
   assert_out_has 'sent commander-beta '
+  [ "$(lines "$out")" -eq 1 ] || flunk 'only a synced send explains where it shows'
   assert_one_err_line
   assert_err_has '送り直さない'
   atuin sync >/dev/null
@@ -1008,7 +1070,7 @@ test_post_consult_notifies_the_decision_maker() {
   local key
   key="$(posted_key "$out")"
   [ "$(lines "$(herdr_calls)")" -eq 1 ] || flunk "one notification: $(herdr_calls)"
-  [ "$(herdr_calls)" = 'notification show --sound request --body=claude-w1: A と B のどちらにするか。推奨は A 【相談】commander-beta あて' ] \
+  [ "$(herdr_calls)" = 'notification show 【相談】commander-beta あて --body claude-w1: A と B のどちらにするか。推奨は A --sound request' ] \
     || flunk "unexpected notification: $(herdr_calls)"
   run "$beta" list --no-sync
   assert_out_has "【相談】 $key 宛先=commander-beta 差出人=claude-w1"
@@ -1076,9 +1138,12 @@ test_post_refusals_notify_the_decision_maker() {
   assert_untouched
   [ -z "$(calls)" ] || flunk "atuin was called: $(calls)"
   [ "$(lines "$(herdr_calls)")" -eq 14 ] || flunk "every refusal must notify: $(herdr_calls)"
-  ! grep -qv '^notification show --sound request --body=.* claude_mail.sh: 手紙を置けなかった$' <<<"$(herdr_calls)" \
+  ! grep -qv '^notification show claude_mail.sh: 手紙を置けなかった --body .* --sound request$' <<<"$(herdr_calls)" \
     || flunk "unexpected notification: $(herdr_calls)"
-  grep -qF -- '--body=feat/x の【報告】: 差出人を拒否した(feat/x)' <<<"$(herdr_calls)" || flunk "the reason is missing: $(herdr_calls)"
+  grep -qF -- '--body feat/x の【報告】: 差出人を拒否した(feat/x)' <<<"$(herdr_calls)" || flunk "the reason is missing: $(herdr_calls)"
+  # A body that starts with "-" is passed as it is; herdr takes it as the value.
+  # 「-」で始まる本文も、そのまま渡す。herdr は値として受ける。
+  grep -qF -- '--body -x の【報告】: 差出人を拒否した(-x)' <<<"$(herdr_calls)" || flunk "a body starting with - is missing: $(herdr_calls)"
 }
 
 test_post_failures_notify_the_decision_maker() {
@@ -1115,6 +1180,22 @@ test_post_succeeds_when_the_notification_fails() {
   assert_err_has 'herdr notification show が失敗した(終了コード 1: Error: herdr is not running)。決定者に通知できなかった'
 }
 
+# herdr exits 0 even when it shows nothing / herdr は、通知を出さなくても 0 で終わる
+test_post_reports_a_notification_that_was_not_shown() {
+  new_case
+  FAKE_HERDR_NOT_SHOWN=1 run "$beta" post consult claude-w1 '用件'
+  assert_exit 0
+  assert_out_has 'posted commander-beta '
+  assert_one_err_line
+  assert_err_has 'herdr が通知を出さなかった(理由: rate_limited)。決定者に通知できなかった'
+  [ "$(lines "$(herdr_calls)")" -eq 1 ] || flunk "it must not retry: $(herdr_calls)"
+  # A refused letter keeps its own exit code / 拒否した手紙の終了コードも変えない
+  FAKE_HERDR_NOT_SHOWN=1 run "$beta" post report -x '用件'
+  assert_exit 1
+  assert_err_has '差出人を拒否した'
+  assert_err_has '(理由: rate_limited)'
+}
+
 test_post_names_this_machine_by_uname() {
   new_case
   run_in "$beta" env -u CLAUDE_MAIL_MACHINE bash "$mail" post report claude-w1 '用件'
@@ -1127,6 +1208,9 @@ test_post_names_this_machine_by_uname() {
 # ---------------------------------------------------------------------------
 # Which mail list shows / list が出す郵便
 # ---------------------------------------------------------------------------
+v1() { # v1 <subject>: a bell sent before send wrote v2 / send が v2 で書く前の呼び鈴
+  printf 'v1\tcommander-alpha\t2026-11-24T09:00:15+0900\tAgentMemory/workbench/alpha/20261124-handoff-x.md\t%s' "$1"
+}
 v2() { # v2 <sender> <machine> <kind> <document> <subject>
   printf 'v2\t%s\t2026-11-24T09:00:15+0900\t%s\t%s\t%s\t%s' "$@"
 }
@@ -1134,7 +1218,7 @@ v2() { # v2 <sender> <machine> <kind> <document> <subject>
 test_list_shows_letters_of_this_machine_and_bells_of_others() {
   new_case
   run "$beta" post report w-a 'A の報告'
-  run "$alpha" send commander-beta "$doc" 'v1 の連絡'
+  raw_set mail-commander-beta 20261124-090000-commander-alpha-00000003 "$(v1 'v1 の連絡')"
   raw_set mail-commander-beta 20261124-090001-commander-alpha-00000001 "$(v2 commander-alpha host-A notice '' 'A からの連絡')"
   on_machine B
   run "$beta" post report w-b 'B の報告'
@@ -1603,6 +1687,7 @@ test_hook_entry_shows_bells_and_reasons_on_stdout() {
   assert_exit 0
   assert_no_out
   run "$alpha" send commander-beta "$doc" '用件'
+  on_machine B
   run_in "$beta" sh -c "$command"
   assert_exit 0
   assert_out_has '用件=用件'
