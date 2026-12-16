@@ -1,6 +1,6 @@
 # claudia-memory
 
-An MCP server (stdio) that reads and writes the AgentMemory vault, so that MCP clients without Claude Code's memory wiring can use the same memory
+An MCP server (stdio, and HTTP on 127.0.0.1) that reads and writes the AgentMemory vault, so that MCP clients without Claude Code's memory wiring can use the same memory
 
 claudia-memory は、AgentMemory(Obsidian vault の中に置いた、エージェントの記憶)を MCP で読み書きさせる関所である。Claude Code は、記憶のフォルダを毎セッション自動で読む。Claude デスクトップ版の Chat やプロジェクトは、この配線を持たない。claudia-memory は、そういうクライアントが同じ記憶を読み、同じ規則で書くための口になる。
 
@@ -131,7 +131,9 @@ AgentMemory のルートは、次の順で決まる。
 
 ルートが実在しないときは、標準エラーに理由を書いて、終了コード 1 で終わる。
 
-claudia-memory は、標準入力から 1 行に 1 つの JSON-RPC メッセージを読み、返事を標準出力に 1 行で書く。対応するメソッドは `initialize`・`ping`・`tools/list`・`tools/call` である。
+サブコマンドを付けずに起動すると、claudia-memory は標準入出力で MCP を話す。`claudia-memory serve` で起動すると、HTTP で話す(「HTTP の口」を参照)。
+
+標準入出力の口では、標準入力から 1 行に 1 つの JSON-RPC メッセージを読み、返事を標準出力に 1 行で書く。対応するメソッドは `initialize`・`ping`・`tools/list`・`tools/call` である。
 
 ## クライアントの設定
 
@@ -195,9 +197,93 @@ claudia-memory: call tool=claudia_memory_revise result=refused reason=stale path
 
 サーバーは、記録をファイルに書かない。保存は、サーバーを起動した側が行う。Claude デスクトップ版は、MCP サーバーごとのログファイル(`~/.config/Claude/logs/mcp-server-claudia-memory.log`)を持つ。デスクトップ版がこのファイルに標準エラーを書くことは、まだ確かめていない。
 
+## HTTP の口
+
+`claudia-memory serve` は、HTTP で MCP を話す口を起動する。標準入出力の口は、サーバーを子プロセスとして起動するクライアントからしか使えない。HTTP の口は、前段にトンネルを置いて、別の端末の Claude アプリからも使えるようにするための口である。トンネルの設定はまだ入っていない(Issue #911)。
+
+```bash
+claudia-memory serve --token-file <ファイル> [--root <フォルダ>] [--port <番号>] [--enable <ツール>]...
+```
+
+| 引数 | 意味 |
+|---|---|
+| `--token-file` | トークンを書いたファイルのパス。省けない。前後の空白と改行は除いて読む |
+| `--root` | AgentMemory のルート。決まり方は標準入出力の口と同じである |
+| `--port` | 待つポート。省くと 7911 になる。0 を渡すと OS が空いているポートを選び、起動の行(`http listening=127.0.0.1:<番号>`)に出す |
+| `--enable` | 有効にする書き込みのツール。省くと、読み出しの `claudia_memory_recall` だけが有効になる |
+
+引数が正しくないときは、理由を標準エラーに書いて終了コード 2 で終わる。トークンのファイルを読めないときと、トークンが 32 文字より短いときも同じである。トークンの値は、どこにも出さない。
+
+### 待つ場所と守り
+
+HTTP の口は `127.0.0.1` だけで待つ。待つアドレスを変える引数は無い。TLS は扱わず、前段のトンネルに任せる。MCP の口のパスは `/mcp` である。
+
+サーバーは、届いた要求を次の順に検査する。1 つでも通らなければ、その段の状態コードを返して接続を閉じる。1 から 5 までは、本文を読む前に検査する。
+
+1. `Authorization: Bearer <トークン>` が 1 つだけあり、トークンが一致すること。通らなければ 401 を返す。パスやメソッドの誤りより先に見るので、トークンを持たない相手には、それらが合っているかどうかも分からない。
+2. `Origin` ヘッダーが無いこと。あれば 403 を返す。ブラウザは `Origin` を付け、ブラウザ以外のクライアントは普通は付けない。この口をブラウザから使う相手はいないので、付いている要求をすべて断る。
+3. パスが `/mcp` で、メソッドが `POST` であること。通らなければ 404 か 405 を返す。SSE とセッションを提供しないので、`GET` と `DELETE` にも 405 を返す。
+4. `MCP-Protocol-Version` ヘッダーが、無いか、`2025-11-25` か `2025-06-18` であること。通らなければ 400 を返す。
+5. `Content-Length` が数字 1 つで、256 KiB 以下であること。重複や数字以外は 400、大きすぎれば 413、無ければ 411 を返す。`Transfer-Encoding`(chunked)は受け付けない。
+6. 本文が JSON-RPC の 1 つのメッセージであること。通らなければ 400 を返す。配列(バッチ)は、中身をばらさずに全体を断る。
+
+トークンは、どちらもハッシュにしてから、すべてのバイトを比べる。かかる時間の差から、トークンの中身が漏れないようにするためである。
+
+1 つの接続で受ける要求は 1 つだけで、返事を送ったら必ず閉じる。ヘッダーは 16 KiB までである。要求を読み終える期限は 10 秒で、read 1 回ごとではなく要求全体に効く。返事を書き終える期限も 10 秒である。同時に処理する接続は 8 本までで、超えた分は待たせずに 503 で断る。
+
+### この口で使えるツール
+
+標準入出力の口と違い、HTTP の口では、有効にしたツールだけが使える。有効でないツールは、呼び出しを拒否し、`tools/list` にも出さない。
+
+`--enable` で有効にできるのは `claudia_memory_remember` だけである。有効にしても、足せる枝は `home` だけになる。`branch` は省くか `home` を渡す。それ以外の値は、空文字や文字列でない値も含めて、すべて拒否する。`claudia_memory_revise` と `claudia_memory_propose_core_change` は、書ける範囲を `home/` に絞る検査がまだ無いので、有効にできない。
+
+### 対応する MCP のバージョン
+
+HTTP の口は、MCP の Streamable HTTP のうち、`initialize` で握手するバージョン(2025-11-25 と 2025-06-18)を話す。`initialize` がほかのバージョンを求めてきたときは、2025-11-25 を返す。
+
+2026-07-28 のバージョンは握手を廃止したので、話せない。`MCP-Protocol-Version: 2026-07-28` の付いた要求には、平文の 400 を返す。新旧の両方を話すクライアントは、この返事を見て `initialize` からやり直すと、2026-07-28 の仕様書に書いてある。2026-07-28 のバージョンだけを話すクライアントは使えない。
+
+### 常駐のサービスとトークンの作り方
+
+native の構成では、`nix/modules/claudia-memory.nix` が systemd の user service `claudia-memory.service` を足す。サービスは `127.0.0.1:7911` で待ち、`claudia_memory_remember` を有効にする。トークンのファイル(`~/.config/claudia-memory/token`)か AgentMemory のフォルダが無い機械では、サービスは失敗にならず、起動が見送られる。
+
+トークンは、次のコマンドで作る。値は画面にもシェルの履歴にも残らない。ファイルの権限は 600 になる。
+
+```bash
+openssl rand -hex 32 | install -D -m 600 /dev/stdin ~/.config/claudia-memory/token
+```
+
+`mise run nix:switch` の後でトークンを作ったときと、トークンを作り直したときは、サービスを起動し直す。
+
+```bash
+systemctl --user restart claudia-memory
+```
+
+systemd はトークンを `LoadCredential` でサービスに渡す。サービスからは、ホームフォルダのうち AgentMemory だけが見える。
+
+### `curl` で確かめる
+
+トークンをコマンドの引数に書くと、ほかのプロセスから見える。次の形なら、`curl` は標準入力からヘッダーを読むので、引数には出ない。
+
+```bash
+sed 's/^/Authorization: Bearer /' ~/.config/claudia-memory/token |
+  curl -sS -H @- -H 'Content-Type: application/json' http://127.0.0.1:7911/mcp \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"claudia_memory_recall","arguments":{}}}'
+```
+
+### HTTP の口の記録
+
+HTTP の口でも、ツールの呼び出しごとに、「呼び出しを確かめる」と同じ形の 1 行を標準エラーに出す。サービスで動かしているときは、systemd のジャーナルが時刻を付けて保存する。読むコマンドは `journalctl --user -u claudia-memory` である。
+
+この口の制限で拒否した呼び出しには、`reason` に `not-enabled`(有効でないツール)か `branch-not-allowed`(`home` 以外の枝)が付く。ツールに届く前に断った要求は、次の形で出す。トークンと要求の中身は出さない。
+
+```
+claudia-memory: http result=refused status=401 reason=token
+```
+
 ## 構成
 
-規則を持つ部分を、運び方から切り離してある。後で HTTP の口や別の保存先を足すときに、規則を持つ部分をそのまま使うためである。
+規則を持つ部分を、運び方から切り離してある。標準入出力の口と HTTP の口が同じ規則を使い、後で別の保存先を足すときにも、規則を持つ部分をそのまま使うためである。
 
 | ファイル | 役目 |
 |---|---|
@@ -206,7 +292,11 @@ claudia-memory: call tool=claudia_memory_revise result=refused reason=stale path
 | `src/frontmatter.rs` | frontmatter の最小の読み書き。索引を作るスクリプトと同じ読み方で、触らない行をそのまま書き戻す |
 | `src/write.rs` | 書き込み。記憶を足す・直す・起案を置く、の 3 つと、4 つの規則を持つ。時刻を知らない(今日の日付は引数で受け取る) |
 | `src/mcp.rs` | MCP の口。JSON-RPC の 1 メッセージを受けて、返事を作る。ツールの呼び出しの記録の 1 行も作る。運び方と、記録の出し先を知らない |
-| `src/main.rs` | 標準入出力の口。引数を読み、1 行ずつ `mcp` に渡す。今日の日付を端末の時計から決める。呼び出しの記録を標準エラーに出す |
+| `src/gate.rs` | HTTP の口で使えるツールと枝の制限。`mcp` の手前と後ろに立つ。ソケットを知らない |
+| `src/endpoint.rs` | HTTP の要求の検査と、答え方の決まり。ソケットを知らない |
+| `src/token.rs` | トークンの読み込みと、定数時間の比較 |
+| `src/http.rs` | HTTP の待ち受け。接続の数、期限、大きさを管理する。ヘッダーの解釈には `httparse` を使う |
+| `src/main.rs` | 入り口と、標準入出力の口。引数を読み、`serve` なら HTTP の口を起動する。そうでなければ、1 行ずつ `mcp` に渡す。今日の日付を端末の時計から決める。呼び出しの記録を標準エラーに出す |
 
 ## 開発
 
@@ -219,4 +309,4 @@ nix build .#claudia-memory                      # リポジトリのルートで
 nix build .#checks.x86_64-linux.claudia-memory  # テストを Nix のサンドボックスの中で走らせる
 ```
 
-通しのテスト(`tests/cli.rs`)は、一時フォルダに小さな AgentMemory を作ってバイナリを起動する。本物の vault は読まない。
+通しのテストは、標準入出力の口が `tests/cli.rs`、HTTP の口が `tests/http.rs` にある。どちらも一時フォルダに小さな AgentMemory を作り、本物の vault は読まない。HTTP の口のテストは `127.0.0.1` だけで待ち、ポートは OS に選ばせる。
