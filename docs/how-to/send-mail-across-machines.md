@@ -14,7 +14,7 @@
 
 - 同じアカウントと同じ鍵で atuin に login している。login の手順は [sync-atuin-history-across-machines.md](./sync-atuin-history-across-machines.md) にあります。
 - vault が Obsidian Sync で同期されている。
-- この dotfiles を `mise run nix:switch` で反映している。
+- この dotfiles を `mise run nix:switch` で反映している。`send` は v2 の値を書くので、受け取る機械にも v2 を読める版(#946 以降)が要ります。
 
 ---
 
@@ -46,7 +46,9 @@ bash ~/.claude/skills/wtclose/close_gate.sh --where project
      '記憶を 1 件直した。読んで確かめてほしい'
    ```
 
-3. `send` が `sent commander-dotfiles <キー>` を出して終了コード 0 で終われば、呼び鈴は同期のサーバーまで届いています。
+3. `send` が `sent commander-dotfiles <キー>` を出して終了コード 0 で終われば、呼び鈴は同期のサーバーまで届いています。`send` は次の行で、この呼び鈴が同じ機械の `list` には出ないことも知らせます。
+
+> **📝 送った機械の `list` には出ません:** `list` と hook は、同じ機械から送った呼び鈴を出しません。宛先が同じ機械の別のプロジェクトの司令塔でも同じです。送った呼び鈴が残っているかを機械 A で確かめるときは、`bash ~/.claude/scripts/claude_mail.sh list --all` を実行します。
 
 `send` が受け付ける文書は、vault の `AgentMemory/workbench/` の中に実在する md だけです。用件は 600 バイト(日本語で約 200 字)までの 1 行です。`send` は、改行・タブなどの制御文字を含む用件を拒否します。用件は呼び鈴の値に入り、本文は値に入りません。
 
@@ -69,10 +71,10 @@ bash ~/.claude/scripts/claude_mail.sh list
 bash ~/.claude/scripts/claude_mail.sh list --to commander-dotfiles
 ```
 
-`list` は、先に `atuin sync` を実行してから、呼び鈴を 1 件 1 行で古い順に出します。キーの先頭の時刻は UTC で、`時刻=` は差出人の機械の時刻です。
+`list` は、先に `atuin sync` を実行してから、呼び鈴を 1 件 1 行で古い順に出します。キーの先頭の時刻は UTC で、`時刻=` は差出人の機械の時刻です。`機械=` は送った機械の名前で、v1 の古い呼び鈴には付きません。
 
 ```text
-呼び鈴 20261124-000015-commander-example-1a2b3c4d 宛先=commander-dotfiles 差出人=commander-example 時刻=2026-11-24T09:00:15+0900 文書=/home/user/Documents/Obsidian/AgentMemory/workbench/dotfiles/20261124-handoff-example.md 用件=記憶を 1 件直した。読んで確かめてほしい | 読んで対応したら: bash ~/.claude/scripts/claude_mail.sh ack commander-dotfiles 20261124-000015-commander-example-1a2b3c4d
+呼び鈴 20261124-000015-commander-example-1a2b3c4d 宛先=commander-dotfiles 差出人=commander-example 機械=machine-a 時刻=2026-11-24T09:00:15+0900 文書=/home/user/Documents/Obsidian/AgentMemory/workbench/dotfiles/20261124-handoff-example.md 用件=記憶を 1 件直した。読んで確かめてほしい | 読んで対応したら: bash ~/.claude/scripts/claude_mail.sh ack commander-dotfiles 20261124-000015-commander-example-1a2b3c4d
 ```
 
 呼び鈴は、本文より先に届くことがあります。そのとき `list` は「本文がまだ届いていない」と出し、呼び鈴を残します。司令塔は、Obsidian Sync が本文を運ぶのを待ってから、もう一度 `list` を実行します。
@@ -103,6 +105,7 @@ bash ~/.claude/scripts/claude_mail.sh ack commander-dotfiles 20261124-000015-com
 | `atuin sync が失敗した` | 利用者が `atuin status` で login とネットワークを確かめる |
 | `atuin sync が時間切れになった` | 司令塔が `atuin sync` を手で 1 回実行してから、`list` をもう一度実行する。上げる履歴が多いと、同期に時間がかかる |
 | `atuin sync が「Sync complete!」を出さずに終わった` | 利用者が `atuin sync` を手で実行し、出力を読む。未ログインか、atuin の出力の変更が考えられる |
+| `この機械の名前を値に書けない` | 利用者が、英数字と `.`・`_`・`-` だけの名前を環境変数 `CLAUDE_MAIL_MACHINE` に入れる |
 | `宛先を拒否した` | 司令塔が「宛先の決まり」の節のコマンドで、宛先の名前を確かめる |
 | `呼び鈴はこの機械に置いた`(終了コード 4) | 送り直さない。次の `atuin sync` で届く。送り直すと、同じ連絡が 2 通になる |
 | `文書が作業記憶の外を指している。読まない` | 司令塔はその文書を開かず、`ack` もしない。利用者に報告し、受け取る機械の作業記憶に置かれたリンクを確かめてもらう。呼び鈴は残る |
