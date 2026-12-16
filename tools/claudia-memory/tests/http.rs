@@ -493,7 +493,24 @@ fn start(
   fx: &Fixture,
   store: impl Store + Send + Sync + 'static,
   limits: Limits,
-  failures: usize,
+  mut failures: usize,
+) -> (SocketAddr, Log) {
+  start_accepting(fx, store, limits, move |listener| {
+    if failures > 0 {
+      failures -= 1;
+      return Err(io::Error::from_raw_os_error(24)); // EMFILE
+    }
+    listener.accept().map(|(stream, _)| stream)
+  })
+}
+
+/// 別のスレッドで、接続の受け取り方を差し替えたサーバーを動かす。
+/// Runs a server in a thread with its way of accepting connections replaced.
+fn start_accepting(
+  fx: &Fixture,
+  store: impl Store + Send + Sync + 'static,
+  limits: Limits,
+  mut accept: impl FnMut(&TcpListener) -> io::Result<TcpStream> + Send + 'static,
 ) -> (SocketAddr, Log) {
   let listener = TcpListener::bind("127.0.0.1:0").unwrap();
   let address = listener.local_addr().unwrap();
@@ -503,7 +520,6 @@ fn start(
   let log = Log::default();
   let sink = log.clone();
   thread::spawn(move || {
-    let mut failures = failures;
     let endpoint = Endpoint { token, gate };
     Server {
       endpoint: &endpoint,
@@ -512,13 +528,7 @@ fn start(
       log: &|line| sink.lock().unwrap().push(line.to_string()),
       limits,
     }
-    .run_with(|| {
-      if failures > 0 {
-        failures -= 1;
-        return Err(io::Error::from_raw_os_error(24)); // EMFILE
-      }
-      listener.accept().map(|(stream, _)| stream)
-    })
+    .run_with(|| accept(&listener))
   });
   (address, log)
 }
@@ -615,6 +625,34 @@ fn connections_over_the_limit_are_refused_at_once_and_slots_come_back() {
     wait_until_idle(address, 2);
   }
   assert!(log_without_busy(&log).is_empty());
+}
+
+/// 枠が無くて断るときも、既に届いている要求は読み捨てるので、503 は最後まで届く。要求の全体が届いたことを
+/// `peek` で確かめてからサーバーに渡し、届く順序で結果が変わらないようにする。
+/// A request that has already arrived is discarded before refusing it for lack of a slot, so the 503 gets through
+/// whole. `peek` confirms that all of it is there before the server gets the connection, so timing plays no part.
+#[test]
+fn a_client_refused_for_lack_of_a_slot_can_read_the_whole_503() {
+  let fx = Fixture::new();
+  let request = raw_post(TOKEN, &"a".repeat(20_000));
+  let size = request.len();
+  let mut accepted = 0;
+  let (address, _) = start_accepting(&fx, fs_store(&fx), limits(60_000, 1), move |listener| {
+    let (stream, _) = listener.accept()?;
+    accepted += 1;
+    if accepted == 2 {
+      let mut arrived = vec![0; size];
+      while stream.peek(&mut arrived)? < size {
+        thread::sleep(Duration::from_millis(1));
+      }
+    }
+    Ok(stream)
+  });
+  let _holding_the_only_slot = connect(address);
+  let mut refused = connect(address);
+  refused.write_all(request.as_bytes()).unwrap();
+  let answer = read_answer(&mut refused);
+  assert_eq!((answer.status, answer.body.as_str()), (503, "busy\n"));
 }
 
 /// 枠が `slots` 個とも空くのを待つ。 / Waits until all `slots` slots are free.

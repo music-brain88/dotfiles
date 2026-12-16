@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::endpoint::{Endpoint, Head, Reply};
+use crate::endpoint::{Endpoint, Head, Reply, MAX_BODY_BYTES};
 use crate::mcp::Context;
 use crate::store::Store;
 
@@ -128,14 +128,25 @@ impl Server<'_> {
     })
   }
 
-  /// 枠がいっぱいのときに断る。待ち受けのスレッドで行うので、決して待たない。
-  /// Refuses when every slot is taken. This runs on the accepting thread, so it never waits.
+  /// 枠がいっぱいのときに断る。待ち受けのスレッドで行うので、決して待たない。既に届いている分だけを、受け付ける
+  /// 要求の最大の大きさまで読み捨てる。理由は `drain` と同じである。断った後に届くデータは待たないので、503 が
+  /// 届かず、相手には接続の切断に見えることがある。待つには場所 (スレッドか接続の表) が要り、枠を使い切った
+  /// ときに仕事を増やすことになる。
+  /// Refuses when every slot is taken. This runs on the accepting thread, so it never waits: it discards only what
+  /// has already arrived, up to the largest request accepted, for the reason given at `drain`. Data arriving after
+  /// the refusal is not waited for, so the 503 may be lost and the client may see a dropped connection. Waiting
+  /// would take somewhere to wait (a thread, a table of connections): more work just when the slots are used up.
   fn turn_away(&self, mut stream: TcpStream) {
     let reply = Reply::refuse(503, "busy");
     self.log_refusal(&reply);
-    if stream.set_nonblocking(true).is_ok() {
-      let _ = stream.read(&mut [0; 4096]);
-      let _ = stream.write(&encode(&reply));
+    if stream.set_nonblocking(true).is_err() {
+      return;
+    }
+    let limit = self.limits.head_bytes + MAX_BODY_BYTES;
+    discard_arrived(&mut stream, limit);
+    let _ = stream.write(&encode(&reply));
+    if stream.shutdown(Shutdown::Write).is_ok() {
+      discard_arrived(&mut stream, limit);
     }
   }
 
@@ -329,6 +340,21 @@ fn drain(stream: &mut TcpStream) {
     match read_by(stream, &mut chunk, deadline) {
       Ok(0) | Err(_) => return,
       Ok(n) => discarded += n,
+    }
+  }
+}
+
+/// ノンブロッキングのソケットに既に届いている分を、`limit` まで読み捨てる。届いていない分は待たない。
+/// Discards what has already arrived on a non-blocking socket, up to `limit`, without waiting for more.
+fn discard_arrived(stream: &mut TcpStream, limit: usize) {
+  let mut chunk = [0; 8192];
+  let mut discarded = 0;
+  while discarded < limit {
+    match stream.read(&mut chunk) {
+      Ok(0) => return,
+      Ok(n) => discarded += n,
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(_) => return,
     }
   }
 }
