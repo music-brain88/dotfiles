@@ -39,6 +39,14 @@ impl Head {
       .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
       .map(|(_, value)| value.as_slice())
   }
+
+  /// 本文を送る前に、受け付けるかどうかの返事を待っているかどうか。
+  /// Whether the client waits for a go-ahead before sending the body.
+  pub fn expects_continue(&self) -> bool {
+    self
+      .values("expect")
+      .any(|v| v.eq_ignore_ascii_case(b"100-continue"))
+  }
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,6 +136,33 @@ impl Endpoint {
       return Err(Reply::refuse(400, "protocol-version"));
     }
     Ok(())
+  }
+
+  /// 本文の長さ。`admit` を通った要求にだけ呼ぶ。長さの読み方が前段と食い違うと、1 つの要求が 2 つに見える
+  /// 余地が生まれるので、迷う形 (重複、数字以外、`Transfer-Encoding` との併記) はすべて断る。
+  /// The body's length; only for requests `admit` let through. If this server and a proxy in front of it read the
+  /// length differently, one request could be taken for two, so every ambiguous form is refused: duplicates,
+  /// anything but digits, and `Transfer-Encoding` alongside.
+  pub fn body_length(&self, head: &Head) -> Result<usize, Reply> {
+    let mut lengths = head.values("content-length");
+    let first = lengths.next();
+    if head.values("transfer-encoding").next().is_some() {
+      return Err(match first {
+        Some(_) => Reply::refuse(400, "content-length"),
+        None => Reply::refuse(411, "length-required"),
+      });
+    }
+    let Some(length) = first else {
+      return Err(Reply::refuse(411, "length-required"));
+    };
+    if lengths.next().is_some() || length.is_empty() || !length.iter().all(u8::is_ascii_digit) {
+      return Err(Reply::refuse(400, "content-length"));
+    }
+    // 数字だけなので、読めないのは桁があふれたときに限る。 / Digits only, so a failure here means overflow.
+    match std::str::from_utf8(length).map(str::parse::<usize>) {
+      Ok(Ok(length)) if length <= MAX_BODY_BYTES => Ok(length),
+      _ => Err(Reply::refuse(413, "body-too-large")),
+    }
   }
 
   /// `Authorization: Bearer <トークン>` が 1 つだけあって、一致するかどうか。
@@ -324,6 +359,46 @@ mod tests {
     }
     for origin in ["https://claude.ai", "http://127.0.0.1", "null", ""] {
       assert_eq!(status_with("POST", "/mcp", &[("Origin", origin)]), 403);
+    }
+  }
+
+  #[test]
+  fn repeated_origins_are_refused() {
+    let twice = [
+      ("Origin", "https://a.example"),
+      ("origin", "https://b.example"),
+    ];
+    assert_eq!(status_with("POST", "/mcp", &twice), 403);
+  }
+
+  #[test]
+  fn only_one_plain_content_length_is_accepted() {
+    let length = |headers: &[(&str, &str)]| {
+      endpoint()
+        .body_length(&head("POST", PATH, headers))
+        .map_err(|r| r.status)
+    };
+    let max = MAX_BODY_BYTES.to_string();
+    assert_eq!(length(&[("Content-Length", "0")]), Ok(0));
+    assert_eq!(length(&[("content-length", &max)]), Ok(MAX_BODY_BYTES));
+    for bad in ["", "+5", "-1", "5, 5", "5 ", "0x5", "5.0", "\u{ff15}"] {
+      assert_eq!(length(&[("Content-Length", bad)]), Err(400), "{bad:?}");
+    }
+    let over = (MAX_BODY_BYTES + 1).to_string();
+    for big in [
+      over.as_str(),
+      "18446744073709551616",
+      "99999999999999999999999999",
+    ] {
+      assert_eq!(length(&[("Content-Length", big)]), Err(413), "{big}");
+    }
+    let same_twice = [("Content-Length", "5"), ("Content-Length", "5")];
+    assert_eq!(length(&same_twice), Err(400));
+    assert_eq!(length(&[]), Err(411));
+    for coding in ["chunked", "identity", ""] {
+      assert_eq!(length(&[("Transfer-Encoding", coding)]), Err(411));
+      let both = [("Content-Length", "5"), ("Transfer-Encoding", coding)];
+      assert_eq!(length(&both), Err(400), "{coding:?}");
     }
   }
 
