@@ -2,7 +2,7 @@
 name = "claudia-memory"
 version = "0.1.0"
 edition = "2021"
-description = "AgentMemory を MCP で読み書きさせる関所 (stdio) / An MCP gatekeeper (stdio) for reading and writing the AgentMemory vault"
+description = "AgentMemory を MCP で読み書きさせる関所 (stdio と、127.0.0.1 の HTTP) / An MCP gatekeeper (stdio, and HTTP on 127.0.0.1) for reading and writing the AgentMemory vault"
 license = "MIT"
 publish = false
 
@@ -13,6 +13,9 @@ serde_json = "1"
 sha2 = "0.10"
 # 記憶の modified に付ける、端末のタイムゾーンでの今日の日付に使う / Today's date in the local time zone, for `modified`
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# HTTP の要求のヘッダーの解釈に使う。接続の管理は src/http.rs が標準ライブラリで行う
+# Parses HTTP request heads; src/http.rs manages the connections with the standard library
+httparse = "1.10.1"
 
 [profile.release]
 strip = true

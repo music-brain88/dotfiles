@@ -52,6 +52,9 @@ in
     # AUR のビルドを chroot にするのは native 機だけ (Issue #743)
     # Native only: AUR builds move into a chroot here first (Issue #743)
     ./nix/modules/paru.nix
+    # claudia-memory の HTTP の口を常駐させるのは native 機だけ (Issue #911)
+    # Native only: the resident HTTP endpoint of claudia-memory (Issue #911)
+    ./nix/modules/claudia-memory.nix
   ]
   ++ lib.optionals (profile == "wsl") [ ./nix/modules/wsl.nix ];
 
