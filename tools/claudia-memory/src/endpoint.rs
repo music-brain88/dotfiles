@@ -190,6 +190,9 @@ impl Endpoint {
     let Some(object) = message.as_object() else {
       return invalid("the body must be a single JSON-RPC message, not a batch");
     };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+      return invalid("jsonrpc must be \"2.0\"");
+    }
     let is_response = object.contains_key("result") || object.contains_key("error");
     match (object.get("method"), object.get("id")) {
       // 通知と応答には、本文なしの 202 を返す。 / Notifications and responses get 202 with no body.
@@ -475,6 +478,11 @@ mod tests {
       recall.replace(r#""id":1"#, r#""id":[1]"#),
       recall.replace(r#""tools/call""#, r#"["tools/call"]"#),
       r#"{"jsonrpc":"2.0","id":1}"#.into(),
+      recall.replace(r#""jsonrpc":"2.0","#, ""),
+      recall.replace(r#""2.0""#, r#""1.0""#),
+      recall.replace(r#""2.0""#, "2.0"),
+      r#"{"method":"notifications/initialized"}"#.into(),
+      r#"{"id":1,"result":{}}"#.into(),
       "{}".into(),
       "null".into(),
       "".into(),
