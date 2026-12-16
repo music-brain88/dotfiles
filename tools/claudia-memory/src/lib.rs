@@ -6,8 +6,11 @@
 //! The rule-bearing parts (store, recall, write) are kept apart from the transport (mcp, and stdio in main),
 //! so an HTTP transport or another storage backend can reuse them as they are.
 
+pub mod endpoint;
 pub mod frontmatter;
+pub mod gate;
 pub mod mcp;
 pub mod recall;
 pub mod store;
+pub mod token;
 pub mod write;
