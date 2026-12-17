@@ -106,6 +106,7 @@ herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entrie
 - kubectl, k9s (Kubernetes CLI/TUI)
 - helm (Kubernetesパッケージ管理)
 - sops, age (Secrets暗号化)
+- Pulumi (クラスタの外側にある SaaS のエッジ層の IaC。TypeScript 用の Node.js の言語ホストを同梱。`mise.toml` で Pulumi の版を決めているリポジトリでは、そちらが優先される)
 
 ### fonts.nix
 
