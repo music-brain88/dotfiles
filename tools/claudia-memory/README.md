@@ -294,8 +294,10 @@ native の構成では、`nix/modules/cloudflared.nix` が systemd の user serv
 1. **接続元を絞る WAF の規則を入れる。** 対象のドメインの画面で Security rules のページを開き、**Create rule** > **Custom rules** を選ぶ。**Rule name** に `claudia-memory: allow Anthropic only` と入れる。この名前は手順 6 で使う。条件の式に次の 1 行を入れ、**Choose action** で **Block** を選び、**Deploy** を押す。**Save as Draft** では規則が効かない。
 
    ```
-   (http.host eq "memory.example.com" and not ip.src in {160.79.104.0/21 153.61.208.0/20})
+   (lower(http.host) eq "memory.example.com" and not ip.src in {160.79.104.0/21 153.61.208.0/20})
    ```
+
+   式の比較は大文字と小文字を区別するので、`lower()` を外すと、`MEMORY.example.com` のように大文字を混ぜた要求が規則に当たらないおそれがある。
 
    2 つの範囲は、Anthropic が [IP addresses](https://platform.claude.com/docs/en/api/ip-addresses) の「Outbound IP addresses」で公開している値である(2026-12-17 に確認)。コネクタの要求はどちらの範囲からも来るので、両方を書く。値は変わりうるので、入れる前にこのページを見る。この範囲は Anthropic の利用者全員が共有する。そのため、この規則を入れても、HTTP の口のトークンは要る。
 2. **トンネルを作る。** Cloudflare の画面で **Networking** > **Tunnels** を開き、**Create a tunnel** を選ぶ。名前を付けて **Create Tunnel** を押す。次に出るインストール用のコマンドは実行しない。コマンドの引数にトークンが入っていて、シェルの履歴に残るためである。
