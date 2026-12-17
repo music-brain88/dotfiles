@@ -466,11 +466,14 @@ fn running_out_of_file_descriptors_is_survived() {
     thread::sleep(Duration::from_millis(20));
   }
   let log = serving.stop();
-  let failures = log
-    .iter()
-    .filter(|l| l.contains("http accept=failed"))
-    .count();
-  assert!((1..=3).contains(&failures), "{log:?}");
+  // 回数の上限は見ない。聞き直しのあいだに受け取りが通ると、次の失敗はまたログに出るためである。続けて失敗する
+  // 間に 1 行しか出さないことは `failing_accepts_are_waited_out_and_logged_once` が確かめる。
+  // No upper bound: an accept that succeeds during the retries lets the next failure be logged again. That a row
+  // of failures logs one line is covered by `failing_accepts_are_waited_out_and_logged_once`.
+  assert!(
+    log.iter().any(|l| l.contains("http accept=failed")),
+    "{log:?}"
+  );
 }
 
 fn cpu_ticks(pid: u32) -> u64 {
