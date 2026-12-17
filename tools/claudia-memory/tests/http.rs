@@ -697,7 +697,7 @@ fn hold_every_slot(address: SocketAddr, slots: usize) -> Vec<TcpStream> {
     );
     // ここで閉じる接続の枠も戻るまで間を空ける。空けないと、次の回を自分でふさぐ。
     // Let the slots of these connections return too, or they would block the next round.
-    drop(held);
+    drop((held, probe));
     thread::sleep(Duration::from_millis(100));
   }
 }
