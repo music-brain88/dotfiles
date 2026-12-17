@@ -52,10 +52,10 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 5. PR の作者を除いた最新のレビューを、次のコマンドで読む。手順 5 と 6 は、どちらもこの 1 件のレビューで判定する。作者が review thread に返信すると、本文が空のレビューが先頭のコミットに付くためである(PR #953 で確かめた)。作者を除かないと、「No open issues」の行が無いように見え、レビューが先頭まで済んだようにも見える。
 
    ```bash
-   gh pr view <n> --json author,headRefOid,reviews --jq '.author.login as $me | {head: .headRefOid, review: ([.reviews[] | select(.author.login != $me)] | max_by(.submittedAt) | if . then {by: .author.login, commit: .commit.oid, at: .submittedAt, no_open_issues: any(.body | split("\n")[]; test("^[*#\\s]*No open issues"))} else null end)}'
+   gh pr view <n> --json author,headRefOid,reviews --jq '.author.login as $me | {head: .headRefOid, review: ([.reviews[] | select(.author.login != $me)] | max_by(.submittedAt) | if . then {by: .author.login, commit: .commit.oid, at: .submittedAt, no_open_issues: any(.body | split("\n")[]; test("^[*#\\s]*No open issues[*\\s]*🎉?\\s*$"))} else null end)}'
    ```
 
-   `review.no_open_issues` が、本文に「No open issues」の行があるかどうかを表す。
+   `review.no_open_issues` が、本文に「No open issues」の行があるかどうかを表す。行の全体で照合するので、`No open issues were resolved.` のような文は数えない。
 6. 同じ出力の `review.commit` で、そのレビューがどのコミットに付いたかを読む。`review.commit` が `head` と違うことは、レビューの後に push があったという事実として返すだけにする。関所を通すかどうかの条件には使わない(下記「罠」の「最新コミットへのレビュー着弾」の項)。
 
 マージ可能なのは以下の3条件が揃った(AND)ときだけ:

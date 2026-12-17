@@ -4,7 +4,7 @@
 
 ## 概要 / Overview
 
-worker は【相談】【報告】を郵便受けに置きますが、手紙が届いても司令塔のターンは始まりません。司令塔のターンを始めるのは、決定者の入力と、司令塔が裏(`run_in_background`)で流したコマンドの終了です。そのため、司令塔は worker に指示か回答を送るたびに、手紙が届くまで終わらないコマンドを裏で流します(#958)。
+worker は【相談】【報告】を郵便受けに置きますが、手紙が届いても司令塔のターンは始まりません。司令塔のターンを始めるのは、決定者の入力と、司令塔が裏(`run_in_background`)で流したコマンドの終了です。そのため、司令塔は worker に指示か回答を送った後、手紙が届くまで終わらないコマンドを裏で動かしておきます(#958)。同じ worker のものが既に動いていれば、それを使い続けます。
 
 | 部品 | 役割 |
 |---|---|
@@ -20,7 +20,7 @@ bash ~/.claude/skills/wt/worker_wait.sh <agent> [<差出人>]
 ```
 
 - `<agent>` は worker の herdr の名前です。名前の無い worker では pane ID を渡し、`<差出人>` に作業指示へ埋めた名前を渡します。この差出人はブランチ名の `/` を `-` にした名前なので、`feat/a-b` と `feat/a/b` の名前の無い worker を同時に動かすと同じになり、待ち受けはどちらの手紙でも終わるため、用件の先頭のブランチ名で見分けます。
-- 郵便受けは、worker の居るリポジトリの main のチェックアウトで読みます。呼ぶ側の今のディレクトリは使いません。
+- 郵便受けは、worker の居るリポジトリの main のチェックアウトで読みます。居場所は、herdr の `foreground_cwd`(いま動いているコマンドの場所)を先に見て、git の中でなければ `cwd`(pane の場所)を見ます。呼ぶ側の今のディレクトリは使いません。
 - worker の居場所が 1 度も分からないまま worker が居なくなったときは、郵便受けを読まずに `gone` で終わります。居場所が分かった後に居なくなったときは、手紙を読んでから終わります。
 - worker が休んでも(`idle`・`done`)、手紙が無ければ待ち続けます。worker は CI の結果を待つ間もターンを終えるためです。
 - 呼んだ時点で既に手紙が在れば、すぐに終わります。扱い終えた手紙は、流し直す前に `ack` で消します。
@@ -47,7 +47,7 @@ result=<結果> agent=<agent> status=<herdr の状態> letters=<手紙の数> wa
 | `WORKER_WAIT_TIMEOUT` | 待ち受け全体を打ち切るまで | 21600 |
 | `WORKER_WAIT_MAIL_INTERVAL` | 郵便受けを読み直すまでの、1 回の待ちの上限 | 300 |
 | `WORKER_WAIT_REST_GRACE` | 手紙が無いまま休んでいてよい時間。CI の待ち(このリポジトリでは 7〜13 分)より長くする | 1500 |
-| `WORKER_WAIT_RETRY_INTERVAL` | herdr の誤りの後に空ける時間 | 30 |
+| `WORKER_WAIT_RETRY_INTERVAL` | herdr の誤りの後に空ける時間。全体の時間切れを越えては空けない | 30 |
 | `WORKER_WAIT_RETRIES` | herdr の誤りが続いたときに取り直す回数(秒ではない) | 5 |
 
 ## Stop hook / worker_wait_gate.sh
@@ -66,7 +66,7 @@ hook は `.config/claude/settings.json` の `hooks.Stop` に登録してあり�
 
 待ち受けと数えるのは、終わっていない裏のタスクのうち、コマンドが `worker_wait.sh <名前>` の形でその worker を宛先にするものだけです。`herdr agent wait <名前>` と `herdr agent prompt <名前> … --wait` は数えません。どちらも herdr の状態だけを待つので、worker が CI を待って休むと手紙の前に終わり、`--until blocked` なら手紙が届いても終わらないためです。
 
-宛先は、指示では `herdr agent start`・`herdr agent prompt` の次の語、待ち受けでは `worker_wait.sh` の次の語で見ます。語が `$n` のような変数かオプションのときは、同じコマンドのどこかにその名前が在るかで見ます。`claude-foo` と `claude-foo-2` のように、片方が他方の一部になる名前は取り違えません。
+宛先は、指示では `herdr agent start`・`herdr agent prompt` の次の語、待ち受けでは `worker_wait.sh` の次の語で見ます。語が `$n` のような変数かオプションのときは、同じコマンドのどこかにその名前が在るかで見ます。`claude-foo` と `claude-foo-2` のように、片方が他方の一部になる名前は取り違えません。hook はシェルの構文を読まず、コマンドを文字列として見るので、引用・コメント・ヒアドキュメントの中の例も、宛先が `working` の worker の名前と一致すれば数えます。
 Claude Code は `background_tasks` のコマンドを 1000 字で切り、末尾に `… [+N chars]` を付けます。切られたコマンドは、見える部分で次のように扱います。
 
 | 見える部分 | 扱い |

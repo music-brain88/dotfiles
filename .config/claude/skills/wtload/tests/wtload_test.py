@@ -681,6 +681,40 @@ class WaitLineTest(Base):
     self.assertEqual(now, "")
     self.assertIn("claude-a", later)
 
+  def test_letter_of_a_predecessor_does_not_hold_back_the_successor(self):
+    """Letters count for their sender only, not for every worker of the unit (review of #959)"""
+    for kind in ("【相談】", "【報告】"):
+      for listed in (True, False):
+        with self.subTest(kind=kind, listed=listed):
+          self.tearDown()
+          self.setUp()
+          wt = self._unit("a", "done", worker="claude-a-2")
+          if listed:
+            # The predecessor is gone and only the state file names it
+            # 前任は herdr に居ない。状態ファイルだけが名前を持つ
+            self.fx.state(workers=f"- claude-a(pane w9:p9、worktree {wt}、待っているもの: 手紙)")
+          else:
+            self.fx.agent("claude-a", "w3:p3", wt, "idle")
+            self.fx.state()
+          out = self.run_ok(FAKE_MAIL_OUT=letter(kind, "20261118-010000-claude-a-0001", "claude-a", "feat/a: 引き継ぐ"))
+          self.assertIn("郵便受け、差出人 claude-a: feat/a: 引き継ぐ", out)
+          now, later = self._now_and_later(out)
+          self.assertTrue(now.endswith(f"`{self.WAIT} claude-a-2`"), now)
+          if listed:
+            self.assertEqual(later, "")
+          else:
+            self.assertTrue(later.endswith("(<worker>: claude-a)"), later)
+
+  def test_letter_signed_with_the_branch_is_of_the_worker_without_a_name(self):
+    """W-128: the sender of a worker without a name comes from the branch"""
+    wt = self._unit("a", "idle")
+    self.fx.agent("claude-a", "w3:p3", wt, "done")
+    self.fx.state()
+    now, later = self._now_and_later(self.run_ok(
+      FAKE_MAIL_OUT=letter("【相談】", "20261118-010000-feat-a-0001", "feat-a", "feat/a: A か B か")))
+    self.assertTrue(now.endswith(f"`{self.WAIT} claude-a`"), now)
+    self.assertTrue(later.endswith("(<worker>: w2:p2 feat-a)"), later)
+
   def test_resting_worker_that_may_wait_for_ci_is_waited_for_at_once(self):
     """It goes on by itself when CI ends, and nobody would see its letter (review of #959)"""
     for merge in (None, "BLOCKED", "UNKNOWN", "UNSTABLE", "BEHIND"):

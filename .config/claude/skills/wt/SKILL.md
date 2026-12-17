@@ -182,7 +182,7 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - MAY: `--wait` / `--until <STATUS>` / `--timeout <MS>` で送信と待ちを畳んでよい[W-092]
 
 #### (2) 上り=イベント
-指示か回答を送ったら、ターンを終える前に、worker ごとに次を `run_in_background` で流す[W-130]:
+指示か回答を送ったら、ターンを終える前に、その worker の `worker_wait.sh` が裏で動いていなければ、次を `run_in_background` で流す。動いていれば、それを使い続ける[W-130]:
 ```bash
 bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 ```
@@ -190,7 +190,7 @@ bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 
 | `result` | 司令塔がやること |
 |---|---|
-| `mail` | 手紙と、W-102 のコマンドで会話を読む |
+| `mail` | 手紙と、W-102 のコマンドで会話を読む。`ack` の後、worker がまだ働いているか後で動き出すなら、流し直す |
 | `blocked` | 代理承認せず、人間に知らせる |
 | `no_mail` | 手紙が無いまま 25 分休んでいる。会話を読み、下記で判別する |
 | `gone` | `herdr agent list` で worker を探す |

@@ -35,14 +35,21 @@ git -C "$root/other" commit -q --allow-empty -m init
 # Fakes / 偽のコマンド
 # $FAKE_DIR/clock    the time in seconds / 時刻(秒)
 # $FAKE_DIR/states   "<second> <state>" lines in order. Besides the states of
-#                    herdr, "gone" answers agent_not_found and "down" answers
+#                    herdr, "gone" answers agent_not_found, "ended" the same
+#                    but agent_not_running to a wait, and "down" answers
 #                    server_not_running.
 #                    「<秒> <状態>」の行を順に書く。herdr の状態のほかに、gone は
-#                    agent_not_found、down は server_not_running を返す
+#                    agent_not_found、ended は同じで wait にだけ agent_not_running、
+#                    down は server_not_running を返す
 # $FAKE_DIR/letters  "<second> <line of claude_mail.sh list>" lines
 # $FAKE_DIR/calls    every call of herdr and claude_mail.sh / 呼び出しの控え
 # FAKE_READ_COST     seconds one answer of herdr or of the mailbox takes
 #                    herdr か郵便受けが 1 回答えるのにかかる秒数
+# FAKE_CWD, FAKE_FOREGROUND  the two directories of the worker (the second
+#                    defaults to the first) / worker の 2 つのディレクトリ
+# FAKE_WAIT_FAIL     the error code `agent wait` gives, every time or only in the
+#                    calls numbered in FAKE_WAIT_FAIL_AT (" 1 3 ")
+#                    agent wait が返す誤り。毎回か、FAKE_WAIT_FAIL_AT の番号の回だけ
 # ---------------------------------------------------------------------------
 cat >"$root/bin/herdr" <<'EOF'
 #!/usr/bin/env bash
@@ -51,7 +58,10 @@ echo "herdr $*" >>"$FAKE_DIR/calls"
 clock="$(cat "$FAKE_DIR/clock")"
 state_at() { awk -v t="$1" '$1 <= t { s = $2 } END { print s }' "$FAKE_DIR/states"; }
 fail() { printf '{"error":{"code":"%s","message":"fake"},"id":"fake"}\n' "$1" >&2; exit 1; }
-answer() { printf '{"result":{"agent":{"name":"claude-foo","agent_status":"%s","cwd":"%s"}}}\n' "$1" "$FAKE_CWD"; }
+answer() {
+  printf '{"result":{"agent":{"name":"claude-foo","agent_status":"%s","cwd":"%s","foreground_cwd":"%s"}}}\n' \
+    "$1" "$FAKE_CWD" "${FAKE_FOREGROUND-$FAKE_CWD}"
+}
 [ "$1" = agent ] || exit 99
 verb="$2"
 shift 3
@@ -59,10 +69,14 @@ state="$(state_at "$clock")"
 case "$verb" in
   get)
     echo $((clock + ${FAKE_READ_COST:-0})) >"$FAKE_DIR/clock"
-    case "$state" in gone) fail agent_not_found ;; down) fail server_not_running ;; esac
+    case "$state" in gone | ended) fail agent_not_found ;; down) fail server_not_running ;; esac
     answer "$state"
     ;;
   wait)
+    if [ -n "${FAKE_WAIT_FAIL:-}" ]; then
+      nth="$(grep -c '^herdr agent wait' "$FAKE_DIR/calls")"
+      [[ "${FAKE_WAIT_FAIL_AT:- $nth }" != *" $nth "* ]] || fail "$FAKE_WAIT_FAIL"
+    fi
     until=' '
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -78,7 +92,11 @@ case "$verb" in
     for t in "$clock" $(awk -v a="$clock" -v b="$((clock + limit))" '$1 > a && $1 <= b { print $1 }' "$FAKE_DIR/states"); do
       state="$(state_at "$t")"
       echo "$t" >"$FAKE_DIR/clock"
-      case "$state" in gone) fail agent_not_found ;; down) fail server_not_running ;; esac
+      case "$state" in
+        gone) fail agent_not_found ;;
+        ended) fail agent_not_running ;;
+        down) fail server_not_running ;;
+      esac
       if [[ "$until" == *" $state "* ]]; then
         echo $((t + ${FAKE_READ_COST:-0})) >"$FAKE_DIR/clock"
         answer "$state"
@@ -163,6 +181,15 @@ count_calls() { grep -c -- "$1" "$FAKE_DIR/calls" || true; }
 # ---------------------------------------------------------------------------
 # A letter / 手紙が届く
 # ---------------------------------------------------------------------------
+test_letter_advice_covers_a_worker_that_goes_on() {
+  new_case
+  states 0 working
+  letter 0 claude-foo
+  run claude-foo
+  ends mail 0
+  out_has 'worker がまだ働いているか、後で動き出すなら、ack の後に同じ待ち受けを流し直す'
+}
+
 test_letter_already_there_ends_at_once() {
   new_case
   states 0 working
@@ -372,6 +399,74 @@ test_herdr_keeps_failing() {
   out_has 'worker がまだ居て待つ必要が在ることを確かめてから'
 }
 
+# The pause after an error stops at the end of the whole wait
+# 誤りの後の間は、待ち受け全体の期限で切れる
+test_pause_after_an_error_ends_with_the_whole_wait() {
+  new_case
+  states 0 down
+  WORKER_WAIT_TIMEOUT=5 run claude-foo
+  ends timeout 4
+  after 5
+  new_case
+  states 0 working 20 down
+  WORKER_WAIT_TIMEOUT=45 run claude-foo
+  ends timeout 4
+  after 45
+}
+
+# The worker ends while the script sleeps: no error of herdr, so the next round
+# reads the state and the last letter at once.
+# 眠っている間に worker が居なくなるのは herdr の誤りではない。すぐ次の周回で、状態と
+# 最後の手紙を読む。
+test_worker_that_ends_during_a_sleep_is_not_an_error() {
+  local state
+  for state in gone ended; do
+    new_case
+    states 0 working 100 "$state"
+    letter 90 claude-foo
+    WORKER_WAIT_RETRIES=0 run claude-foo
+    ends mail 0
+    after 100
+    new_case
+    states 0 'done' 100 "$state"
+    WORKER_WAIT_RETRIES=0 run claude-foo
+    ends gone 3
+    after 100
+  done
+}
+
+# `agent get` answers but `agent wait` keeps saying the worker is gone: without a
+# pause this would spin, so from the second time on it counts as an error.
+# agent get は通るのに agent wait だけが「居ない」と返し続ける場合。間を空けないと
+# 空回りするので、2 回目からは誤りとして数える。
+test_wait_that_keeps_losing_the_worker_is_an_error() {
+  local code
+  for code in agent_not_found agent_not_running; do
+    new_case
+    states 0 working
+    FAKE_WAIT_FAIL="$code" run claude-foo
+    ends herdr_error 5
+    after 150
+    out_has "$code"
+    [ "$(count_calls '^herdr agent wait')" -eq 7 ] || flunk "waits: $(count_calls '^herdr agent wait')"
+  done
+}
+
+# A wait that worked in between, by time or by a move, starts the count again
+# 間に通った待ちが在れば(時間切れでも、状態の変化でも)、数え直す
+test_losing_the_worker_now_and_then_is_not_an_error() {
+  new_case
+  states 0 working
+  letter 500 claude-foo
+  FAKE_WAIT_FAIL=agent_not_running FAKE_WAIT_FAIL_AT=' 1 3 ' WORKER_WAIT_RETRIES=0 run claude-foo
+  ends mail 0
+  new_case
+  states 0 working 50 'done'
+  letter 200 claude-foo
+  FAKE_WAIT_FAIL=agent_not_running FAKE_WAIT_FAIL_AT=' 1 3 ' WORKER_WAIT_RETRIES=0 run claude-foo
+  ends mail 0
+}
+
 test_herdr_comes_back() {
   new_case
   states 0 working 100 down 170 working 400 'done'
@@ -400,6 +495,29 @@ test_mailbox_is_read_in_the_main_checkout() {
     ends mail 0
     [ "$(count_calls "^mail $root/repo list")" -eq 1 ] || flunk "the mailbox was not read in the main checkout from $dir"
   done
+}
+
+# Where the worker runs now comes before where its pane was opened; a command in
+# a directory outside git falls back to the pane.
+# worker がいま居る場所を、pane を開いた場所より先に見る。git の外で動いているコマンドの
+# 場所なら、pane の場所に戻る。
+test_foreground_directory_comes_first() {
+  local foreground cwd
+  while read -r foreground cwd; do
+    [ "$foreground" != - ] || foreground=''
+    new_case
+    states 0 working
+    letter 0 claude-foo
+    FAKE_FOREGROUND="$foreground" FAKE_CWD="$cwd" RUN_IN="$root/outside" run claude-foo
+    ends mail 0
+    [ "$(count_calls "^mail $root/repo list")" -eq 1 ] || flunk "wrong mailbox for foreground '$foreground', cwd '$cwd'"
+  done <<EOF
+$root/tree $root/other
+$root/tree $root/outside
+$root/outside $root/tree
+$root/none $root/tree
+- $root/tree
+EOF
 }
 
 test_cannot_run() {

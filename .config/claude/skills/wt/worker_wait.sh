@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Wait for a letter from a /wt worker / /wt の worker の手紙の待ち受け
 #
-# The commander starts this with run_in_background after every instruction or
-# answer to a worker and, when it ends, reads the last stdout line. A plain
+# The commander starts this with run_in_background after an instruction or an
+# answer to a worker, unless one for that worker still runs, and reads the last
+# stdout line when it ends. A plain
 # `herdr agent wait` ends as soon as the worker rests, and a worker also rests
 # while it waits for CI, so letters that came later went unnoticed (#958). This
 # script keeps waiting across such rests until a letter is in the mailbox.
-# 司令塔が、worker に指示か回答を送るたびに run_in_background で呼び、終わったら
-# stdout の最後の 1 行を読む。`herdr agent wait` だけの待ち受けは worker が休むと
+# 司令塔が、worker に指示か回答を送った後に run_in_background で呼び(その worker の
+# ものが動いていれば使い続ける)、終わったら stdout の最後の 1 行を読む。
+# `herdr agent wait` だけの待ち受けは worker が休むと
 # 終わる。worker は CI を待つ間も休むので、その後に届く手紙に気づけなかった
 # (#958)。このスクリプトは、その休みをまたいで、手紙が届くまで待つ。
 #
@@ -38,10 +40,12 @@
 #             when it differs from <agent>
 #             作業指示に埋めた差出人(W-128)。<agent> と違うときだけ渡す
 #   The mailbox is that of the main checkout of the repository the worker runs
-#   in; the current directory of the caller is never used. A worker that is gone
-#   before its directory was seen ends the wait without reading a mailbox.
-#   郵便受けは、worker の居るリポジトリの main のチェックアウトのものを読む。呼ぶ側の
-#   今のディレクトリは使わない。居場所が分かる前に居なくなった worker では、郵便受けを
+#   in (herdr's foreground_cwd, or cwd when that is not in git); the current
+#   directory of the caller is never used. A worker that is gone before its
+#   directory was seen ends the wait without reading a mailbox.
+#   郵便受けは、worker の居るリポジトリの main のチェックアウトのものを読む(herdr の
+#   foreground_cwd。それが git の外なら cwd)。呼ぶ側の今のディレクトリは使わない。
+#   居場所が分かる前に居なくなった worker では、郵便受けを
 #   読まずに終わる。
 #
 # Environment / 環境変数 (whole numbers of seconds unless noted / 断りが無ければ整数の秒):
@@ -161,14 +165,19 @@ herdr_call() {
   return 1
 }
 
-# read_agent: sets state to a herdr state, gone or error, and agent_cwd
-# state を herdr の状態か gone か error にし、agent_cwd も入れる
+# read_agent: sets state to a herdr state, gone or error, and agent_dirs to the
+# directories to look for the repository in: where the worker runs now, then
+# where its pane was opened. The first one alone is not enough: it is the place
+# of any command the worker runs, such as a temporary directory.
+# state を herdr の状態か gone か error にし、agent_dirs に、リポジトリを探す場所を
+# 入れる。worker がいま居る場所、pane を開いた場所の順である。前者だけでは足りない。
+# worker が一時ディレクトリなどで動かしているコマンドの場所が返りうるためである。
 state=''
-agent_cwd=''
+agent_dirs=()
 read_agent() {
   if herdr_call "$call_margin" agent get "$agent"; then
     state="$(jq -r '.result.agent.agent_status // empty' "$work/herdr.out" 2>/dev/null)" || state=''
-    agent_cwd="$(jq -r '.result.agent.cwd // empty' "$work/herdr.out" 2>/dev/null)" || agent_cwd=''
+    mapfile -t agent_dirs < <(jq -r '.result.agent | (.foreground_cwd, .cwd) | strings | select(. != "")' "$work/herdr.out" 2>/dev/null)
     if [ -z "$state" ]; then
       state=error
       herdr_problem='agent get gave no agent_status'
@@ -180,10 +189,11 @@ read_agent() {
   fi
 }
 
-# count_error [pause]: one more herdr error in a row; ends the wait when there
-# are too many. The pause keeps a failing herdr from being called in a tight loop.
+# count_error: one more herdr error in a row; ends the wait when there are too
+# many. The pause keeps a failing herdr from being called in a tight loop, and
+# ends with the whole wait.
 # herdr の誤りを 1 つ数え、続きすぎたら終わる。間を空けるのは、失敗し続ける herdr を
-# 休みなく呼ばないためである。
+# 休みなく呼ばないためである。間は、待ち受け全体の期限で切る。
 errors=0
 count_error() {
   errors=$((errors + 1))
@@ -191,24 +201,31 @@ count_error() {
     echo "herdr の誤りが続いた: $herdr_problem。herdr agent get $agent で、herdr が答えることと、worker がまだ居て待つ必要が在ることを確かめてから、同じ待ち受けを流し直す"
     finish herdr_error 5
   fi
-  sleep "$retry_interval"
+  tick
+  [ "$clock" -ge "$deadline" ] || sleep "$(shortest "$retry_interval" "$((deadline - clock))")"
 }
 
 # sleep_until_change <seconds> [--until <state>...]
 # Returns 0 when the worker reached a state, 1 otherwise.
-# worker が待っていた状態になれば 0、そうでなければ 1 を返す。
+# When herdr says that the worker is gone, the next round reads the state and the
+# last letter at once. Should `agent get` still find it and the same answer come
+# again, it is counted as an error, or the rounds would spin without a pause.
+# worker が待っていた状態になれば 0、そうでなければ 1 を返す。worker が居ないと herdr が
+# 返したら、すぐ次の周回で状態と最後の手紙を読む。agent get では見つかるのに同じ答えが
+# 続くときは、誤りとして数える。数えないと、間を空けずに周回し続ける。
+lost=''
 sleep_until_change() {
   local seconds="$1"
   shift
   if herdr_call "$((seconds + call_margin))" agent wait "$agent" "$@" --timeout "$((seconds * 1000))"; then
-    errors=0
+    errors=0 lost=''
     return 0
   fi
-  if [ "$herdr_code" = timeout ]; then
-    errors=0
-  else
-    count_error
-  fi
+  case "$herdr_code:$lost" in
+    timeout:*) errors=0 lost='' ;;
+    agent_not_found: | agent_not_running:) lost=1 ;;
+    *) count_error ;;
+  esac
   return 1
 }
 
@@ -229,7 +246,7 @@ main_root=''
 mail_problem=''
 letters=()
 read_mail() {
-  local line head rc=0
+  local line head dir rc=0
   letters=()
   mail_problem=''
   if [ -z "$main_root" ]; then
@@ -240,9 +257,11 @@ read_mail() {
     # 回に回し、worker が居なければ、読む郵便受けは無い。呼ぶ側のディレクトリで代えない。
     # 別のプロジェクトに、同じ差出人の手紙が在りうる。
     case "$state" in error | gone) return 0 ;; esac
-    [ -n "$agent_cwd" ] || die "herdr gave no directory for $agent, so its mailbox is unknown"
-    main_root="$(main_checkout "$agent_cwd")" \
-      || die "the directory of $agent is not in a git repository: $agent_cwd"
+    [ "${#agent_dirs[@]}" -gt 0 ] || die "herdr gave no directory for $agent, so its mailbox is unknown"
+    for dir in "${agent_dirs[@]}"; do
+      ! main_root="$(main_checkout "$dir")" || break
+    done
+    [ -n "$main_root" ] || die "the directory of $agent is not in a git repository: ${agent_dirs[*]}"
   fi
   # list ends with 0 even when it could not read; the reason is on stderr
   # list は読めなかったときも 0 で終わる。理由は stderr に出る
@@ -288,7 +307,7 @@ while :; do
   tick
   if [ "${#letters[@]}" -gt 0 ]; then
     printf '%s\n' "${letters[@]}"
-    echo "手紙は要約なので、$read_hint で会話の全文を読む。worker に回答を送ったときは、手紙を行末の ack で消してから同じ待ち受けを流し直す(消さないと、同じ手紙ですぐに終わる)"
+    echo "手紙は要約なので、$read_hint で会話の全文を読む。手紙は、扱い終えたら行末の ack で消す。worker がまだ働いているか、後で動き出すなら、ack の後に同じ待ち受けを流し直す(消さないと、同じ手紙ですぐに終わる)"
     finish mail 0
   fi
   case "$state" in
