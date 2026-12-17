@@ -199,7 +199,7 @@ claudia-memory: call tool=claudia_memory_revise result=refused reason=stale path
 
 ## HTTP の口
 
-`claudia-memory serve` は、HTTP で MCP を話す口を起動する。標準入出力の口は、サーバーを子プロセスとして起動するクライアントからしか使えない。HTTP の口は、前段にトンネルを置いて、別の端末の Claude アプリからも使えるようにするための口である。トンネルの設定はまだ入っていない(Issue #911)。
+`claudia-memory serve` は、HTTP で MCP を話す口を起動する。標準入出力の口は、サーバーを子プロセスとして起動するクライアントからしか使えない。HTTP の口は、前段にトンネルを置いて、別の端末の Claude アプリからも使えるようにするための口である。トンネルの設定は「前段のトンネル」に書いてある。
 
 ```bash
 claudia-memory serve --token-file <ファイル> [--root <フォルダ>] [--port <番号>] [--enable <ツール>]...
@@ -280,6 +280,86 @@ HTTP の口でも、ツールの呼び出しごとに、「呼び出しを確か
 ```
 claudia-memory: http result=refused status=401 reason=token
 ```
+
+### 前段のトンネル
+
+native の構成では、`nix/modules/cloudflared.nix` が systemd の user service `cloudflared.service` を足す。このサービスは Cloudflare Tunnel のクライアント `cloudflared` を動かし、公開のホスト名に届いた要求を `127.0.0.1:7911` へ運ぶ。トンネルのトークンのファイル(`~/.config/cloudflared/claudia-memory-token`)が無い機械では、サービスは失敗にならず、起動が見送られる。
+
+ホスト名と転送先は、Cloudflare の画面の側が持つ。このリポジトリには書かない。以下の手順では、ホスト名の例に `memory.example.com` を使う。画面の項目名は、2026-12-17 に Cloudflare の公式の文書で確かめた。実際の画面では確かめていない。
+
+#### トンネルを公開する手順
+
+ホスト名の公開は最後に行う。先に公開すると、接続元を絞る規則が入るまでの間、どこからでも要求が届く。
+
+1. **接続元を絞る WAF の規則を入れる。** 対象のドメインの画面で Security rules のページを開き、**Create rule** > **Custom rules** を選ぶ。条件の式に次の 1 行を入れ、**Choose action** で **Block** を選び、**Deploy** を押す。**Save as Draft** では規則が効かない。
+
+   ```
+   (http.host eq "memory.example.com" and not ip.src in {160.79.104.0/21 153.61.208.0/20})
+   ```
+
+   2 つの範囲は、Anthropic が [IP addresses](https://platform.claude.com/docs/en/api/ip-addresses) の「Outbound IP addresses」で公開している値である(2026-12-17 に確認)。コネクタの要求はどちらの範囲からも来るので、両方を書く。値は変わりうるので、入れる前にこのページを見る。この範囲は Anthropic の利用者全員が共有する。そのため、この規則を入れても、HTTP の口のトークンは要る。
+2. **トンネルを作る。** Cloudflare の画面で **Networking** > **Tunnels** を開き、**Create a tunnel** を選ぶ。名前を付けて **Create Tunnel** を押す。次に出るインストール用のコマンドは実行しない。コマンドの引数にトークンが入っていて、シェルの履歴に残るためである。
+3. **トンネルのトークンをファイルに置く。** 作ったトンネルの **Overview** タブの **Tunnel token** のカードで、トークンを表示させずにコピーする。続けて次のコマンドを実行する。
+
+   ```bash
+   wl-paste | install -D -m 600 /dev/stdin ~/.config/cloudflared/claudia-memory-token
+   cliphist list | grep -P '\teyJ' | cliphist delete
+   wl-copy --clear
+   ```
+
+   1 行目は、トークンを画面に出さずにファイルへ書く。2 行目は、クリップボードの履歴(cliphist)から `eyJ` で始まる項目をすべて消す。この環境の cliphist は、コピーした文字をすべて保存するためである。3 行目は、クリップボードを空にする。
+
+   次のコマンドが `1` を出せば、ファイルの中身はトークンの形をしている。`0` なら、インストール用のコマンドなど別のものをコピーしているので、やり直す。
+
+   ```bash
+   grep -cE '^eyJ[A-Za-z0-9+/=_-]+$' ~/.config/cloudflared/claudia-memory-token
+   ```
+4. **サービスを起動する。** ジャーナルに `Registered tunnel connection` が出て、画面のトンネルの状態が `Healthy` になれば、トンネルはつながっている。
+
+   ```bash
+   systemctl --user start cloudflared
+   journalctl --user -u cloudflared -n 50
+   ```
+5. **ホスト名を公開する。** トンネルの **Routes** タブで **Add route** > **Published application** を選ぶ。サブドメインとドメインに、手順 1 の式に書いたホスト名を入れる。**Service URL** に `http://127.0.0.1:7911` を入れ、**Add route** を押す。パスは空のままにする。ホスト名の DNS のレコードが自動で作られるかどうかは、公式の文書で確かめられなかった。無ければ、公式の [DNS records](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/) の手順で CNAME を足す。
+6. **規則が効いていることを確かめる。** 手元の機械は Anthropic の範囲の外にあるので、次のコマンドは `403` を出すはずである。`401` が出たら、要求が HTTP の口まで届いている。手順 5 で足したルートをすぐに消し、手順 1 の式のホスト名と **Deploy** を見直す。
+
+   ```bash
+   curl -sS -o /dev/null -w '%{http_code}\n' https://memory.example.com/mcp
+   ```
+
+#### 止め方と戻し方
+
+| したいこと | 操作 |
+|---|---|
+| 今だけ止める | `systemctl --user stop cloudflared` を実行する。次のログインでまた起動する |
+| 止めたままにする | 上のコマンドの後で、トークンのファイルの名前を `claudia-memory-token.off` に変える。ファイルが無い間は、ログインしても起動が見送られる |
+| 戻す | ファイルの名前を元に戻し、`systemctl --user start cloudflared` を実行する |
+| 公開をやめる | 画面の **Routes** タブでルートを消し、ホスト名の DNS のレコードが残っていれば消す |
+| トンネルのトークンが漏れた | **Tunnel token** のカードで **Rotate token** を選び、**Also disconnect existing replicas** も選ぶ。選ばないと、漏れたトークンでつないだ接続が残る。新しいトークンを手順 3 で置き直し、`systemctl --user restart cloudflared` を実行する |
+
+#### 遠隔のログを debug で見ない
+
+Cloudflare の画面の **Live logs** と `cloudflared tail` では、ログの段階を debug にしない。debug の記録には要求のヘッダーがすべて入るので、HTTP の口のトークン(`Authorization` の値)が見ている画面に出る。
+
+サービスの `--loglevel info` は、手元のジャーナルにだけ効く。遠隔の閲覧の段階は見る側が選び、`cloudflared tail` の既定は debug である。`cloudflared` 2026.11.1 に、遠隔の閲覧を止めるための引数は見つからなかった(`--management-diagnostics` が止めるのは、`/metrics` と `/debug/pprof` だけである)。閲覧には、Cloudflare Tunnel の編集の権限が要る。debug で開いてしまったら、HTTP の口のトークンを作り直す。
+
+#### 403 と 411 の見分け方
+
+Claude アプリからの要求が失敗したら、`journalctl --user -u claudia-memory` を見て、次の表で原因を分ける。
+
+| 状態コード | `claudia-memory` のジャーナル | 原因 | 対処 |
+|---|---|---|---|
+| 403 | その時刻の行が無い | Cloudflare が止めた。手順 1 の規則か、ほかの防御の機能である | Cloudflare の Security Events で、止めた規則と接続元を見る。接続元が Anthropic の新しい範囲なら、規則に足す |
+| 403 | `reason=origin` | 要求に `Origin` ヘッダーが付いている。ブラウザからの要求か、`Origin` を付けるクライアントである | HTTP の口が断る決まりどおりの動きである。Claude アプリからの要求で出たら、Issue #911 に書く |
+| 411 | `reason=length-required` | 要求が `Content-Length` を持たずに届いた | 下の段落を読む |
+| 400 | `reason=json` | 本文が JSON として読めない。`Content-Length` も `Transfer-Encoding` も無い要求では、`cloudflared` が QUIC の接続で本文を捨てるので、この形になる | 411 と同じ |
+
+`cloudflared` は、`Content-Length` の付いた要求を、付いたまま HTTP の口へ渡す。長さの分からない要求は chunked で送るので、HTTP の口が 411 を返す。ルートの設定の **Disable Chunked Encoding** を有効にしても、411 は直らない。この設定は chunked をやめるだけで、`Content-Length` を足さない。ここまでは、`cloudflared` 2026.11.1 のソースを手元で動かし、HTTP の口につないで確かめた。
+
+411 が続くときは、次の順に対処する。
+
+1. Cloudflare の Configuration Rules の **Request Body Buffering** を、このホスト名だけ **Full** にして試す。Cloudflare が本文を最後まで受け取ってから送る設定である。これで `Content-Length` が付くかどうかは確かめていない。使える契約の種類も、設定の説明のページには書いていない。
+2. 直らなければ、設定を戻して Issue #911 に書く。HTTP の口が chunked を受け付けるように作り直す必要がある。そのときの方針(`src/http.rs` を広げずに `oxhttp` へ乗り換える)は、PR #957 の「クレートの選定」に書いてある。
 
 ## 構成
 

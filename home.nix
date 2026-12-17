@@ -55,6 +55,9 @@ in
     # claudia-memory の HTTP の口を常駐させるのは native 機だけ (Issue #911)
     # Native only: the resident HTTP endpoint of claudia-memory (Issue #911)
     ./nix/modules/claudia-memory.nix
+    # その前段の Cloudflare Tunnel も native 機だけ (Issue #911)
+    # Native only: the Cloudflare Tunnel in front of it (Issue #911)
+    ./nix/modules/cloudflared.nix
   ]
   ++ lib.optionals (profile == "wsl") [ ./nix/modules/wsl.nix ];
 

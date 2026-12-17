@@ -199,6 +199,7 @@ Home Manager の設定は `nix/modules/` の下でモジュールに分けてい
 | `terminal-browser.nix` | terminal-browser (device-auth の承認ページを herdr の pane で開くブラウザ) と、その既定の挙動を止める設定 — native profile のみ |
 | `paru.nix` | `.config/paru/paru.conf` の配置 (AUR のビルドを devtools の chroot に移す、Issue #743)。paru と devtools は OS 層 (pacman) が入れるので、パッケージは入れない — native profile のみ |
 | `claudia-memory.nix` | claudia-memory の HTTP の口を常駐させる systemd の user service (Issue #911)。トークンのファイルが無い機械では起動を見送る — native profile のみ |
+| `cloudflared.nix` | claudia-memory の HTTP の口の前段に置く Cloudflare Tunnel のクライアントを常駐させる systemd の user service (Issue #911)。ホスト名と転送先は Cloudflare の画面が持つ。トンネルのトークンのファイルが無い機械では起動を見送る — native profile のみ |
 | `wsl.nix` | WSL 固有: Obsidian vault symlink と Windows 側 WezTerm/Alacritty 設定の配布 — wsl profile のみ |
 
 profile 分割の設計意図は [architecture.md の Per-Host Profiles](../explanation/architecture.md#-per-host-profiles) に書いてある。
