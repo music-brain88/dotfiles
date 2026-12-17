@@ -1666,39 +1666,53 @@ def render_units(units, since, now, full, after):
   return lines
 
 
-def wait_lines(units, now):
+def wait_lines(units):
   """How to wait for the workers the commander will act on; nothing when there is none (#958)
 
   Background waits are not carried over to a new session, and the Stop hook
   worker_wait_gate.sh looks only after workers that this session instructed. So
-  a worker that is already working is named here, or nobody would wait for it.
-  A worker that rests is named when its unit is, unless the PR is settled.
+  the workers that go on by themselves are named here, or nobody would wait for
+  them: those that work, and those that rest and may wait for CI. /wtload cannot
+  tell a wait for CI from a finished worker; a needless wait ends with no_mail
+  after 25 minutes. A worker that rests is waited for only after an instruction
+  when it waits for an answer, when a letter is left (the wait would end at
+  once), or when its PR is CLEAN (CI has ended). A settled PR needs no wait.
   裏の待ち受けは新しいセッションに引き継がれず、Stop hook の worker_wait_gate.sh は、この
-  セッションが指示を送った worker だけを見る。そのため、既に働いている worker はここで
-  名指しにする。しないと、だれも待たない。休んでいる worker は、作業単位が名指しになる
-  ときだけ出す。PR が決着した作業単位の worker は出さない。
+  セッションが指示を送った worker だけを見る。そのため、自分で動き出す worker はここで
+  名指しにする。しないと、だれも待たない。働いている worker と、休んでいて CI の待ちかも
+  しれない worker である。/wtload は CI の待ちと完了を見分けられないが、要らない待ち受けは
+  25 分後に no_mail で終わるだけである。休んでいる worker のうち、返事を待っているもの、
+  手紙が残っているもの(待ち受けがすぐに終わる)、PR が CLEAN のもの(CI は終わっている)は、
+  指示を送った後に待つ。PR が決着した作業単位の worker は待たない。
   """
-  working, resting = [], []
+  at_once, after_answer = [], []
   for unit in units:
-    settled = isinstance(unit.pr, dict) and unit.pr.get("state") in ("MERGED", "CLOSED")
     if unit.outside:
       continue
+    is_pr = isinstance(unit.pr, dict)
+    settled = is_pr and unit.pr.get("state") in ("MERGED", "CLOSED")
+    clean = is_pr and unit.pr.get("mergeStateStatus") == "CLEAN"
     for name, status in unit.live:
       # A worker without a name signs its letters with the branch (/wt W-128)
       # 名前の無い worker の手紙の差出人は、ブランチから作った名前である(/wt の W-128)
       target = name if name in unit.names else f"{name} {unit.branch.replace('/', '-')}"
       if status == "working":
-        working.append(target)
-      elif is_named(unit, now) and not settled:
-        resting.append(target)
+        at_once.append(target)
+      elif settled:
+        continue
+      elif unit.rank == 0 or unit.letters or clean:
+        after_answer.append(target)
+      else:
+        at_once.append(target)
   lines = []
-  if working:
-    lines.append("待ち受け: いま working の worker には、次をすぐに Bash の run_in_background: true で流す"
-                 "(前のセッションの待ち受けは引き継がれない): "
-                 + "、".join(f"`{WAIT_COMMAND} {target}`" for target in working))
-  if resting:
+  if at_once:
+    lines.append("待ち受け: 次をすぐに Bash の run_in_background: true で流す"
+                 "(working の worker と、休んでいて CI の待ちかもしれない worker。"
+                 "前のセッションの待ち受けは引き継がれない): "
+                 + "、".join(f"`{WAIT_COMMAND} {target}`" for target in at_once))
+  if after_answer:
     lines.append(f"待ち受け: worker に回答か指示を送ったら、ターンを終える前に `{WAIT_COMMAND} <worker>` を "
-                 f"Bash の run_in_background: true で流す(<worker>: {'、'.join(resting)})")
+                 f"Bash の run_in_background: true で流す(<worker>: {'、'.join(after_answer)})")
   return lines
 
 
@@ -2056,7 +2070,7 @@ def step_units(ctx, rep):
            and not any(is_named(u, ctx.now) or u.pr_event or u.pr is GH_FAILED for u in counted))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
-    for line in wait_lines(units, ctx.now):
+    for line in wait_lines(units):
       rep.line(line)
     return
   if not units and not stray:
@@ -2073,7 +2087,7 @@ def step_units(ctx, rep):
     return
   for line in render_units(units, since, ctx.now, ctx.opts["full"], after or AFTER_AS_OF):
     rep.line(line)
-  for line in wait_lines(units, ctx.now):
+  for line in wait_lines(units):
     rep.line(line)
 
 

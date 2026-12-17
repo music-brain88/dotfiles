@@ -19,8 +19,9 @@ worker は【相談】【報告】を郵便受けに置きますが、手紙が�
 bash ~/.claude/skills/wt/worker_wait.sh <agent> [<差出人>]
 ```
 
-- `<agent>` は worker の herdr の名前です。名前の無い worker では pane ID を渡し、`<差出人>` に作業指示へ埋めた名前を渡します。
-- 郵便受けは、worker の居るリポジトリの main のチェックアウトで読みます。呼ぶ側の今のディレクトリには左右されません。
+- `<agent>` は worker の herdr の名前です。名前の無い worker では pane ID を渡し、`<差出人>` に作業指示へ埋めた名前を渡します。この差出人はブランチ名の `/` を `-` にした名前なので、`feat/a-b` と `feat/a/b` の名前の無い worker を同時に動かすと同じになり、待ち受けはどちらの手紙でも終わるため、用件の先頭のブランチ名で見分けます。
+- 郵便受けは、worker の居るリポジトリの main のチェックアウトで読みます。呼ぶ側の今のディレクトリは使いません。
+- worker の居場所が 1 度も分からないまま worker が居なくなったときは、郵便受けを読まずに `gone` で終わります。居場所が分かった後に居なくなったときは、手紙を読んでから終わります。
 - worker が休んでも(`idle`・`done`)、手紙が無ければ待ち続けます。worker は CI の結果を待つ間もターンを終えるためです。
 - 呼んだ時点で既に手紙が在れば、すぐに終わります。扱い終えた手紙は、流し直す前に `ack` で消します。
 - herdr の状態の変化は `herdr agent wait` で待ちます。手紙が届いても herdr の状態は変わらないので、1 回の待ちを `WORKER_WAIT_MAIL_INTERVAL` で区切って郵便受けを読み直します。worker が手紙を置いた後も働き続ける場合、気づくまでの時間は最大でこの値です。
@@ -35,10 +36,10 @@ result=<結果> agent=<agent> status=<herdr の状態> letters=<手紙の数> wa
 |---|---|---|
 | `mail` | 0 | worker の手紙が郵便受けに在る |
 | `blocked` | 1 | worker が承認か選択を待っている |
-| (結果の行なし) | 2 | スクリプトが動けない(引数の誤り、コマンドが無い、リポジトリの外)。理由は stderr に出る |
+| (結果の行なし) | 2 | スクリプトが動けない(引数の誤り、コマンドが無い、worker の居場所が git の外か分からない)。理由は stderr に出る |
 | `gone` | 3 | worker が herdr に居ない |
 | `timeout` | 4 | 全体の時間切れ |
-| `herdr_error` | 5 | herdr の誤りが続いた |
+| `herdr_error` | 5 | herdr の誤りが続いた。worker の状態は分からない。`herdr agent get` で、herdr が答えることと、worker を待つ必要が在ることを確かめてから流し直す |
 | `no_mail` | 6 | 手紙が無いまま休んだ状態が続いた。worker が手紙を置けなかった場合も、ここに入る |
 
 | 環境変数 | 意味 | 既定(秒) |
@@ -59,17 +60,23 @@ hook は `.config/claude/settings.json` の `hooks.Stop` に登録してあり�
 
 1. このセッションが、その worker に `herdr agent start` か `herdr agent prompt` を打っている。
 2. その worker の herdr の状態が `working` である。
-3. hook 入力の `background_tasks` に、その worker の待ち受けが無い。
+3. hook 入力の `background_tasks` に、その worker の `worker_wait.sh` が無い。
 4. 直前のターンの続行が Stop hook によるものでない(`stop_hook_active` が `true` でない)。
 5. 最後の指示より後に、`/wtclose` が呼ばれていない。
 
-待ち受けと数えるのは、終わっていない裏のタスクのうち、コマンドが次のどれかでその worker を宛先にするものです。
+待ち受けと数えるのは、終わっていない裏のタスクのうち、コマンドが `worker_wait.sh <名前>` の形でその worker を宛先にするものだけです。`herdr agent wait <名前>` と `herdr agent prompt <名前> … --wait` は数えません。どちらも herdr の状態だけを待つので、worker が CI を待って休むと手紙の前に終わり、`--until blocked` なら手紙が届いても終わらないためです。
 
-- `worker_wait.sh <名前>`
-- `herdr agent wait <名前>`
-- `herdr agent prompt <名前> … --wait`
+宛先は、指示では `herdr agent start`・`herdr agent prompt` の次の語、待ち受けでは `worker_wait.sh` の次の語で見ます。語が `$n` のような変数かオプションのときは、同じコマンドのどこかにその名前が在るかで見ます。`claude-foo` と `claude-foo-2` のように、片方が他方の一部になる名前は取り違えません。
+Claude Code は `background_tasks` のコマンドを 1000 字で切り、末尾に `… [+N chars]` を付けます。切られたコマンドは、見える部分で次のように扱います。
 
-宛先は、コマンドの動詞の次の語で見ます。語が `$n` のような変数かオプションのときは、同じコマンドのどこかにその名前が在るかで見ます。`claude-foo` と `claude-foo-2` のように、片方が他方の一部になる名前は取り違えません。Claude Code は `background_tasks` のコマンドを 1000 字で切るので、切られたコマンドに待ち受けか名前の片方だけが見えるときは、待ち受けと数えます。
+| 見える部分 | 扱い |
+|---|---|
+| `worker_wait.sh` の宛先が、この worker の名前である | 待ち受けと数える |
+| `worker_wait.sh` の宛先が、別の worker の名前として読み切れる | 数えない |
+| `worker_wait.sh` の宛先の語が、切れ目にかかっている | 待ち受けと数える(残りが分からないため) |
+| `worker_wait.sh` の宛先が変数で、名前が見えない | 同上 |
+| この worker の名前だけが見えて、`worker_wait.sh` が見えない | 同上 |
+| 名前も `worker_wait.sh` も見えない | 数えない |
 
 ### 止まらない条件 / When it does not stop
 

@@ -7,12 +7,14 @@
 # letter stays unread until the user types something (#958). This hook runs at
 # the end of every turn of every session and stops it once, with the command to
 # run, when a worker that this session instructed is working and no background
-# wait for it exists.
+# worker_wait.sh for it exists. Only worker_wait.sh counts: `herdr agent wait`
+# watches a state, not the mailbox, and ends when the worker rests for CI.
 # worker の手紙は司令塔のターンを起こさない。起こすのは裏の待ち受けだけである。
 # 司令塔が指示を送って待ち受けを忘れると、手紙は決定者が何か入力するまで読まれない
 # (#958)。この hook は全部のセッションのターンの終わりに走り、そのセッションが指示を
-# 送った worker が働いていて、裏の待ち受けが無いときに、1 回だけ止めて、流す
-# コマンドを知らせる。
+# 送った worker が働いていて、裏の worker_wait.sh が無いときに、1 回だけ止めて、流す
+# コマンドを知らせる。数えるのは worker_wait.sh だけである。`herdr agent wait` が見る
+# のは郵便受けでなく状態で、worker が CI を待って休むと終わるためである。
 #
 # Usage / 使い方:
 #   worker_wait_gate.sh            # as the Stop hook (stdin = hook input JSON)
@@ -125,16 +127,24 @@ def addresses($verb; $ids):
       . as $target
       | if test("^([$-]|$)") then any($ids[]; . as $id | $command | mentions($id))
         else any($ids[]; . == $target) end);
-def waits_for($ids):
-  addresses("herdr\\s+agent\\s+wait"; $ids)
-  or addresses("worker_wait\\.sh[\"\u0027]?"; $ids)
-  or (test("\\s--wait(\\s|$)") and addresses("herdr\\s+agent\\s+prompt"; $ids))
-  # Claude Code cuts a command at 1000 characters. When the visible part has only
-  # a wait or only the name, the rest is unknown: count it as a wait.
-  # Claude Code は命令を 1000 字で切る。見える所に待ち受けか名前の片方だけが在るとき
-  # は、残りが分からないので、待ち受けと数える。
-  or (test("\\[\\+[0-9]+ chars\\]$")
-      and (test("herdr\\s+agent\\s+wait|worker_wait\\.sh") or (. as $command | any($ids[]; . as $id | $command | mentions($id)))));
+def wait_verb: "worker_wait\\.sh[\"\u0027]?";
+# Claude Code cuts a command at 1000 characters and ends it with "… [+N chars]".
+# A cut command may be a wait for this worker when the target touches the cut,
+# when the target is a variable, or when only the name is in sight. A target
+# that can be read as another name is a wait for that worker.
+# Claude Code は命令を 1000 字で切り、末尾に「… [+N chars]」を付ける。切られた命令が
+# この worker の待ち受けかもしれないのは、宛先が切れ目にかかるとき、宛先が変数の
+# とき、名前だけが見えるときである。別の名前と読み切れる宛先は、その worker の
+# 待ち受けである。
+def may_wait_for($ids):
+  "…? ?\\[\\+[0-9]+ chars\\]$" as $cut
+  | test($cut)
+    and (sub($cut; "") | . as $seen
+      | if test("worker_wait\\.sh") then
+          test(wait_verb + "(\\s+[^\\s;|&()<>]*)?$")
+          or any(scan(wait_verb + word) | .[0] | gsub("[\"\u0027\\\\]"; ""); test("^([$-]|$)"))
+        else any($ids[]; . as $id | $seen | mentions($id)) end);
+def waits_for($ids): addresses(wait_verb; $ids) or may_wait_for($ids);
 def finished: (.status // "running") | test("^(completed|failed|killed|stopped|done)$");
 
 [$input[0].background_tasks[] | objects | select(finished | not) | .command | strings] as $running
@@ -194,7 +204,7 @@ done <<<"$found"
 
 cat >&2 <<EOF
 worker が働いているのに、このセッションに裏の待ち受けが無い: $names
-このままターンを終えると、worker の【相談】【報告】が届いても、決定者が何か入力するまで気づけない(#958)。
+このままターンを終えると、worker の【相談】【報告】が届いても、決定者が何か入力するまで気づけない(#958)。herdr agent wait は、worker が CI を待って休むと終わるので、待ち受けに数えない。
 次のコマンドを、1 行ずつ Bash の run_in_background: true で流してから、ターンを終える。終わったら、出力の最後の行(result=…)と、その前の案内を読む。
 ${commands_text}待たなくてよい worker なら、何もせずにターンを終えてよい。この検問は、続けて 2 回は止めない。
 EOF

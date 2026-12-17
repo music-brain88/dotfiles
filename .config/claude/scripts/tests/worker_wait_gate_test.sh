@@ -173,7 +173,7 @@ test_stops_for_every_unwatched_worker() {
   ran 'herdr agent prompt claude-a "A"'
   ran 'herdr agent prompt claude-b "B"'
   ran 'herdr agent prompt claude-c "C"'
-  run "$(task 'herdr agent wait claude-b')"
+  run "$(task 'bash ~/.claude/skills/wt/worker_wait.sh claude-b')"
   stops_for claude-a claude-c
 }
 
@@ -218,10 +218,8 @@ test_passes_with_a_wait() {
   for command in 'bash ~/.claude/skills/wt/worker_wait.sh claude-foo' \
     'bash "$HOME/.claude/skills/wt/worker_wait.sh" "claude-foo"' \
     'n=claude-foo; bash ~/.claude/skills/wt/worker_wait.sh $n' \
-    'herdr agent wait claude-foo > /s/wait-claude-foo.json' \
-    'n=claude-foo; S=/s; herdr agent wait $n --until working > $S/w.json && herdr agent wait $n > $S/x.json' \
-    $'AGENT_NAME=claude-foo\nherdr agent wait "$AGENT_NAME"' \
-    'herdr agent prompt claude-foo "A" --wait'; do
+    $'AGENT_NAME=claude-foo\nbash ~/.claude/skills/wt/worker_wait.sh "$AGENT_NAME"' \
+    'bash ~/.claude/skills/wt/worker_wait.sh claude-foo > /s/wait-claude-foo.log'; do
     new_case
     worker working
     ran 'herdr agent prompt claude-foo "A"'
@@ -230,19 +228,38 @@ test_passes_with_a_wait() {
   done
 }
 
+# A wait for a state of herdr is not a wait for a letter: it ends when the worker
+# rests for CI, or with --until blocked does not end when a letter comes.
+# herdr の状態の待ちは、手紙の待ち受けではない。worker が CI を待って休むと終わり、
+# --until blocked なら手紙が届いても終わらない。
+test_waits_for_a_state_are_not_waits_for_a_letter() {
+  local command
+  for command in 'herdr agent wait claude-foo > /s/wait-claude-foo.json' \
+    'herdr agent wait claude-foo --until blocked' \
+    'n=claude-foo; S=/s; herdr agent wait $n --until working > $S/w.json && herdr agent wait $n > $S/x.json' \
+    $'AGENT_NAME=claude-foo\nherdr agent wait "$AGENT_NAME"' \
+    'herdr agent prompt claude-foo "A" --wait' \
+    'herdr agent prompt claude-foo "A" --wait --until working --until blocked'; do
+    new_case
+    worker working
+    ran 'herdr agent prompt claude-foo "A"'
+    run "$(task "$command")"
+    stops_for claude-foo
+  done
+}
+
 test_other_background_tasks_are_not_waits() {
   local command
   for command in 'bash ~/.claude/skills/wt/worker_wait.sh claude-foo-2' \
-    'herdr agent wait claude-foo-2' \
-    'n=claude-foo-2; herdr agent wait $n' \
-    'n=my-claude-foo; herdr agent wait $n' \
-    'herdr agent wait claude-bar > /s/claude-foo.json' \
+    'n=claude-foo-2; bash ~/.claude/skills/wt/worker_wait.sh $n' \
+    'n=my-claude-foo; bash ~/.claude/skills/wt/worker_wait.sh $n' \
+    'bash ~/.claude/skills/wt/worker_wait.sh claude-bar > /s/claude-foo.json' \
     'herdr agent prompt claude-foo "A"' \
     'CI_WAIT_HEAD=abc bash ~/.claude/skills/wt/ci_wait.sh 12 # claude-foo'; do
     new_case
     worker working
     ran 'herdr agent prompt claude-foo "A"'
-    run "$(task "$command")" '{"id":"b2","type":"subagent","status":"running","description":"herdr agent wait claude-foo"}'
+    run "$(task "$command")" '{"id":"b2","type":"subagent","status":"running","description":"bash ~/.claude/skills/wt/worker_wait.sh claude-foo"}'
     stops_for claude-foo
   done
 }
@@ -253,20 +270,46 @@ test_finished_waits_do_not_count() {
     new_case
     worker working
     ran 'herdr agent prompt claude-foo "A"'
-    run "$(task 'herdr agent wait claude-foo' "$status")"
+    run "$(task 'bash ~/.claude/skills/wt/worker_wait.sh claude-foo' "$status")"
     stops_for claude-foo
   done
 }
 
 # Claude Code cuts a command at 1000 characters / 命令は 1000 字で切られる
 test_clipped_command_counts_as_a_wait_when_it_may_be_one() {
-  new_case
-  worker working
-  ran 'herdr agent prompt claude-foo "A"'
-  run "$(task 'n=claude-foo; end=$((SECONDS+3600)); while … [+200 chars]')"
-  passes_because 'claude-foo の待ち受けは在る'
-  run "$(task 'while sleep 1; do date; done … [+200 chars]')"
-  stops_for claude-foo
+  local command
+  # In order: the target is cut (four forms), the target is a variable whose
+  # name is out of sight, only the name is in sight.
+  # 順に、宛先が切れ目にかかる(4 つの形)、宛先が変数で名前が見えない、名前だけが見える
+  for command in 'sleep 1; bash ~/.claude/skills/wt/worker_wait.sh… [+200 chars]' \
+    'sleep 1; bash ~/.claude/skills/wt/worker_wait.sh … [+200 chars]' \
+    'sleep 1; bash ~/.claude/skills/wt/worker_wait.sh claude-… [+200 chars]' \
+    'sleep 1; bash "$HOME/.claude/skills/wt/worker_wait.sh" "claude-fo… [+200 chars]' \
+    '. /s/env; bash ~/.claude/skills/wt/worker_wait.sh "$n" > /s/log; … [+200 chars]' \
+    'n=claude-foo; end=$((SECONDS+3600)); while … [+200 chars]'; do
+    new_case
+    worker working
+    ran 'herdr agent prompt claude-foo "A"'
+    run "$(task "$command")"
+    passes_because 'claude-foo の待ち受けは在る'
+  done
+}
+
+test_clipped_command_that_waits_for_another_worker_is_not_a_wait() {
+  local command
+  for command in 'while sleep 1; do date; done … [+200 chars]' \
+    'bash ~/.claude/skills/wt/worker_wait.sh claude-bar > /s/log; echo … [+200 chars]' \
+    'bash ~/.claude/skills/wt/worker_wait.sh claude-bar … [+200 chars]' \
+    'bash ~/.claude/skills/wt/worker_wait.sh "claude-foo-2"; echo claude-foo… [+200 chars]' \
+    '# after claude-foo
+bash ~/.claude/skills/wt/worker_wait.sh claude-bar; gh pr … [+200 chars]' \
+    'herdr agent wait claude-bar > /s/log; … [+200 chars]'; do
+    new_case
+    worker working
+    ran 'herdr agent prompt claude-foo "A"'
+    run "$(task "$command")"
+    stops_for claude-foo
+  done
 }
 
 # ---------------------------------------------------------------------------

@@ -38,9 +38,11 @@
 #             when it differs from <agent>
 #             作業指示に埋めた差出人(W-128)。<agent> と違うときだけ渡す
 #   The mailbox is that of the main checkout of the repository the worker runs
-#   in, so the current directory of the caller does not matter.
-#   郵便受けは、worker の居るリポジトリの main のチェックアウトのものを読むので、
-#   呼ぶ側の今のディレクトリには左右されない。
+#   in; the current directory of the caller is never used. A worker that is gone
+#   before its directory was seen ends the wait without reading a mailbox.
+#   郵便受けは、worker の居るリポジトリの main のチェックアウトのものを読む。呼ぶ側の
+#   今のディレクトリは使わない。居場所が分かる前に居なくなった worker では、郵便受けを
+#   読まずに終わる。
 #
 # Environment / 環境変数 (whole numbers of seconds unless noted / 断りが無ければ整数の秒):
 #   WORKER_WAIT_TIMEOUT         the whole wait (default 21600, at least 1)
@@ -73,8 +75,10 @@
 #   0  mail         a letter from the worker is in the mailbox / 手紙が在る
 #   1  blocked      the worker waits for an approval or a choice
 #                   worker が承認か選択を待っている
-#   2  the script cannot run (wrong argument, missing command, no repository);
-#      no result line / スクリプトが動けない。結果の行は出ない
+#   2  the script cannot run (wrong argument, missing command, a worker outside
+#      a git repository); no result line
+#      スクリプトが動けない(引数の誤り・コマンドが無い・worker の居場所が git の
+#      外)。結果の行は出ない
 #   3  gone         herdr no longer lists the worker / worker が herdr に居ない
 #   4  timeout      WORKER_WAIT_TIMEOUT ran out / 全体の時間切れ
 #   5  herdr_error  herdr kept failing / herdr の誤りが続いた
@@ -184,7 +188,7 @@ errors=0
 count_error() {
   errors=$((errors + 1))
   if [ "$errors" -gt "$retries" ]; then
-    echo "herdr の誤りが続いた: $herdr_problem。herdr の様子を確かめてから、同じ待ち受けを流し直す"
+    echo "herdr の誤りが続いた: $herdr_problem。herdr agent get $agent で、herdr が答えることと、worker がまだ居て待つ必要が在ることを確かめてから、同じ待ち受けを流し直す"
     finish herdr_error 5
   fi
   sleep "$retry_interval"
@@ -229,11 +233,16 @@ read_mail() {
   letters=()
   mail_problem=''
   if [ -z "$main_root" ]; then
-    # While herdr fails, the worker's directory is unknown: try the next round
-    # herdr が失敗している間は worker の居場所が分からないので、次の回に回す
-    [ "$state" != error ] || return 0
-    main_root="$(main_checkout "${agent_cwd:-.}")" || main_root="$(main_checkout .)" \
-      || die "neither the worker's directory nor the current one is in a git repository"
+    # Only a worker herdr lists has a directory. While herdr fails, try the next
+    # round; when the worker is gone, there is no mailbox to read. The caller's
+    # directory is no substitute: its project may hold a letter of the same sender.
+    # 居場所が分かるのは、herdr に居る worker だけである。herdr が失敗している間は次の
+    # 回に回し、worker が居なければ、読む郵便受けは無い。呼ぶ側のディレクトリで代えない。
+    # 別のプロジェクトに、同じ差出人の手紙が在りうる。
+    case "$state" in error | gone) return 0 ;; esac
+    [ -n "$agent_cwd" ] || die "herdr gave no directory for $agent, so its mailbox is unknown"
+    main_root="$(main_checkout "$agent_cwd")" \
+      || die "the directory of $agent is not in a git repository: $agent_cwd"
   fi
   # list ends with 0 even when it could not read; the reason is on stderr
   # list は読めなかったときも 0 で終わる。理由は stderr に出る
@@ -285,6 +294,7 @@ while :; do
   case "$state" in
     gone)
       echo "herdr に $agent が居ない。pane が閉じたのか、名前が違うのかを herdr agent list で確かめる"
+      [ -n "$main_root" ] || echo "worker の居場所が 1 度も分からなかったので、郵便受けは読んでいない。手紙が残っているかは、worker のリポジトリの main のチェックアウトで bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report を実行して確かめる"
       finish gone 3
       ;;
     blocked)

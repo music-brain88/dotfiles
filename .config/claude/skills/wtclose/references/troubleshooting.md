@@ -40,20 +40,11 @@ Claude Code は、Stop hook が 8 回続けてターンを続行させると、�
 
 次のセッションの司令塔は、`張り直し:` の値が `worker_wait.sh` なら、worker の状態によらず、値のとおり `run_in_background` で流す。`worker_wait.sh` は、休んでいる worker でも手紙が無ければ返らないためである。
 
-値が `herdr agent wait` なら、次の順で待ち受けを張り直す。状態ファイルの「張り直し:」に連結の形(`--until working` と既定の wait の連結)が書いてあっても、司令塔は worker の状態に応じて前半を省く。
+値が `herdr agent wait` か、`--wait` 付きの `herdr agent prompt` なら、司令塔は値のとおりには流さない。どちらも herdr の状態だけを待つので、worker が CI を待って休むと手紙の前に終わり、Stop hook `worker_wait_gate.sh` も待ち受けと数えない。`herdr agent prompt` は、流すと指示をもう一度送ってしまう。司令塔は、次の順で `worker_wait.sh` に置き換えて流す。
 
-1. 司令塔は、状態ファイルの「稼働中の worker」を読み、行ごとに `herdr agent get <名前>` で worker の状態を確かめる。
-2. worker が `working` のときは、司令塔は値の中で最初の `herdr agent wait` を見る。それが `--until working` 付きなら、司令塔はその wait の部分と、それに続く `&&` を省く。省く部分には、`"$AGENT_NAME"` のような変数の形と `> <パス>` のリダイレクトを含む。司令塔は、残り(代入・`herdr agent get`・後続の wait・監視)をそのまま `run_in_background` で実行する。最初の wait がこの形でなければ、司令塔は値のとおり実行する。`herdr agent get` の直後に worker が完了すると `--until working` は次の再開まで解決せず、後続のコマンドも始まらない。この部分を省くのは、その競合を避けるためである。次の例は、`/wt` の手順 5(2) の標準形である。
-
-   ```bash
-   # 「張り直し:」の値(⏎ の位置で改行する)
-   herdr agent wait "$AGENT_NAME" --until working > "<パス>/wait-working-${AGENT_NAME}.json" \⏎  && herdr agent wait "$AGENT_NAME" > "<パス>/wait-${AGENT_NAME}.json"
-   # worker が working のときに実行するコマンド
-   herdr agent wait "$AGENT_NAME" > "<パス>/wait-${AGENT_NAME}.json"
-   ```
-
-3. worker が `idle` か `done` なら、司令塔は `~/.claude/skills/wt/SKILL.md` の「相談 idle の判別」の 4 通り(相談待ち・完了・作業続行中のフラップ・裏の処理の待ち)で判定する。司令塔が張り直しを省いてよいのは、完了報告があるときだけである。
-4. worker が裏の処理(CI の watch など)を待っていて最終報告が無いなら、司令塔は連結の形を `run_in_background` で張る。前半が worker の再開で解決し、後半が最終報告の後に解決する。
+1. 司令塔は、状態ファイルの「稼働中の worker」の行から worker の名前を読み、`herdr agent get <名前>` で worker がまだ居ることを確かめる。
+2. worker が `idle` か `done` なら、司令塔は `~/.claude/skills/wt/SKILL.md` の「相談 idle の判別」の 4 通り(相談待ち・完了・作業続行中のフラップ・裏の処理の待ち)で判定する。完了報告があるなら、待ち受けは要らない。相談待ちなら、回答を送り、手紙を `ack` してから次に進む。
+3. 司令塔は、`bash ~/.claude/skills/wt/worker_wait.sh <名前>` を `run_in_background` で流す。値に別の監視(`gh pr checks --watch` など)が混ざっていれば、その部分は別のコマンドとして流す。
 
 ## 「呼び鈴を確かめられなかった」と注意に出た
 検問が呼ぶ `claude_mail.sh list` が、理由を 1 行で返している(`atuin` が無い、同期に失敗した、時間切れになった、など)。この注意は締めを止めない。司令塔は理由を 1 行でユーザーに報告し、そのまま締めてよい。未読の呼び鈴は消えずに残り、次のセッションの開始で出る。宛先の決まりと、理由ごとの直し方は、dotfiles の `docs/how-to/send-mail-across-machines.md` にある。

@@ -27,6 +27,9 @@ mkdir -p "$HOME" "$root/bin" "$root/outside"
 git init -q -b main "$root/repo"
 git -C "$root/repo" commit -q --allow-empty -m init
 git -C "$root/repo" worktree add -q -b feat/x "$root/tree"
+# Another project, whose mailbox must never be read / 別のプロジェクト。郵便受けを読んではいけない
+git init -q -b main "$root/other"
+git -C "$root/other" commit -q --allow-empty -m init
 
 # ---------------------------------------------------------------------------
 # Fakes / 偽のコマンド
@@ -272,6 +275,42 @@ test_gone() {
   after 0
 }
 
+# Nobody ever saw where the worker ran, so no mailbox is known to be its own. The
+# mailbox of the caller's project may hold a letter of the same sender.
+# worker の居場所が 1 度も分からなければ、どの郵便受けがその worker のものかも分からない。
+# 呼ぶ側のプロジェクトの郵便受けには、同じ差出人の手紙が在りうる。
+test_gone_before_its_directory_was_seen_reads_no_mailbox() {
+  local dir
+  for dir in "$root/outside" "$root/other" "$root/repo"; do
+    new_case
+    states 0 gone
+    letter 0 claude-foo
+    RUN_IN="$dir" run claude-foo
+    ends gone 3
+    [ "$(count_calls '^mail ')" -eq 0 ] || flunk "a mailbox was read from $dir"
+    out_has '郵便受けは読んでいない'
+  done
+  new_case
+  states 0 down 40 gone
+  letter 0 claude-foo
+  RUN_IN="$root/other" run claude-foo
+  ends gone 3
+  [ "$(count_calls '^mail ')" -eq 0 ] || flunk 'a mailbox was read after herdr came back'
+}
+
+test_gone_after_its_directory_was_seen_reads_its_mailbox() {
+  local dir
+  for dir in "$root/outside" "$root/other"; do
+    new_case
+    states 0 working 100 gone
+    RUN_IN="$dir" run claude-foo
+    ends gone 3
+    [ "$(count_calls "^mail $root/repo list")" -ge 2 ] || flunk "the mailbox was not read after the worker was gone, from $dir"
+    [ "$(count_calls '^mail ')" -eq "$(count_calls "^mail $root/repo list")" ] || flunk "another mailbox was read from $dir"
+    out_lacks '郵便受けは読んでいない'
+  done
+}
+
 test_rest_without_a_letter() {
   new_case
   states 0 working 50 'done'
@@ -328,6 +367,9 @@ test_herdr_keeps_failing() {
   ends herdr_error 5
   after 150
   out_has 'server_not_running'
+  # Starting again right away would fail the same way / すぐに流し直しても、同じ誤りになる
+  out_has 'herdr agent get claude-foo'
+  out_has 'worker がまだ居て待つ必要が在ることを確かめてから'
 }
 
 test_herdr_comes_back() {
@@ -350,7 +392,7 @@ test_mailbox_cannot_be_read() {
 # list prints nothing in a linked worktree / list は linked worktree の中では何も出さない
 test_mailbox_is_read_in_the_main_checkout() {
   local dir
-  for dir in "$root/tree" "$root/outside" "$root/repo"; do
+  for dir in "$root/tree" "$root/outside" "$root/repo" "$root/other"; do
     new_case
     states 0 working
     letter 0 claude-foo
@@ -376,8 +418,24 @@ test_cannot_run() {
   [ "$rc" -eq 2 ] || flunk 'a zero interval was accepted'
   WORKER_WAIT_MAIL="$root/none.sh" run claude-foo
   [ "$rc" -eq 2 ] || flunk 'a missing claude_mail.sh was accepted'
-  FAKE_CWD="$root/outside" RUN_IN="$root/outside" run claude-foo
-  [ "$rc" -eq 2 ] || flunk 'a wait without a repository was accepted'
+}
+
+# The worker runs outside git: no mailbox is its own, whatever the caller's
+# directory is / worker の居場所が git の外。呼ぶ側がどこに居ても、読む郵便受けは無い
+test_worker_outside_git_cannot_be_waited_for() {
+  local dir cwd
+  for cwd in "$root/outside" "$root/none" ''; do
+    for dir in "$root/outside" "$root/other" "$root/repo"; do
+      new_case
+      states 0 working
+      letter 0 claude-foo
+      FAKE_CWD="$cwd" RUN_IN="$dir" run claude-foo
+      [ "$rc" -eq 2 ] || flunk "want exit 2 for the worker in '$cwd', called from $dir"
+      [ -z "$out" ] || flunk "a result line for the worker in '$cwd'"
+      grep -qF "claude-foo" <<<"$err" || flunk "no reason for the worker in '$cwd'"
+      [ "$(count_calls '^mail ')" -eq 0 ] || flunk "a mailbox was read for the worker in '$cwd'"
+    done
+  done
 }
 
 # ---------------------------------------------------------------------------

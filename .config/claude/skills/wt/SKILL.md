@@ -194,12 +194,13 @@ bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 | `blocked` | 代理承認せず、人間に知らせる |
 | `no_mail` | 手紙が無いまま 25 分休んでいる。会話を読み、下記で判別する |
 | `gone` | `herdr agent list` で worker を探す |
-| `timeout` / `herdr_error` | 同じ待ち受けを流し直す[W-100] |
+| `timeout` | 同じ待ち受けを流し直す[W-100] |
+| `herdr_error` | `herdr agent get` で herdr と worker を確かめ、要るなら流し直す[W-100] |
 
 - MUST: Stop hook が「裏の待ち受けが無い」と止めたら、出たコマンドを流す。待たなくてよい worker なら、そのままターンを終える[W-132]
 - MUST NOT: 定期ポーリング(`herdr pane list` 等のループ)をしない[W-096]
 - MUST: 待ち受けと read は手順4のユニーク名を直接指す。名前の無い worker は、待ち受けに `<pane-id> <差出人>` を渡す[W-095]
-- MAY: 特定のステータスだけを待つときは、`herdr agent wait <agent-name> --until <STATUS>` を裏で流す(`herdr wait agent-status` は使わない)。出力は、自分のスクラッチパッドの下の `<agent-name>` を含む名前のファイルに書く[W-097][W-098][W-099][W-093][W-094]
+- MAY: 特定のステータスだけを待つとき(手紙は不可)は、`herdr agent wait <agent-name> --until <STATUS>` を裏で流す(`herdr wait agent-status` は使わない)。出力は、自分のスクラッチパッドの下の `<agent-name>` を含む名前のファイルに書く[W-097][W-098][W-099][W-093][W-094]
 
 **相談 idle の判別:**
 - MUST: 休んでいる worker を完了と断定せず、`herdr agent read <agent-name> --source recent --lines 50` で (1) 末尾近くに `【相談】`=相談待ち、(2) 完了報告=完了、(3) spinner が動き報告が無い=フラップ、(4) spinner が止まり「1 shell still running」で報告が無い=裏の処理の待ち、に分ける[W-102]
