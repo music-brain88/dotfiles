@@ -120,7 +120,7 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 - MUST: 2 段目の前に 1 段目の終了コード 0・`result.agent.name` が付けた名前で `result.agent.interactive_ready` が `true`・`herdr agent get` の成功と、`herdr agent read` でメニューと入力欄の未送信テキストが無いことを確かめ、`timeout` か `agent_not_found` なら 2 段目を送らず troubleshooting.md の回復手順に従う[W-052]
 - MUST: 作業指示は inline せずファイルに書き、起動プロンプトは上のコードの 1 行(パスは `$wb` を展開した絶対パス)にして「あなた自身が読み(サブエージェントに委任しない)」を削らない[W-053][W-054]
 - MUST: 2 段目には `--wait --until working --until blocked` を付ける[W-055]
-- MUST: 2 段目の後は戻り値(`agent_prompt_stalled`・`timeout`)によらず `herdr agent get` で読み、`working` なら手順5(2)の wait を仕掛け、`blocked` なら Enter で追撃せず知らせ、ほかはメニューが無いのを見て Enter で追撃する[W-056]
+- MUST: 2 段目の後は戻り値(`agent_prompt_stalled`・`timeout`)によらず `herdr agent get` で読み、`working` なら手順5(2)の待ち受けを流し、`blocked` なら Enter で追撃せず知らせ、ほかはメニューが無いのを見て Enter で追撃する[W-056]
 - MUST: エージェント名は、ブランチ名の prefix を除き `_` と `/` を `-` にして `claude-` を前置し、32 文字を超えたら単語を間引く[W-057]
 - MUST: `--model` は下記「作業者モデルの選択基準」で決め、ユーザーの指定があれば従う[W-058]
 - MUST: `--permission-mode auto` と `--autocompact 400k` を付けて起動する[W-059][W-061]
@@ -182,32 +182,32 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - MAY: `--wait` / `--until <STATUS>` / `--timeout <MS>` で送信と待ちを畳んでよい[W-092]
 
 #### (2) 上り=イベント
-委任直後は `working` を確かめてから待つ:
+指示か回答を送ったら、ターンを終える前に、その worker の `worker_wait.sh` が裏で動いていなければ、次を `run_in_background` で流す。動いていれば、それを使い続ける[W-130]:
 ```bash
-# gotcha: 対象が既に指定ステータスだと即座に解決してしまうため、working に遷移済みか確認してから仕掛ける
-AGENT_NAME=<agent-name>
-herdr agent get "$AGENT_NAME"
-
-herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドディレクトリ>/wait-${AGENT_NAME}.json"
+bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 ```
-`blocked` なら承認を仰ぎ、`idle` / `done` なら完了報告を W-102 のコマンドで読む(`idle` は下記で判別する)。
-- MUST: ログのファイル名に `<agent-name>` を含め、自分のスクラッチパッドの下に置く(`/tmp` 直下の固定パスは使わない)[W-093][W-094]
+`worker_wait.sh` は、worker が CI の待ちなどで休んでも、手紙が届くまで待つ。終わったら、最後の行の `result=` で分ける[W-131]:
+
+| `result` | 司令塔がやること |
+|---|---|
+| `mail` | 手紙と、W-102 のコマンドで会話を読む。`ack` の後、worker がまだ働いているか後で動き出すなら、流し直す |
+| `blocked` | 代理承認せず、人間に知らせる |
+| `no_mail` | 手紙が無いまま 25 分休んでいる。会話を読み、下記で判別する |
+| `gone` | `herdr agent list` で worker を探す |
+| `timeout` | 同じ待ち受けを流し直す[W-100] |
+| `herdr_error` | `herdr agent get` で herdr と worker を確かめ、要るなら流し直す[W-100] |
+
+- MUST: Stop hook が「裏の待ち受けが無い」と止めたら、出たコマンドを流す。待たなくてよい worker なら、そのままターンを終える[W-132]
 - MUST NOT: 定期ポーリング(`herdr pane list` 等のループ)をしない[W-096]
-- MUST: wait と read は手順4のユニーク名を直接指し、`herdr wait agent-status` でなく `herdr agent wait <agent-name>` を使う[W-095][W-098]
-- MAY: `--timeout`(ミリ秒)は省いてよい(無期限)[W-099]
-- MUST: 特定のステータスだけを待つときは `--until <STATUS>` を明示する。wait がタイムアウトしたら同じ wait を仕掛け直す[W-097][W-100]
-- SHOULD: 作業者が裏の処理を仕掛けてターンを終えた直後(`done` か `idle` で最終報告が無い)は、`--until working` と既定の wait を `&&` でつないで裏で流す[W-101]:
-  ```bash
-  herdr agent wait "$AGENT_NAME" --until working > "<司令塔自身のスクラッチパッドディレクトリ>/wait-working-${AGENT_NAME}.json" \
-    && herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドディレクトリ>/wait-${AGENT_NAME}.json"
-  ```
+- MUST: 待ち受けと read は手順4のユニーク名を直接指す。名前の無い worker は、待ち受けに `<pane-id> <差出人>` を渡す[W-095]
+- MAY: 特定のステータスだけを待つとき(手紙は不可)は、`herdr agent wait <agent-name> --until <STATUS>` を裏で流す(`herdr wait agent-status` は使わない)。出力は、自分のスクラッチパッドの下の `<agent-name>` を含む名前のファイルに書く[W-097][W-098][W-099][W-093][W-094]
 
 **相談 idle の判別:**
-- MUST: `idle` を完了と断定せず、`herdr agent read "$AGENT_NAME" --source recent --lines 50` で (1) 末尾近くに `【相談】`=相談待ち、(2) 完了報告=完了、(3) spinner が動き報告が無い=フラップ、(4) spinner が止まり「1 shell still running」で報告が無い=裏の処理の待ち、に分ける[W-102]
-- MUST: (3) は `working` を `herdr agent get` で確かめてから、(1) は手順5(1)で回答して `working` を確かめてから wait を仕掛け直し、(4) は確かめずに W-101 の連結 wait を張る[W-103][W-105][W-104]
+- MUST: 休んでいる worker を完了と断定せず、`herdr agent read <agent-name> --source recent --lines 50` で (1) 末尾近くに `【相談】`=相談待ち、(2) 完了報告=完了、(3) spinner が動き報告が無い=フラップ、(4) spinner が止まり「1 shell still running」で報告が無い=裏の処理の待ち、に分ける[W-102]
+- MUST: (1) は手順5(1)で回答し、手紙を `ack` してから、(3) と (4) はそのまま、待ち受けを流し直す[W-105][W-103][W-104]
 
 #### (3) 上り=内容
-- MUST: `idle`/`blocked` の検知は `herdr agent wait` で行い、`herdr agent read` で会話を読むときに郵便受けも `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` で読む[W-106]
+- MUST: 手紙と `blocked` の検知は `worker_wait.sh` で行う。待ち受けの外で郵便受けを読むときは `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` を使う[W-106]
 - MUST: 【相談】【報告】の正は会話で、手紙は要約 1 行である。扱い終えた手紙は行の末尾の `ack` で消す[W-107]
 - MUST NOT: 郵便受けに【報告】が無いことで完了報告を止めない(worker は置けなければ会話内報告に縮退する)[W-108]
 - MUST: 同じプロジェクトに司令塔が 2 つ在るときは、差出人が自分の起こした worker の手紙だけを扱い、ほかは ack しない[W-129]
