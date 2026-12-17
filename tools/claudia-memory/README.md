@@ -291,7 +291,7 @@ native の構成では、`nix/modules/cloudflared.nix` が systemd の user serv
 
 ホスト名の公開は最後に行う。先に公開すると、接続元を絞る規則が入るまでの間、どこからでも要求が届く。
 
-1. **接続元を絞る WAF の規則を入れる。** 対象のドメインの画面で Security rules のページを開き、**Create rule** > **Custom rules** を選ぶ。条件の式に次の 1 行を入れ、**Choose action** で **Block** を選び、**Deploy** を押す。**Save as Draft** では規則が効かない。
+1. **接続元を絞る WAF の規則を入れる。** 対象のドメインの画面で Security rules のページを開き、**Create rule** > **Custom rules** を選ぶ。**Rule name** に `claudia-memory: allow Anthropic only` と入れる。この名前は手順 6 で使う。条件の式に次の 1 行を入れ、**Choose action** で **Block** を選び、**Deploy** を押す。**Save as Draft** では規則が効かない。
 
    ```
    (http.host eq "memory.example.com" and not ip.src in {160.79.104.0/21 153.61.208.0/20})
@@ -303,13 +303,21 @@ native の構成では、`nix/modules/cloudflared.nix` が systemd の user serv
 
    ```bash
    wl-paste | install -D -m 600 /dev/stdin ~/.config/cloudflared/claudia-memory-token
-   cliphist list | grep -P '\teyJ' | cliphist delete
+   cliphist -preview-width 10000 list | grep eyJ | cliphist delete
    wl-copy --clear
    ```
 
-   1 行目は、トークンを画面に出さずにファイルへ書く。2 行目は、クリップボードの履歴(cliphist)から `eyJ` で始まる項目をすべて消す。この環境の cliphist は、コピーした文字をすべて保存するためである。3 行目は、クリップボードを空にする。
+   1 行目は、トークンを画面に出さずにファイルへ書く。2 行目は、クリップボードの履歴(cliphist)から、どこかに `eyJ` を含む項目をすべて消す。この環境の cliphist は、コピーした文字をすべて保存するためである。トークンは `eyJ` で始まるので、トークンを含むインストール用のコマンドを誤ってコピーしたときも、その項目が消える。`eyJ` を含むほかの項目(JWT など)も一緒に消える。`-preview-width 10000` を省くと、cliphist は項目の先頭の 100 文字しか見せないので、前置きの長いコマンドの中のトークンを見落とす。3 行目は、クリップボードを空にする。
 
-   次のコマンドが `1` を出せば、ファイルの中身はトークンの形をしている。`0` なら、インストール用のコマンドなど別のものをコピーしているので、やり直す。
+   数秒待ってから、履歴にトークンが残っていないことを確かめる。次のコマンドは件数だけを出し、トークンは出さない。
+
+   ```bash
+   cliphist -preview-width 10000 list | grep -c eyJ
+   ```
+
+   `0` が出れば、残っていない。`0` でなければ、上の 2 行目の削除をやり直し、`0` になるまで確かめる。cliphist はコピーした文字を別のプロセスで保存するので、削除の後に保存が終わることがある。
+
+   次のコマンドが `1` を出せば、ファイルの中身はトークンの形をしている。`0` なら、インストール用のコマンドなど別のものをコピーしているので、コピーから履歴の確認までをやり直す。
 
    ```bash
    grep -cE '^eyJ[A-Za-z0-9+/=_-]+$' ~/.config/cloudflared/claudia-memory-token
@@ -321,11 +329,19 @@ native の構成では、`nix/modules/cloudflared.nix` が systemd の user serv
    journalctl --user -u cloudflared -n 50
    ```
 5. **ホスト名を公開する。** トンネルの **Routes** タブで **Add route** > **Published application** を選ぶ。サブドメインとドメインに、手順 1 の式に書いたホスト名を入れる。**Service URL** に `http://127.0.0.1:7911` を入れ、**Add route** を押す。パスは空のままにする。ホスト名の DNS のレコードが自動で作られるかどうかは、公式の文書で確かめられなかった。無ければ、公式の [DNS records](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/) の手順で CNAME を足す。
-6. **規則が効いていることを確かめる。** 手元の機械は Anthropic の範囲の外にあるので、次のコマンドは `403` を出すはずである。`401` が出たら、要求が HTTP の口まで届いている。手順 5 で足したルートをすぐに消し、手順 1 の式のホスト名と **Deploy** を見直す。
+6. **規則が効いていることを確かめる。** 次の 3 つを順に確かめる。1 つでも確かめられなければ、手順 5 で足したルートを消してから原因を調べる。公開したまま調べない。
 
-   ```bash
-   curl -sS -o /dev/null -w '%{http_code}\n' https://memory.example.com/mcp
-   ```
+   1. HTTP の口が動いていることを確かめる。次のコマンドが `401` を出せば、動いている。止まっていると、規則が効いていなくても要求が HTTP の口まで届かず、次の確かめの意味が無くなる。
+
+      ```bash
+      curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7911/mcp
+      ```
+   2. 公開のホスト名への要求が断られることを確かめる。手元の機械は Anthropic の範囲の外にあるので、次のコマンドは `403` を出すはずである。`401` なら、規則が効かず、要求が HTTP の口まで届いている。`502` など、`403` 以外の値もすべて不合格とする。
+
+      ```bash
+      curl -sS -o /dev/null -w '%{http_code}\n' https://memory.example.com/mcp
+      ```
+   3. 断ったのが手順 1 の規則であることを確かめる。`403` は Cloudflare のほかの防御の機能も返すので、`403` だけでは合格にしない。対象のドメインの **Analytics** のページで **Events** タブ(Security Events)を開く。**Sampled logs** で今の要求を探し、手順 1 で付けた名前の規則が **Block** したことを見る。
 
 #### 止め方と戻し方
 
