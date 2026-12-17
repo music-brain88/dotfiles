@@ -452,16 +452,28 @@ fn running_out_of_file_descriptors_is_survived() {
   // One tick is 10 ms; a spinning loop would use about 100 of them in a second.
   assert!(cpu_ticks(serving.child.id()) - ticks < 30);
   drop(idle);
-  assert!(serving
-    .post(&recall("core/values.md"))
+  // サーバーが切断に気づいて記述子を閉じるまでは、受け取れても記憶のファイルを開けないことがある。
+  // Until the server notices the hang-ups and closes them, it may accept a request yet fail to open the memory.
+  let start = Instant::now();
+  while !post_when_free(serving.address, &recall("core/values.md"))
     .text()
-    .contains("誠実さ"));
+    .contains("誠実さ")
+  {
+    assert!(
+      start.elapsed() < Duration::from_secs(15),
+      "the server never recovered"
+    );
+    thread::sleep(Duration::from_millis(20));
+  }
   let log = serving.stop();
-  let failures = log
-    .iter()
-    .filter(|l| l.contains("http accept=failed"))
-    .count();
-  assert!((1..=3).contains(&failures), "{log:?}");
+  // 回数の上限は見ない。聞き直しのあいだに受け取りが通ると、次の失敗はまたログに出るためである。続けて失敗する
+  // 間に 1 行しか出さないことは `failing_accepts_are_waited_out_and_logged_once` が確かめる。
+  // No upper bound: an accept that succeeds during the retries lets the next failure be logged again. That a row
+  // of failures logs one line is covered by `failing_accepts_are_waited_out_and_logged_once`.
+  assert!(
+    log.iter().any(|l| l.contains("http accept=failed")),
+    "{log:?}"
+  );
 }
 
 fn cpu_ticks(pid: u32) -> u64 {
@@ -609,21 +621,19 @@ fn a_client_trickling_bytes_is_cut_off_at_the_deadline_of_the_whole_request() {
 fn connections_over_the_limit_are_refused_at_once_and_slots_come_back() {
   let fx = Fixture::new();
   let (address, log) = start(&fx, fs_store(&fx), limits(60_000, 2), 0);
+  // 途中で切れた接続の枠は、期限 (60 秒) を待たずに戻る。戻らなければ、次の回で枠を全部は取れない。
+  // Slots of broken connections return without waiting for the deadline (60 seconds); if one did not, the next
+  // round could not take them all.
   for _ in 0..3 {
-    let mut idle: Vec<TcpStream> = (0..2).map(|_| connect(address)).collect();
+    let mut idle = hold_every_slot(address, 2);
     for stream in &mut idle {
       stream.write_all(b"POST /mcp HTTP/1.1\r\n").unwrap();
     }
-    // accept は接続の順に進むので、3 つ目が届くときには、枠は 2 つとも埋まっている。
-    // Connections are accepted in order, so both slots are taken by the time the third arrives.
     let start = Instant::now();
     assert_eq!(read_answer(&mut connect(address)).status, 503);
     assert!(start.elapsed() < Duration::from_secs(5));
-    // 途中で切れた接続の枠は、期限 (60 秒) を待たずに戻る。
-    // Slots of broken connections return without waiting for the deadline (60 seconds).
-    drop(idle);
-    wait_until_idle(address, 2);
   }
+  assert_eq!(post_when_free(address, &rpc("ping", json!({}))).status, 200);
   assert!(log_without_busy(&log).is_empty());
 }
 
@@ -655,30 +665,44 @@ fn a_client_refused_for_lack_of_a_slot_can_read_the_whole_503() {
   assert_eq!((answer.status, answer.body.as_str()), (503, "busy\n"));
 }
 
-/// 枠が `slots` 個とも空くのを待つ。 / Waits until all `slots` slots are free.
-fn wait_until_idle(address: SocketAddr, slots: usize) {
+/// `slots` 個の枠を全部取った接続を返す。閉じたばかりの接続の枠は、サーバーが切断に気づくまで戻らないので、
+/// 全部取れるまでやり直す。サーバーは 1 つのスレッドで、届いた順に受け取って断る。そのため、最後に繋いだ
+/// `probe` が 503 を読めた時点で、先に繋いだ接続への 503 も、在ればもう届いている。待ち時間の長さで判断しない。
+/// Returns connections holding all `slots` slots. The slot of a connection just closed is not back until the server
+/// notices, so this retries until it has them all. One thread accepts and refuses in order of arrival: once
+/// `probe`, connected last, has read its 503, any 503 for the earlier ones has arrived too. No timing is guessed.
+fn hold_every_slot(address: SocketAddr, slots: usize) -> Vec<TcpStream> {
   let start = Instant::now();
   loop {
     let mut held: Vec<TcpStream> = (0..slots).map(|_| connect(address)).collect();
-    let brief = Some(Duration::from_millis(100));
-    // 枠を取れた接続には、何も返らない。断られた接続には、すぐに返事が来る。
-    // A connection holding a slot hears nothing back; a refused one gets its reply at once.
-    let all_held = held.iter_mut().all(|stream| {
-      stream.set_read_timeout(brief).unwrap();
-      stream
-        .read(&mut [0; 16])
-        .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-    });
-    drop(held);
+    // 枠を取れてしまった `probe` には、何も返らない。 / A `probe` that got a slot hears nothing back.
+    let mut probe = connect(address);
+    probe
+      .set_read_timeout(Some(Duration::from_secs(1)))
+      .unwrap();
+    let mut reply = Vec::new();
+    let refused = probe.read_to_end(&mut reply).is_ok() && reply.starts_with(b"HTTP/1.1 503 ");
+    let all_held = refused
+      && held.iter_mut().all(|stream| {
+        stream.set_nonblocking(true).unwrap();
+        let silent = stream
+          .read(&mut [0; 16])
+          .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+        stream.set_nonblocking(false).unwrap();
+        silent
+      });
     if all_held {
-      break;
+      return held;
     }
     assert!(
       start.elapsed() < Duration::from_secs(15),
       "the slots never came back"
     );
+    // ここで閉じる接続の枠も戻るまで間を空ける。空けないと、次の回を自分でふさぐ。
+    // Let the slots of these connections return too, or they would block the next round.
+    drop((held, probe));
+    thread::sleep(Duration::from_millis(100));
   }
-  assert_eq!(post_when_free(address, &rpc("ping", json!({}))).status, 200);
 }
 
 /// 決めた回数だけ、ロックを持ったまま書き込みの途中で panic する保存先。
