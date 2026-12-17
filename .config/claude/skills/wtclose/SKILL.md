@@ -60,7 +60,7 @@ bash ${CLAUDE_SKILL_DIR}/close_gate.sh --where
 **Constraints:**
 - **MUST**: open の PR は `gh pr list --state open` で、残っている worktree は `git worktree list` で、実物を確かめる。会話の記憶で埋めない
 - **MUST**: 司令塔が作っていない PR と worktree(別のセッションの司令塔が作ったもの、依存を更新する CI が作った PR など)も一覧に出る。司令塔はそれらを消さず、状態ファイルに「別のセッションの管轄」として書く。次の再開で `/wtload` は、その作業単位を名指しで出さずに 1 行に畳む(返事待ちの【相談】があるか、14 日以上動いていなければ名指しに戻す)
-- **MUST**: 司令塔は、裏の待ち受け(`run_in_background` で仕掛けた `herdr agent wait`、Monitor、ScheduleWakeup や /loop の予約)を、締める前に止めるか、裏タスクの `command` を字面のまま状態ファイルの「稼働中の worker」の `張り直し:` に書く。予約(ScheduleWakeup、/loop の予約)と、`command` の無い裏タスクは止める。待ち受けは新しいセッションに引き継がれないので、次のセッションの司令塔は、worker の状態を確かめてから「張り直し:」のコマンドを打つ(Troubleshooting「待ち受けを残して締めたい」)。
+- **MUST**: 司令塔は、裏の待ち受け(`run_in_background` で流した `worker_wait.sh` と `herdr agent wait`、Monitor、ScheduleWakeup や /loop の予約)を、締める前に止めるか、裏タスクの `command` を字面のまま状態ファイルの「稼働中の worker」の `張り直し:` に書く。予約(ScheduleWakeup、/loop の予約)と、`command` の無い裏タスクは止める。待ち受けは新しいセッションに引き継がれないので、次のセッションの司令塔は、worker の状態を確かめてから「張り直し:」のコマンドを打つ(Troubleshooting「待ち受けを残して締めたい」)。
 - **MUST**: 次の入口(次のセッションの司令塔が `/wtload` の出力を読んだ後に打つ、このセッションに固有の次の一手)を決める。再開の定型は `/wtload` が行うので、次の入口に入れない(下記「状態ファイルの書式」)
 
 ### 2. 作業物を仕分ける
@@ -172,7 +172,7 @@ as_of: 2026-10-04 18:30
 
 ## 稼働中の worker
 
-- claude-feat-x(pane w1:p2、worktree /home/user/.herdr/worktrees/example/feat-x、指示書 ~/Documents/Obsidian/AgentMemory/workbench/example/20261004-brief-feat-x.md、待っているもの: CI、張り直し: `herdr agent wait claude-feat-x --until working && herdr agent wait claude-feat-x`)
+- claude-feat-x(pane w1:p2、worktree /home/user/.herdr/worktrees/example/feat-x、指示書 ~/Documents/Obsidian/AgentMemory/workbench/example/20261004-brief-feat-x.md、待っているもの: CI、張り直し: `bash ~/.claude/skills/wt/worker_wait.sh claude-feat-x`)
 
 ## 判定の途中
 

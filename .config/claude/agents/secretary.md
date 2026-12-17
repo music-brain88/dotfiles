@@ -39,7 +39,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 
 ### 2. gh の関所の取り直し
 
-入力は PR の番号の一覧である。あなたは次の手順を PR ごとに行う。
+入力は PR の番号の一覧である。司令塔は、【報告】が届いた PR では、その worker の名前も渡す。あなたは次の手順を PR ごとに行う。
 
 1. `gh pr view <n> --json mergeStateStatus,mergeable,isDraft,headRefOid` で状態を取る。
 2. `mergeStateStatus` が `CLEAN` でないときは、理由ごとに分けて扱う。
@@ -49,14 +49,23 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
    - `DIRTY` のときは、コンフリクトありとして関所を通さず、司令塔に返す。
 3. 未解決の review thread を `gh api graphql` で数える。問い合わせは `reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }` を使う。`hasNextPage` が true のときは、続きのページを辿らずに「未解決の数は未確認」として関所を通さず、司令塔に返す。
 4. `gh pr view <n> --json statusCheckRollup` で check の結果を読む。
-5. 最新のレビューの本文に「No open issues」の行があるかを確かめる。
+5. PR の作者を除いた最新のレビューを、次のコマンドで読む。手順 5 と 6 は、どちらもこの 1 件のレビューで判定する。作者が review thread に返信すると、本文が空のレビューが先頭のコミットに付くためである(PR #953 で確かめた)。作者を除かないと、「No open issues」の行が無いように見え、レビューが先頭まで済んだようにも見える。
+
+   ```bash
+   gh pr view <n> --json author,headRefOid,reviews --jq '.author.login as $me | {head: .headRefOid, review: ([.reviews[] | select(.author.login != $me)] | max_by(.submittedAt) | if . then {by: .author.login, commit: .commit.oid, at: .submittedAt, no_open_issues: any(.body | split("\n")[]; test("^[*#\\s]*No open issues[*\\s]*🎉?\\s*$"))} else null end)}'
+   ```
+
+   `review.no_open_issues` が、本文に「No open issues」の行があるかどうかを表す。行の全体で照合するので、`No open issues were resolved.` のような文は数えない。
+6. 同じ出力の `review.commit` で、そのレビューがどのコミットに付いたかを読む。`review.commit` が `head` と違うことは、レビューの後に push があったという事実として返すだけにする。関所を通すかどうかの条件には使わない(下記「罠」の「最新コミットへのレビュー着弾」の項)。
 
 マージ可能なのは以下の3条件が揃った(AND)ときだけ:
 - required checks がすべて通過している
 - base ブランチに追随できている(BEHIND でない)
 - conversation がすべて解決している(未解決の review thread がない)
 
-返す値は PR ごとの番号、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、「No open issues」の行の有無である。
+返す値は PR ごとの番号、渡された worker の名前、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、PR の作者を除いた最新のレビューに「No open issues」の行が在るかどうか、そのレビューが付いたコミットと、それが先頭のコミットと同じかどうかである。レビューが 1 件も無いときは「レビューなし」と返す。
+
+あなたは worker の手紙を待たず、郵便受けの手紙を読むことも `ack` することもしない。手紙は司令塔が扱う。
 
 ### 3. マージ
 
@@ -138,7 +147,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 
 次の項目は、マージの関所の運用で実際に起きた挙動である。あなたは定型 2 と 3 を行うときに、これらを前提にする。
 
-- Copilot のレビューは、thread を付けずに概要の本文だけに指摘を書くことがある。thread の数がゼロでも合格とせず、最新のレビューの本文に「No open issues」の行があることを合格の条件にする。
+- Copilot のレビューは、thread を付けずに概要の本文だけに指摘を書くことがある。thread の数がゼロでも合格とせず、PR の作者を除いた最新のレビュー(定型 2 の手順 5)の本文に「No open issues」の行があることを合格の条件にする。
 - Copilot の自動レビューは push から着くまで 1〜2 分かかる。最後の push から 2 分以上あけてから関所を取り直す。
 - push(`gh pr update-branch` を含む)から間もない `CLEAN` は、Copilot 自動レビュー未着弾の暫定値(仮 CLEAN)とみなす。Copilot の自動レビューは push から着弾まで1〜2分かかるため、最新 push から少なくとも2分待ってから reviewThreads の未解決数(定型 2 の GraphQL)を最終チェックする。15秒待ちでは着弾が間に合わず防げなかった実例がある(#388)。
 - 着弾の手がかりとして `gh pr view <n> --json headRefOid,reviews --jq '{head: .headRefOid, reviewed: [.reviews[] | select(.author.login == "copilot-pull-request-reviewer") | .commit.oid]}'` で Copilot レビューが最新コミットに付いたかを見てよい。ただし Copilot は push ごとに必ず再レビューするとは限らないため、「最新コミットへのレビュー着弾」をマージの必須条件にはしない(来ないレビューを待ち続けることになる)。

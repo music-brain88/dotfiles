@@ -100,6 +100,15 @@
             "command": "bash $HOME/.claude/scripts/agent_toast.sh stop"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/scripts/worker_wait_gate.sh",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreToolUse": [

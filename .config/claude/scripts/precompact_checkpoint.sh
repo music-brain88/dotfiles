@@ -165,7 +165,7 @@ if [ -n "$transcript" ] && [ -r "$transcript" ] && [ -f "$transcript" ]; then
   # is not a name, so drop what starts or ends with a hyphen.
   # シェルの変数やフラグで切れたもの(claude-$slug、--until)は名前でないので、
   # ハイフンで始まるものと終わるものは捨てる。
-  named_agents="$({ grep -oE 'herdr agent (wait|prompt|start) \\*"?[a-z0-9_-]+' "$work/tail" || true; } \
+  named_agents="$({ grep -oE '(herdr agent (wait|prompt|start)|worker_wait\.sh) \\*"?[a-z0-9_-]+' "$work/tail" || true; } \
     | sed -E 's/.*[ "\\]//' | { grep -vE '^-|-$' || true; } | recent)"
   issues="${issues:-なし}"
   clickup="${clickup:-なし}"

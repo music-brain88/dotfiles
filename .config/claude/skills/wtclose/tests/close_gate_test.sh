@@ -1427,6 +1427,127 @@ test_mail_is_not_read_by_where() {
 }
 
 # ---------------------------------------------------------------------------
+# Together with worker_wait_gate.sh, the Stop hook of every session (#958)
+# 全部のセッションの Stop hook worker_wait_gate.sh と一緒に動かす(#958)
+#
+# P5 asks to stop a background wait or to write it down; the other hook asks
+# for a wait. Claude Code runs both at every turn end. These cases play the
+# turn ends of a commander who does what the hooks ask, and check that the turn
+# can end.
+# P5 は裏の待ち受けを止めるか書き残すことを求め、もう 1 つの hook は待ち受けを求める。
+# Claude Code は、ターンの終わりのたびに両方を走らせる。ここでは、hook の求めに従う
+# 司令塔のターンの終わりを順に再生し、ターンを終えられることを確かめる。
+# ---------------------------------------------------------------------------
+wait_gate="$script_dir/../../../scripts/worker_wait_gate.sh"
+wait_cmd='bash ~/.claude/skills/wt/worker_wait.sh claude-x'
+
+# A commander with claude-x in "working" / working の claude-x を持つ司令塔
+new_commander() {
+  new_case
+  mkdir -p "$case_dir/bin"
+  printf '#!/usr/bin/env bash\ncat "%s"\n' "$case_dir/agents.json" >"$case_dir/bin/herdr"
+  chmod +x "$case_dir/bin/herdr"
+  jq -cn '{result: {agents: [{name: "claude-x", pane_id: "w1:p2", agent_status: "working", agent_session: {value: "x"}}]}}' \
+    >"$case_dir/agents.json"
+  transcript="$case_dir/transcript.jsonl"
+  : >"$transcript"
+}
+# did <tool> <input JSON>: a tool call in the transcript / 記録に残るツールの呼び出し
+did() {
+  jq -cn --arg name "$1" --argjson input "$2" \
+    '{type: "assistant", message: {content: [{type: "tool_use", name: $name, input: $input}]}}' >>"$transcript"
+}
+instruct() { did Bash '{"command":"n=claude-x; herdr agent prompt $n \"A\""}'; }
+
+# turn_end <stop_hook_active> [background_tasks JSON]: run both hooks on the same
+# input. Sets closing_rc and waiting_rc.
+# 2 つの hook を同じ入力で走らせる
+closing_rc='' waiting_rc=''
+turn_end() {
+  local input
+  input="$(hook_input "${2:-[]}" | jq -c --arg t "$transcript" --argjson a "$1" '.transcript_path = $t | .stop_hook_active = $a')"
+  run_gate "$input"
+  closing_rc="$rc"
+  rc=0
+  HERDR_ENV=1 HERDR_PANE_ID=w1:p1 PATH="$case_dir/bin:$PATH" \
+    bash "$wait_gate" --explain <<<"$input" >"$case_dir/out" 2>"$case_dir/err" || rc=$?
+  waiting_rc="$rc"
+  out="closing=$closing_rc waiting=$waiting_rc"
+  err+=$'\n'"$(cat "$case_dir/err")"
+}
+# answers <closing> <waiting>: the exit codes of the two hooks
+answers() { [ "$closing_rc $waiting_rc" = "$1 $2" ] || flunk "want closing=$1 waiting=$2"; }
+
+test_wait_gate_lets_the_commander_stop_the_wait_while_closing() {
+  new_commander
+  write_state </dev/null
+  instruct
+  did Skill '{"skill":"wtclose"}'
+  turn_end false "[$(p5_task b1 "$wait_cmd")]"
+  answers 2 0
+  # The commander stops the wait, as P5 asks / P5 の求めのとおり、待ち受けを止める
+  turn_end true
+  answers 0 0
+}
+
+test_wait_gate_lets_the_commander_write_the_wait_down() {
+  new_commander
+  write_state </dev/null
+  instruct
+  did Skill '{"skill":"wtclose"}'
+  turn_end false "[$(p5_task b1 "$wait_cmd")]"
+  answers 2 0
+  write_workers "$(p5_line "$wait_cmd")"
+  turn_end true "[$(p5_task b1 "$wait_cmd")]"
+  answers 0 0
+}
+
+# The wait was stopped before /wtclose: nothing has stopped the turn yet, so
+# stop_hook_active is false and only the order in the transcript tells.
+# /wtclose の前に待ち受けを止めていた場合。まだどの hook も止めていないので
+# stop_hook_active は false で、記録の中の順だけが手がかりになる。
+test_wait_gate_is_quiet_when_closing_without_a_wait() {
+  new_commander
+  write_state </dev/null
+  instruct
+  did Skill '{"skill":"wtclose"}'
+  turn_end false
+  answers 0 0
+  grep -qF 'claude-x は締めの検問が受け持つ' <<<"$err" || flunk 'passed for another reason'
+}
+
+# An instruction sent while closing needs a wait again, and P5 wants it written
+# down. Each hook stops the turn once, and then the turn ends.
+# 締めの途中で指示を送ると、また待ち受けが要り、P5 はそれを書き残すことを求める。
+# 2 つの hook は 1 回ずつ止め、その後でターンを終えられる。
+test_wait_gate_and_p5_settle_after_an_instruction_while_closing() {
+  new_commander
+  write_state </dev/null
+  instruct
+  did Skill '{"skill":"wtclose"}'
+  instruct
+  turn_end false
+  answers 0 2
+  turn_end true "[$(p5_task b1 "$wait_cmd")]"
+  answers 2 0
+  write_workers "$(p5_line "$wait_cmd")"
+  turn_end true "[$(p5_task b1 "$wait_cmd")]"
+  answers 0 0
+}
+
+# However the commander answers, the wait gate never stops a continued turn
+# 司令塔がどう動いても、続行したターンを待ち受けの hook が止めることはない
+test_wait_gate_never_stops_a_turn_the_close_gate_continued() {
+  new_commander
+  instruct
+  turn_end false
+  answers 2 2
+  instruct
+  turn_end true
+  answers 2 0
+}
+
+# ---------------------------------------------------------------------------
 # --check: the commander's dry run / 司令塔の試し打ち
 # ---------------------------------------------------------------------------
 test_check_mode_reports_on_stdout() {
