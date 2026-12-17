@@ -717,7 +717,9 @@ class WaitLineTest(Base):
 
   def test_resting_worker_that_may_wait_for_ci_is_waited_for_at_once(self):
     """It goes on by itself when CI ends, and nobody would see its letter (review of #959)"""
-    for merge in (None, "BLOCKED", "UNKNOWN", "UNSTABLE", "BEHIND"):
+    # CLEAN, too: the worker may not have read the result of CI yet
+    # CLEAN も同じ。worker が CI の結果をまだ読んでいないことがある
+    for merge in (None, "BLOCKED", "UNKNOWN", "UNSTABLE", "BEHIND", "CLEAN"):
       for at in (AS_OF + HOUR, AS_OF - DAY):
         with self.subTest(merge=merge, at=at):
           self.tearDown()
@@ -731,14 +733,18 @@ class WaitLineTest(Base):
           self.assertIn("run_in_background: true", now)
           self.assertEqual(later, "")
 
-  def test_resting_worker_of_a_clean_pr_is_waited_for_after_an_instruction(self):
-    """CLEAN: CI has ended, so the worker does not go on by itself"""
-    self._unit("a", "idle", worker="claude-a")
-    self.fx.pr(5, "feat/a", merge="CLEAN")
-    self.fx.state()
-    now, later = self._now_and_later(self.run_ok())
-    self.assertEqual(now, "")
-    self.assertIn("claude-a", later)
+  def test_branch_with_shell_characters_is_not_put_into_a_command(self):
+    """The commander runs the line as it is (review of #959) / 司令塔は行をそのまま実行する"""
+    for status in ("working", "idle"):
+      with self.subTest(status=status):
+        self.tearDown()
+        self.setUp()
+        self._unit("a;touch$(id)", status)
+        self.fx.state()
+        lines = self._lines(self.run_ok())
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn(self.WAIT, lines[0])
+        self.assertIn("w2:p2(ブランチ feat/a;touch$(id))", lines[0])
 
   def test_working_worker_is_waited_for_at_once(self):
     self._unit("a", "working", worker="claude-a")

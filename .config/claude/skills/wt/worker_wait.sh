@@ -40,11 +40,11 @@
 #             when it differs from <agent>
 #             作業指示に埋めた差出人(W-128)。<agent> と違うときだけ渡す
 #   The mailbox is that of the main checkout of the repository the worker runs
-#   in (herdr's foreground_cwd, or cwd when that is not in git); the current
+#   in (herdr's cwd, or foreground_cwd when that is not in git); the current
 #   directory of the caller is never used. A worker that is gone before its
 #   directory was seen ends the wait without reading a mailbox.
 #   郵便受けは、worker の居るリポジトリの main のチェックアウトのものを読む(herdr の
-#   foreground_cwd。それが git の外なら cwd)。呼ぶ側の今のディレクトリは使わない。
+#   cwd。それが git の外なら foreground_cwd)。呼ぶ側の今のディレクトリは使わない。
 #   居場所が分かる前に居なくなった worker では、郵便受けを
 #   読まずに終わる。
 #
@@ -166,18 +166,20 @@ herdr_call() {
 }
 
 # read_agent: sets state to a herdr state, gone or error, and agent_dirs to the
-# directories to look for the repository in: where the worker runs now, then
-# where its pane was opened. The first one alone is not enough: it is the place
-# of any command the worker runs, such as a temporary directory.
+# directories to look for the repository in: where its pane was opened, then
+# where it runs now. /wt opens the pane in the worktree. The place it runs now
+# comes second because it follows any command of the worker, and one in another
+# repository would lead to the mailbox of that repository for good.
 # state を herdr の状態か gone か error にし、agent_dirs に、リポジトリを探す場所を
-# 入れる。worker がいま居る場所、pane を開いた場所の順である。前者だけでは足りない。
-# worker が一時ディレクトリなどで動かしているコマンドの場所が返りうるためである。
+# 入れる。pane を開いた場所、worker がいま居る場所の順である。/wt は pane を worktree で
+# 開く。いま居る場所を後にするのは、worker が動かしているコマンドの場所が返るためである。
+# それが別のリポジトリだと、その郵便受けを読み続けることになる。
 state=''
 agent_dirs=()
 read_agent() {
   if herdr_call "$call_margin" agent get "$agent"; then
     state="$(jq -r '.result.agent.agent_status // empty' "$work/herdr.out" 2>/dev/null)" || state=''
-    mapfile -t agent_dirs < <(jq -r '.result.agent | (.foreground_cwd, .cwd) | strings | select(. != "")' "$work/herdr.out" 2>/dev/null)
+    mapfile -t agent_dirs < <(jq -r '.result.agent | (.cwd, .foreground_cwd) | strings | select(. != "")' "$work/herdr.out" 2>/dev/null)
     if [ -z "$state" ]; then
       state=error
       herdr_problem='agent get gave no agent_status'

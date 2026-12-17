@@ -497,11 +497,12 @@ test_mailbox_is_read_in_the_main_checkout() {
   done
 }
 
-# Where the worker runs now comes before where its pane was opened; a command in
-# a directory outside git falls back to the pane.
-# worker がいま居る場所を、pane を開いた場所より先に見る。git の外で動いているコマンドの
-# 場所なら、pane の場所に戻る。
-test_foreground_directory_comes_first() {
+# Where the pane was opened comes before where the worker runs now, which may be
+# another repository for a moment. A pane opened outside git falls back to the
+# latter.
+# pane を開いた場所を、worker がいま居る場所より先に見る。後者は、一時的に別の
+# リポジトリのことがある。pane を開いた場所が git の外なら、後者を見る。
+test_directory_of_the_pane_comes_first() {
   local foreground cwd
   while read -r foreground cwd; do
     [ "$foreground" != - ] || foreground=''
@@ -512,10 +513,10 @@ test_foreground_directory_comes_first() {
     ends mail 0
     [ "$(count_calls "^mail $root/repo list")" -eq 1 ] || flunk "wrong mailbox for foreground '$foreground', cwd '$cwd'"
   done <<EOF
-$root/tree $root/other
+$root/other $root/tree
 $root/tree $root/outside
 $root/outside $root/tree
-$root/none $root/tree
+$root/tree $root/none
 - $root/tree
 EOF
 }

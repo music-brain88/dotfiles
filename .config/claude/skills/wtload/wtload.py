@@ -1384,6 +1384,9 @@ LETTER_LINE = re.compile(r"^(【相談】|【報告】) (\S+) 宛先=(\S+) 差�
 ACK_HINT = " | 扱い終えたら: "
 # The wait for the letters of one worker (/wt step 5) / worker 1 つの手紙の待ち受け(/wt の手順 5)
 WAIT_COMMAND = "bash ~/.claude/skills/wt/worker_wait.sh"
+# What worker_wait.sh accepts as <agent> and <sender> / worker_wait.sh が <agent> と <差出人> に受ける形
+WAIT_AGENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+WAIT_SENDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class Letter:
@@ -1674,39 +1677,45 @@ def wait_lines(units):
   the workers that go on by themselves are named here, or nobody would wait for
   them: those that work, and those that rest and may wait for CI. /wtload cannot
   tell a wait for CI from a finished worker; a needless wait ends with no_mail
-  after 25 minutes. A worker that rests is waited for only after an instruction
-  when it waits for an answer, when a letter of its own is left (the wait would
-  end at once), or when its PR is CLEAN (CI has ended). A settled PR needs no
-  wait. Letters are matched by sender, since a unit may still hold those of a
-  predecessor. An ask in the history names no worker, so it holds for all
-  workers of the unit.
+  after 25 minutes. A CLEAN PR does not tell either: the worker may not have
+  read the result of CI yet. A worker that rests is waited for only after an
+  instruction when it waits for an answer, or when a letter of its own is left
+  (the wait would end at once). A settled PR needs no wait. Letters are matched
+  by sender, since a unit may still hold those of a predecessor. An ask in the
+  history names no worker, so it holds for all workers of the unit.
+  The commander runs these lines as they are, and a branch name may hold
+  characters that the shell acts on, so a target that worker_wait.sh would
+  refuse is not put into a command.
   裏の待ち受けは新しいセッションに引き継がれず、Stop hook の worker_wait_gate.sh は、この
   セッションが指示を送った worker だけを見る。そのため、自分で動き出す worker はここで
   名指しにする。しないと、だれも待たない。働いている worker と、休んでいて CI の待ちかも
   しれない worker である。/wtload は CI の待ちと完了を見分けられないが、要らない待ち受けは
-  25 分後に no_mail で終わるだけである。休んでいる worker のうち、返事を待っているもの、
-  自分の手紙が残っているもの(待ち受けがすぐに終わる)、PR が CLEAN のもの(CI は終わって
-  いる)は、指示を送った後に待つ。PR が決着した作業単位の worker は待たない。手紙は差出人
-  で照らす。作業単位には、前任の手紙が残りうるためである。履歴の【相談】は worker の名前を
-  持たないので、その作業単位の全部の worker に当てる。
+  25 分後に no_mail で終わるだけである。PR が CLEAN でも見分けられない。worker が CI の結果を
+  まだ読んでいないことがある。休んでいる worker のうち、返事を待っているものと、自分の手紙が
+  残っているもの(待ち受けがすぐに終わる)は、指示を送った後に待つ。PR が決着した作業単位の
+  worker は待たない。手紙は差出人で照らす。作業単位には、前任の手紙が残りうるためである。
+  履歴の【相談】は worker の名前を持たないので、その作業単位の全部の worker に当てる。
+  司令塔はこの行をそのまま実行する。ブランチ名にはシェルが解釈する文字が入りうるので、
+  worker_wait.sh が断る宛先は、コマンドに入れない。
   """
-  at_once, after_answer = [], []
+  at_once, after_answer, refused = [], [], []
   for unit in units:
     if unit.outside:
       continue
     is_pr = isinstance(unit.pr, dict)
     settled = is_pr and unit.pr.get("state") in ("MERGED", "CLOSED")
-    clean = is_pr and unit.pr.get("mergeStateStatus") == "CLEAN"
     for name, status in unit.live:
       # A worker without a name signs its letters with the branch (/wt W-128)
       # 名前の無い worker の手紙の差出人は、ブランチから作った名前である(/wt の W-128)
       sender = name if name in unit.names else unit.branch.replace("/", "-")
       target = name if sender == name else f"{name} {sender}"
-      if status == "working":
-        at_once.append(target)
-      elif settled:
+      if settled and status != "working":
         continue
-      elif unit.open_ask or any(l.sender == sender for l in unit.letters) or clean:
+      if not (WAIT_AGENT.fullmatch(name) and WAIT_SENDER.fullmatch(sender)):
+        refused.append(f"{name}(ブランチ {unit.branch})")
+      elif status == "working":
+        at_once.append(target)
+      elif unit.open_ask or any(l.sender == sender for l in unit.letters):
         after_answer.append(target)
       else:
         at_once.append(target)
@@ -1719,6 +1728,9 @@ def wait_lines(units):
   if after_answer:
     lines.append(f"待ち受け: worker に回答か指示を送ったら、ターンを終える前に `{WAIT_COMMAND} <worker>` を "
                  f"Bash の run_in_background: true で流す(<worker>: {'、'.join(after_answer)})")
+  if refused:
+    lines.append("待ち受け: 次の worker は、名前かブランチ名に使えない文字が在るので、コマンドを出していない。"
+                 f"作業指示に埋めた差出人を確かめて流す: {'、'.join(refused)}")
   return lines
 
 
