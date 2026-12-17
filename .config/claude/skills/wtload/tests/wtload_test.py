@@ -633,6 +633,155 @@ class MailboxTest(Base):
     self.assertIsNone(wtload.parse_letter("呼び鈴 x 宛先=commander-proj 差出人=y 用件=z"))
 
 
+class WaitLineTest(Base):
+  """How to wait for the workers the commander acts on (#958) / 司令塔が手を打つ worker の待ち方"""
+
+  WAIT = "bash ~/.claude/skills/wt/worker_wait.sh"
+
+  def _unit(self, name, status, at=AS_OF + HOUR, worker=None):
+    wt = self.fx.worktree(name)
+    self.fx.row(at, "git status", wt)
+    self.fx.agent(worker, "w2:p2", wt, status)
+    return wt
+
+  def _lines(self, out):
+    return [line for line in out.splitlines() if line.startswith("待ち受け:")]
+
+  def _now_and_later(self, out):
+    """The line to run at once and the line to run after an answer; "" when absent"""
+    lines = self._lines(out)
+    later = [line for line in lines if "回答か指示を送ったら" in line]
+    now = [line for line in lines if line not in later]
+    self.assertLessEqual(len(now), 1)
+    self.assertLessEqual(len(later), 1)
+    return "".join(now), "".join(later)
+
+  def test_worker_that_waits_for_an_answer_is_waited_for_after_it(self):
+    """A waiting ask or a letter left in the mailbox would end the wait at once"""
+    self._unit("a", "idle", worker="claude-a")
+    wt = self.fx.worktree("b")
+    self.fx.row(AS_OF + HOUR, "git status", wt)
+    self.fx.agent("claude-b", "w3:p3", wt, "done")
+    self.fx.state()
+    letters = "\n".join([letter("【相談】", "20261118-010000-claude-a-0001", "claude-a", "feat/a: A か B か"),
+                         letter("【報告】", "20261118-010000-claude-b-0001", "claude-b", "feat/b: 済")])
+    now, later = self._now_and_later(self.run_ok(FAKE_MAIL_OUT=letters))
+    self.assertEqual(now, "")
+    self.assertIn("回答か指示を送ったら、ターンを終える前に", later)
+    self.assertIn(f"`{self.WAIT} <worker>`", later)
+    self.assertIn("claude-a", later)
+    self.assertIn("claude-b", later)
+
+  def test_worker_that_asked_by_push_is_waited_for_after_the_answer(self):
+    """An ask in the history leaves no letter / 履歴の push の【相談】は、手紙を残さない"""
+    wt = self._unit("a", "idle", worker="claude-a")
+    self.fx.row(AS_OF + 2 * HOUR, 'herdr agent prompt commander-proj "【相談】feat/a: A か B か"', wt)
+    self.fx.state()
+    now, later = self._now_and_later(self.run_ok())
+    self.assertEqual(now, "")
+    self.assertIn("claude-a", later)
+
+  def test_letter_of_a_predecessor_does_not_hold_back_the_successor(self):
+    """Letters count for their sender only, not for every worker of the unit (review of #959)"""
+    for kind in ("【相談】", "【報告】"):
+      for listed in (True, False):
+        with self.subTest(kind=kind, listed=listed):
+          self.tearDown()
+          self.setUp()
+          wt = self._unit("a", "done", worker="claude-a-2")
+          if listed:
+            # The predecessor is gone and only the state file names it
+            # 前任は herdr に居ない。状態ファイルだけが名前を持つ
+            self.fx.state(workers=f"- claude-a(pane w9:p9、worktree {wt}、待っているもの: 手紙)")
+          else:
+            self.fx.agent("claude-a", "w3:p3", wt, "idle")
+            self.fx.state()
+          out = self.run_ok(FAKE_MAIL_OUT=letter(kind, "20261118-010000-claude-a-0001", "claude-a", "feat/a: 引き継ぐ"))
+          self.assertIn("郵便受け、差出人 claude-a: feat/a: 引き継ぐ", out)
+          now, later = self._now_and_later(out)
+          self.assertTrue(now.endswith(f"`{self.WAIT} claude-a-2`"), now)
+          if listed:
+            self.assertEqual(later, "")
+          else:
+            self.assertTrue(later.endswith("(<worker>: claude-a)"), later)
+
+  def test_letter_signed_with_the_branch_is_of_the_worker_without_a_name(self):
+    """W-128: the sender of a worker without a name comes from the branch"""
+    wt = self._unit("a", "idle")
+    self.fx.agent("claude-a", "w3:p3", wt, "done")
+    self.fx.state()
+    now, later = self._now_and_later(self.run_ok(
+      FAKE_MAIL_OUT=letter("【相談】", "20261118-010000-feat-a-0001", "feat-a", "feat/a: A か B か")))
+    self.assertTrue(now.endswith(f"`{self.WAIT} claude-a`"), now)
+    self.assertTrue(later.endswith("(<worker>: w2:p2 feat-a)"), later)
+
+  def test_resting_worker_that_may_wait_for_ci_is_waited_for_at_once(self):
+    """It goes on by itself when CI ends, and nobody would see its letter (review of #959)"""
+    # CLEAN, too: the worker may not have read the result of CI yet
+    # CLEAN も同じ。worker が CI の結果をまだ読んでいないことがある
+    for merge in (None, "BLOCKED", "UNKNOWN", "UNSTABLE", "BEHIND", "CLEAN"):
+      for at in (AS_OF + HOUR, AS_OF - DAY):
+        with self.subTest(merge=merge, at=at):
+          self.tearDown()
+          self.setUp()
+          self._unit("a", "done", at=at, worker="claude-a")
+          if merge:
+            self.fx.pr(5, "feat/a", merge=merge)
+          self.fx.state()
+          now, later = self._now_and_later(self.run_ok())
+          self.assertTrue(now.endswith(f"`{self.WAIT} claude-a`"), now)
+          self.assertIn("run_in_background: true", now)
+          self.assertEqual(later, "")
+
+  def test_branch_with_shell_characters_is_not_put_into_a_command(self):
+    """The commander runs the line as it is (review of #959) / 司令塔は行をそのまま実行する"""
+    for status in ("working", "idle"):
+      with self.subTest(status=status):
+        self.tearDown()
+        self.setUp()
+        self._unit("a;touch$(id)", status)
+        self.fx.state()
+        lines = self._lines(self.run_ok())
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn(self.WAIT, lines[0])
+        self.assertIn("w2:p2(ブランチ feat/a;touch$(id))", lines[0])
+
+  def test_working_worker_is_waited_for_at_once(self):
+    self._unit("a", "working", worker="claude-a")
+    self.fx.state()
+    lines = self._lines(self.run_ok())
+    self.assertEqual(len(lines), 1)
+    self.assertIn("次をすぐに Bash の run_in_background: true で流す", lines[0])
+    self.assertTrue(lines[0].endswith(f"`{self.WAIT} claude-a`"))
+
+  def test_working_worker_is_named_in_a_quiet_resume(self):
+    """The quiet line says nothing happened, but nobody waits for the worker yet"""
+    self._unit("a", "working", at=AS_OF - DAY, worker="claude-a")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertIn(f"`{self.WAIT} claude-a`", "\n".join(self._lines(out)))
+
+  def test_worker_without_a_name_gets_its_sender(self):
+    """W-128: its letters are signed with the branch / 手紙の差出人はブランチから作った名前"""
+    self._unit("a", "working")
+    self.fx.state()
+    self.assertIn(f"`{self.WAIT} w2:p2 feat-a`", "\n".join(self._lines(self.run_ok())))
+
+  def test_no_line_without_a_worker_to_act_on(self):
+    """No worker, a settled PR and a unit of another session add nothing"""
+    fx = self.fx
+    moved = fx.worktree("moved")
+    fx.row(AS_OF + HOUR, "git status", moved)
+    self._unit("merged", "idle", worker="claude-merged")
+    fx.pr(9, "feat/merged", state="MERGED", merged=AS_OF - HOUR)
+    other = self._unit("other", "working", worker="claude-other")
+    fx.state(remaining=f"- [別のセッションの管轄] worktree `{other}` 別の司令塔")
+    out = self.run_ok()
+    self.assertIn("feat/moved", out)
+    self.assertEqual(self._lines(out), [])
+
+
 class QuietConditionTest(Base):
   """The quiet line is only for a resume with nothing to act on (review #5)"""
 

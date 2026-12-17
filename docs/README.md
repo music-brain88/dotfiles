@@ -59,6 +59,7 @@
 - [reference/color-palette.md](./reference/color-palette.md) - カラーパレット基準表 (onedark)
 - [reference/tool-management-map.md](./reference/tool-management-map.md) - ツール管轄マップ(どのツールをどの層が管理するか)
 - [reference/claude-mail.md](./reference/claude-mail.md) - 司令塔の郵便受け `claude_mail.sh` の仕様(worker の【相談】【報告】、一覧のコマンド `mailbox`、UserPromptSubmit の hook)
+- [reference/worker-wait.md](./reference/worker-wait.md) - worker の手紙の待ち受け `worker_wait.sh` と、待ち受けの流し忘れを止める Stop hook `worker_wait_gate.sh` の仕様(止まる条件・外し方)
 - [reference/terminal-browser.md](./reference/terminal-browser.md) - terminal-browser の導入と、device-auth の承認ページを開くラッパーの振り分け
 
 ---

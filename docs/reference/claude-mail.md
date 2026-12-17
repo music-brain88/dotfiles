@@ -149,5 +149,6 @@ bash $HOME/.claude/scripts/claude_mail.sh hook 2>/dev/null || true
 
 ## 🔗 Related Documentation
 
+- [worker-wait.md](./worker-wait.md) - 手紙が届くまで司令塔が裏で待つスクリプトと、待ち受けの流し忘れを止める Stop hook
 - [how-to/send-mail-across-machines.md](../how-to/send-mail-across-machines.md) - 別の機械の司令塔に連絡する手順
 - [explanation/architecture.md](../explanation/architecture.md) - dotfiles の設計

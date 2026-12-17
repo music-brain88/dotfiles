@@ -126,6 +126,7 @@ new_case() {
 {"type":"tool_use","input":{"command":"herdr agent wait claude-worker > /tmp/out"}}
 {"type":"tool_use","input":{"command":"herdr agent start \"claude-$slug\" --kind claude"}}
 {"type":"tool_use","input":{"command":"herdr agent wait --until done"}}
+{"type":"tool_use","input":{"command":"bash ~/.claude/skills/wt/worker_wait.sh claude-waited"}}
 EOF
 }
 
@@ -222,7 +223,7 @@ EOF
   assert_has '- ClickUp: 86abc123'
   # The escaped name is found; names cut by a variable or a flag are dropped.
   # エスケープされた名前を拾い、変数やフラグで切れたものは捨てる。
-  assert_has '- herdr の agent: claude-worker, commander-fixture'
+  assert_has '- herdr の agent: claude-waited, claude-worker, commander-fixture'
   assert_has '## 次に読むもの'
   assert_has "- 状態ファイル: $mem/state_commander-fixture.md(as_of: 2026-11-01 09:00)"
   assert_lacks '未確認'

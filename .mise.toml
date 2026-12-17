@@ -137,14 +137,18 @@ run = [
 ]
 
 [tasks."claude:wt-test"]
-description = "Run the tests of the /wt helper scripts ci_wait.sh and gpg_cache_check.sh (fake gh / sleep / date / git / gpg only, never calls the real GitHub or touches the real keyring)"
+description = "Run the tests of the /wt helper scripts ci_wait.sh, gpg_cache_check.sh and worker_wait.sh, and of the Stop hook worker_wait_gate.sh (fakes only, never calls the real GitHub or herdr or touches the real keyring or mailbox)"
 # 偽の gh・sleep・date で CI の待ち受け ci_wait.sh を、偽の git・gpg で GPG の確認 gpg_cache_check.sh を試す。
+# worker の手紙の待ち受け worker_wait.sh と Stop hook の worker_wait_gate.sh は、偽の herdr・claude_mail.sh で試す (#958)。
 # 実物の GitHub は呼ばず、実物の鍵束と gpg-agent には触らない。偽の sleep は偽の時計を進めるだけなので、数秒で終わる。
-# Exercises ci_wait.sh with fake gh, sleep and date, and gpg_cache_check.sh with fake git and gpg;
+# Exercises ci_wait.sh with fake gh, sleep and date, gpg_cache_check.sh with fake git and gpg, and
+# worker_wait.sh and the Stop hook worker_wait_gate.sh with fake herdr and claude_mail.sh (#958);
 # the real GitHub, keyring and gpg-agent are never touched. The fake sleep only moves a fake clock, so it ends in seconds.
 run = [
   "bash .config/claude/skills/wt/tests/ci_wait_test.sh",
   "bash .config/claude/skills/wt/tests/gpg_cache_check_test.sh",
+  "bash .config/claude/skills/wt/tests/worker_wait_test.sh",
+  "bash .config/claude/scripts/tests/worker_wait_gate_test.sh",
 ]
 
 [tasks."memory:index"]
