@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# Tests for worker_wait.sh / worker の手紙の待ち受け worker_wait.sh のテスト
+#
+# Every case plays a timetable: at which second the worker is in which state,
+# and at which second a letter arrives. Fake herdr, claude_mail.sh, sleep and
+# date read one fake clock, and waiting only moves that clock, so six hours of
+# waiting take no time. The real herdr and the real mailbox are never called.
+# The git repository is a fixture in a temporary directory.
+# 各ケースは時間割を再生する。何秒目に worker がどの状態で、何秒目に手紙が届くかを
+# 書く。偽の herdr・claude_mail.sh・sleep・date は 1 つの偽の時計を読み、待ちは時計を
+# 進めるだけなので、6 時間の待ちも一瞬で終わる。実物の herdr と郵便受けは呼ばない。
+# git のリポジトリは、一時ディレクトリの fixture である。
+#
+# Usage / 使い方: bash .config/claude/skills/wt/tests/worker_wait_test.sh [name-filter]
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+wait_sh="$script_dir/../worker_wait.sh"
+filter="${1:-}"
+
+root="$(mktemp -d)"
+trap 'rm -rf "$root"' EXIT
+export HOME="$root/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
+mkdir -p "$HOME" "$root/bin" "$root/outside"
+git init -q -b main "$root/repo"
+git -C "$root/repo" commit -q --allow-empty -m init
+git -C "$root/repo" worktree add -q -b feat/x "$root/tree"
+
+# ---------------------------------------------------------------------------
+# Fakes / 偽のコマンド
+# $FAKE_DIR/clock    the time in seconds / 時刻(秒)
+# $FAKE_DIR/states   "<second> <state>" lines in order. Besides the states of
+#                    herdr, "gone" answers agent_not_found and "down" answers
+#                    server_not_running.
+#                    「<秒> <状態>」の行を順に書く。herdr の状態のほかに、gone は
+#                    agent_not_found、down は server_not_running を返す
+# $FAKE_DIR/letters  "<second> <line of claude_mail.sh list>" lines
+# $FAKE_DIR/calls    every call of herdr and claude_mail.sh / 呼び出しの控え
+# FAKE_READ_COST     seconds one answer of herdr or of the mailbox takes
+#                    herdr か郵便受けが 1 回答えるのにかかる秒数
+# ---------------------------------------------------------------------------
+cat >"$root/bin/herdr" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "herdr $*" >>"$FAKE_DIR/calls"
+clock="$(cat "$FAKE_DIR/clock")"
+state_at() { awk -v t="$1" '$1 <= t { s = $2 } END { print s }' "$FAKE_DIR/states"; }
+fail() { printf '{"error":{"code":"%s","message":"fake"},"id":"fake"}\n' "$1" >&2; exit 1; }
+answer() { printf '{"result":{"agent":{"name":"claude-foo","agent_status":"%s","cwd":"%s"}}}\n' "$1" "$FAKE_CWD"; }
+[ "$1" = agent ] || exit 99
+verb="$2"
+shift 3
+state="$(state_at "$clock")"
+case "$verb" in
+  get)
+    echo $((clock + ${FAKE_READ_COST:-0})) >"$FAKE_DIR/clock"
+    case "$state" in gone) fail agent_not_found ;; down) fail server_not_running ;; esac
+    answer "$state"
+    ;;
+  wait)
+    until=' '
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --until) until+="$2 " ;;
+        --timeout) limit=$(($2 / 1000)) ;;
+        *) echo "fake herdr: unexpected argument: $1" >&2; exit 99 ;;
+      esac
+      shift 2
+    done
+    [ "$until" != ' ' ] || until=' idle done blocked '
+    # Every second in which the state can change, within the limit
+    # 状態が変わりうる秒を、時間切れまで順に見る
+    for t in "$clock" $(awk -v a="$clock" -v b="$((clock + limit))" '$1 > a && $1 <= b { print $1 }' "$FAKE_DIR/states"); do
+      state="$(state_at "$t")"
+      echo "$t" >"$FAKE_DIR/clock"
+      case "$state" in gone) fail agent_not_found ;; down) fail server_not_running ;; esac
+      if [[ "$until" == *" $state "* ]]; then
+        echo $((t + ${FAKE_READ_COST:-0})) >"$FAKE_DIR/clock"
+        answer "$state"
+        exit 0
+      fi
+    done
+    echo $((clock + limit)) >"$FAKE_DIR/clock"
+    fail timeout
+    ;;
+  *) exit 99 ;;
+esac
+EOF
+cat >"$root/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+echo $(($(cat "$FAKE_DIR/clock") + $1)) >"$FAKE_DIR/clock"
+EOF
+cat >"$root/bin/date" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "+%s" ] || { echo "fake date: unexpected arguments: $*" >&2; exit 99; }
+cat "$FAKE_DIR/clock"
+EOF
+chmod +x "$root/bin/"*
+cat >"$root/fake_mail.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "mail $PWD $*" >>"$FAKE_DIR/calls"
+[ "$*" = 'list --no-sync --kind consult,report' ] || { echo "fake mail: unexpected arguments: $*" >&2; exit 64; }
+if [ -n "${FAKE_MAIL_ERR:-}" ]; then echo "$FAKE_MAIL_ERR" >&2; exit 0; fi
+clock="$(cat "$FAKE_DIR/clock")"
+awk -v t="$clock" '$1 <= t { sub(/^[0-9]+ /, ""); print }' "$FAKE_DIR/letters"
+echo $((clock + ${FAKE_READ_COST:-0})) >"$FAKE_DIR/clock"
+EOF
+export WORKER_WAIT_MAIL="$root/fake_mail.sh" FAKE_CWD="$root/tree"
+export PATH="$root/bin:$PATH"
+
+# ---------------------------------------------------------------------------
+# Runner and assertions / 実行と検証
+# ---------------------------------------------------------------------------
+new_case() {
+  FAKE_DIR="$(mktemp -d "$root/case.XXXXXX")"
+  export FAKE_DIR
+  echo 0 >"$FAKE_DIR/clock"
+  : >"$FAKE_DIR/states"
+  : >"$FAKE_DIR/letters"
+  : >"$FAKE_DIR/calls"
+}
+# states <second> <state>... / letter <second> <sender> [subject]
+states() { printf '%s %s\n' "$@" >>"$FAKE_DIR/states"; }
+letter() {
+  printf '%s 【報告】 20261217-000000-%s-ab12 宛先=commander-repo 差出人=%s 時刻=2026-12-17T14:46:00+0900 用件=%s | 扱い終えたら: bash ~/.claude/scripts/claude_mail.sh ack commander-repo 20261217-000000-%s-ab12\n' \
+    "$1" "$2" "$2" "${3:-feat/x: 済}" "$2" >>"$FAKE_DIR/letters"
+}
+
+out='' err='' rc=0 last='' waited=''
+# A wait that never ends would spin forever on the fake clock, so each run is
+# bounded by the real timeout and then fails with exit 124.
+# 偽の時計の上で終わらない待ちは無限に回るので、実物の timeout で区切る。
+run() {
+  rc=0
+  (cd "${RUN_IN:-$root/repo}" && timeout 60 bash "$wait_sh" "$@") >"$FAKE_DIR/out" 2>"$FAKE_DIR/err" || rc=$?
+  out="$(cat "$FAKE_DIR/out")"
+  err="$(cat "$FAKE_DIR/err")"
+  last="${out##*$'\n'}"
+  waited="${last##*waited=}"
+}
+
+current='' failures=0 passed=0
+flunk() {
+  printf 'FAIL %s: %s\n  exit=%s\n  stdout: %s\n  stderr: %s\n' "$current" "$1" "$rc" "$out" "$err"
+  exit 1
+}
+# ends <result> <exit code>: the last line and the exit code agree
+ends() {
+  [ "$rc" -eq "$2" ] || flunk "exit code: want $2, got $rc"
+  [[ "$last" =~ ^result=$1\ agent=[^\ ]+\ status=[a-z]+\ letters=[0-9]+\ waited=[0-9]+$ ]] || flunk "last line: want result=$1, got '$last'"
+}
+after() { [ "$waited" -eq "$1" ] || flunk "waited: want $1, got $waited"; }
+out_has() { grep -qF -- "$1" <<<"$out" || flunk "stdout lacks: $1"; }
+out_lacks() { ! grep -qF -- "$1" <<<"$out" || flunk "stdout unexpectedly has: $1"; }
+count_calls() { grep -c -- "$1" "$FAKE_DIR/calls" || true; }
+
+# ---------------------------------------------------------------------------
+# A letter / 手紙が届く
+# ---------------------------------------------------------------------------
+test_letter_already_there_ends_at_once() {
+  new_case
+  states 0 working
+  letter 0 claude-foo 'feat/x: A か B か'
+  run claude-foo
+  ends mail 0
+  after 0
+  out_has '用件=feat/x: A か B か'
+  out_has 'claude_mail.sh ack commander-repo 20261217-000000-claude-foo-ab12'
+}
+
+# The failure of #958: the worker rests for CI, resumes and then reports
+# #958 で起きた形。worker は CI の待ちで休み、再開してから報告する
+test_letter_after_a_rest_for_ci() {
+  new_case
+  states 0 working 600 'done' 1380 working 1500 'done'
+  letter 1490 claude-foo
+  run claude-foo
+  ends mail 0
+  after 1500
+}
+
+test_letter_while_the_worker_keeps_working_is_seen_within_the_interval() {
+  new_case
+  states 0 working
+  letter 1000 claude-foo
+  run claude-foo
+  ends mail 0
+  after 1200
+  [[ "$last" == *' status=working '* ]] || flunk 'status is not working'
+}
+
+# The commander may start the wait before the worker picks the answer up
+# 司令塔は、worker が回答を読み始める前に待ち受けを流すことがある
+test_worker_still_idle_at_the_start() {
+  new_case
+  states 0 idle 5 working 100 idle
+  letter 99 claude-foo
+  run claude-foo
+  ends mail 0
+  after 100
+}
+
+# The letter and the rest both come in the second between the two reads. With
+# the mailbox read first, the script would sleep on the rest for an interval.
+# 手紙と休みが、2 つの読み取りの間に来る。郵便受けを先に読む順だと、休みの待ちに
+# 入って 1 回の眠りの分だけ遅れる。
+test_letter_between_the_two_reads_is_not_missed() {
+  new_case
+  states 0 working 1 'done'
+  letter 1 claude-foo
+  FAKE_READ_COST=1 run claude-foo
+  ends mail 0
+  [ "$waited" -le 5 ] || flunk "the letter was seen after $waited seconds"
+}
+
+test_letter_of_a_worker_that_is_gone() {
+  new_case
+  states 0 working 100 gone
+  letter 90 claude-foo
+  run claude-foo
+  ends mail 0
+}
+
+test_letters_of_others_are_not_taken() {
+  new_case
+  states 0 'done'
+  letter 0 claude-foo-2
+  letter 0 my.claude-foo
+  letter 0 claude-bar 'feat/y: 差出人=claude-foo 時刻=2026-12-17 を見て'
+  run claude-foo
+  ends no_mail 6
+  out_lacks 'claude-bar'
+}
+
+test_sender_that_differs_from_the_agent() {
+  new_case
+  states 0 working
+  letter 10 feat-x
+  run w4D:p2 feat-x
+  ends mail 0
+  [ "$(count_calls '^herdr agent get w4D:p2')" -ge 1 ] || flunk 'herdr was not asked for the pane'
+}
+
+# ---------------------------------------------------------------------------
+# No letter / 手紙が届かない
+# ---------------------------------------------------------------------------
+test_blocked() {
+  new_case
+  states 0 working 100 blocked
+  run claude-foo
+  ends blocked 1
+  after 100
+  new_case
+  states 0 'done' 100 blocked
+  run claude-foo
+  ends blocked 1
+  after 100
+}
+
+test_gone() {
+  new_case
+  states 0 working 100 gone
+  WORKER_WAIT_RETRY_INTERVAL=1 run claude-foo
+  ends gone 3
+  new_case
+  states 0 gone
+  run claude-foo
+  ends gone 3
+  after 0
+}
+
+test_rest_without_a_letter() {
+  new_case
+  states 0 working 50 'done'
+  run claude-foo
+  ends no_mail 6
+  after 1550
+  out_has 'herdr agent read claude-foo --source recent --lines 50'
+}
+
+# CI of this repository took 7 to 13 minutes / このリポジトリの CI は 7〜13 分だった
+test_grace_is_longer_than_ci_and_restarts_when_the_worker_moves() {
+  new_case
+  states 0 'done' 1400 working 1401 'done'
+  run claude-foo
+  ends no_mail 6
+  after 2901
+}
+
+# It worked for one second and rests again before the state is read
+# 1 秒だけ働き、状態を読む前にまた休む
+test_grace_restarts_after_a_move_too_short_to_be_read() {
+  new_case
+  states 0 'done' 1400 working 1401 'done'
+  FAKE_READ_COST=1 run claude-foo
+  ends no_mail 6
+  [ "$waited" -ge 2900 ] || flunk "the grace did not restart: waited $waited"
+}
+
+test_whole_wait_times_out() {
+  new_case
+  states 0 working
+  run claude-foo
+  ends timeout 4
+  after 21600
+  # W-096: no short polling / 短い間隔のポーリングをしない
+  [ "$(count_calls '^herdr agent wait')" -le 72 ] || flunk 'too many waits'
+}
+
+test_whole_wait_times_out_while_the_worker_rests() {
+  new_case
+  states 0 idle
+  WORKER_WAIT_TIMEOUT=400 run claude-foo
+  ends timeout 4
+  after 400
+}
+
+# ---------------------------------------------------------------------------
+# Failures around it / まわりの失敗
+# ---------------------------------------------------------------------------
+test_herdr_keeps_failing() {
+  new_case
+  states 0 down
+  run claude-foo
+  ends herdr_error 5
+  after 150
+  out_has 'server_not_running'
+}
+
+test_herdr_comes_back() {
+  new_case
+  states 0 working 100 down 170 working 400 'done'
+  letter 399 claude-foo
+  run claude-foo
+  ends mail 0
+}
+
+test_mailbox_cannot_be_read() {
+  new_case
+  states 0 'done'
+  letter 0 claude-foo
+  FAKE_MAIL_ERR='claude_mail.sh: atuin が無い' run claude-foo
+  ends no_mail 6
+  out_has '郵便受けを読めなかった: claude_mail.sh: atuin が無い'
+}
+
+# list prints nothing in a linked worktree / list は linked worktree の中では何も出さない
+test_mailbox_is_read_in_the_main_checkout() {
+  local dir
+  for dir in "$root/tree" "$root/outside" "$root/repo"; do
+    new_case
+    states 0 working
+    letter 0 claude-foo
+    RUN_IN="$dir" run claude-foo
+    ends mail 0
+    [ "$(count_calls "^mail $root/repo list")" -eq 1 ] || flunk "the mailbox was not read in the main checkout from $dir"
+  done
+}
+
+test_cannot_run() {
+  new_case
+  states 0 working
+  local -a args
+  local line
+  for line in '' 'claude-foo a b' '--bad' 'w4D:p2' 'claude-foo a/b'; do
+    read -r -a args <<<"$line"
+    run "${args[@]}"
+    [ "$rc" -eq 2 ] || flunk "exit code for '$line': want 2, got $rc"
+    [ -z "$out" ] || flunk "a result line for '$line'"
+    [ -n "$err" ] || flunk "no reason for '$line'"
+  done
+  WORKER_WAIT_MAIL_INTERVAL=0 run claude-foo
+  [ "$rc" -eq 2 ] || flunk 'a zero interval was accepted'
+  WORKER_WAIT_MAIL="$root/none.sh" run claude-foo
+  [ "$rc" -eq 2 ] || flunk 'a missing claude_mail.sh was accepted'
+  FAKE_CWD="$root/outside" RUN_IN="$root/outside" run claude-foo
+  [ "$rc" -eq 2 ] || flunk 'a wait without a repository was accepted'
+}
+
+# ---------------------------------------------------------------------------
+# Main / 実行
+# ---------------------------------------------------------------------------
+for t in $(declare -F | awk '{print $3}' | grep '^test_' || true); do
+  [ -z "$filter" ] || [[ "$t" == *"$filter"* ]] || continue
+  current="$t"
+  if ("$t"); then
+    passed=$((passed + 1))
+    printf 'ok   %s\n' "$t"
+  else
+    failures=$((failures + 1))
+  fi
+done
+
+printf '\n%d passed, %d failed\n' "$passed" "$failures"
+[ "$failures" -eq 0 ]

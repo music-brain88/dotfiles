@@ -39,7 +39,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 
 ### 2. gh の関所の取り直し
 
-入力は PR の番号の一覧である。あなたは次の手順を PR ごとに行う。
+入力は PR の番号の一覧である。司令塔は、【報告】が届いた PR では、その worker の名前も渡す。あなたは次の手順を PR ごとに行う。
 
 1. `gh pr view <n> --json mergeStateStatus,mergeable,isDraft,headRefOid` で状態を取る。
 2. `mergeStateStatus` が `CLEAN` でないときは、理由ごとに分けて扱う。
@@ -50,13 +50,22 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 3. 未解決の review thread を `gh api graphql` で数える。問い合わせは `reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }` を使う。`hasNextPage` が true のときは、続きのページを辿らずに「未解決の数は未確認」として関所を通さず、司令塔に返す。
 4. `gh pr view <n> --json statusCheckRollup` で check の結果を読む。
 5. 最新のレビューの本文に「No open issues」の行があるかを確かめる。
+6. 最新のレビューがどのコミットに付いたかを、次のコマンドで読む。PR の作者のレビューは除く。作者が review thread に返信すると、本文が空のレビューが先頭のコミットに付き、レビューが先頭まで済んだように見えるためである(PR #953 で確かめた)。
+
+   ```bash
+   gh pr view <n> --json author,headRefOid,reviews --jq '.author.login as $me | {head: .headRefOid, review: ([.reviews[] | select(.author.login != $me)] | max_by(.submittedAt) | if . then {by: .author.login, commit: .commit.oid, at: .submittedAt} else null end)}'
+   ```
+
+   `review.commit` が `head` と違うことは、レビューの後に push があったという事実として返すだけにする。関所を通すかどうかの条件には使わない(下記「罠」の「最新コミットへのレビュー着弾」の項)。
 
 マージ可能なのは以下の3条件が揃った(AND)ときだけ:
 - required checks がすべて通過している
 - base ブランチに追随できている(BEHIND でない)
 - conversation がすべて解決している(未解決の review thread がない)
 
-返す値は PR ごとの番号、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、「No open issues」の行の有無である。
+返す値は PR ごとの番号、渡された worker の名前、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、「No open issues」の行の有無、最新のレビューが付いたコミットと、それが先頭のコミットと同じかどうかである。レビューが 1 件も無いときは「レビューなし」と返す。
+
+あなたは worker の手紙を待たず、郵便受けの手紙を読むことも `ack` することもしない。手紙は司令塔が扱う。
 
 ### 3. マージ
 

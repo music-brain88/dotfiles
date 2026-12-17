@@ -1382,6 +1382,8 @@ def read_units(units, history, main_root, since):
 # claude_mail.sh の show_mail が手紙 1 通を出す 1 行。post の手紙は文書を持たない。
 LETTER_LINE = re.compile(r"^(【相談】|【報告】) (\S+) 宛先=(\S+) 差出人=(\S+) 時刻=(\S+) 用件=(.*)$")
 ACK_HINT = " | 扱い終えたら: "
+# The wait for the letters of one worker (/wt step 5) / worker 1 つの手紙の待ち受け(/wt の手順 5)
+WAIT_COMMAND = "bash ~/.claude/skills/wt/worker_wait.sh"
 
 
 class Letter:
@@ -1661,6 +1663,42 @@ def render_units(units, since, now, full, after):
     lines.append(fold_line(turn, group, now, after))
   if folded:
     lines.append("  畳んだ分は --full で全部出る")
+  return lines
+
+
+def wait_lines(units, now):
+  """How to wait for the workers the commander will act on; nothing when there is none (#958)
+
+  Background waits are not carried over to a new session, and the Stop hook
+  worker_wait_gate.sh looks only after workers that this session instructed. So
+  a worker that is already working is named here, or nobody would wait for it.
+  A worker that rests is named when its unit is, unless the PR is settled.
+  裏の待ち受けは新しいセッションに引き継がれず、Stop hook の worker_wait_gate.sh は、この
+  セッションが指示を送った worker だけを見る。そのため、既に働いている worker はここで
+  名指しにする。しないと、だれも待たない。休んでいる worker は、作業単位が名指しになる
+  ときだけ出す。PR が決着した作業単位の worker は出さない。
+  """
+  working, resting = [], []
+  for unit in units:
+    settled = isinstance(unit.pr, dict) and unit.pr.get("state") in ("MERGED", "CLOSED")
+    if unit.outside:
+      continue
+    for name, status in unit.live:
+      # A worker without a name signs its letters with the branch (/wt W-128)
+      # 名前の無い worker の手紙の差出人は、ブランチから作った名前である(/wt の W-128)
+      target = name if name in unit.names else f"{name} {unit.branch.replace('/', '-')}"
+      if status == "working":
+        working.append(target)
+      elif is_named(unit, now) and not settled:
+        resting.append(target)
+  lines = []
+  if working:
+    lines.append("待ち受け: いま working の worker には、次をすぐに Bash の run_in_background: true で流す"
+                 "(前のセッションの待ち受けは引き継がれない): "
+                 + "、".join(f"`{WAIT_COMMAND} {target}`" for target in working))
+  if resting:
+    lines.append(f"待ち受け: worker に回答か指示を送ったら、ターンを終える前に `{WAIT_COMMAND} <worker>` を "
+                 f"Bash の run_in_background: true で流す(<worker>: {'、'.join(resting)})")
   return lines
 
 
@@ -2018,6 +2056,8 @@ def step_units(ctx, rep):
            and not any(is_named(u, ctx.now) or u.pr_event or u.pr is GH_FAILED for u in counted))
   if quiet:
     rep.line(f"留守のあいだの出来事なし({anchor} より後)")
+    for line in wait_lines(units, ctx.now):
+      rep.line(line)
     return
   if not units and not stray:
     rep.line("作業単位なし")
@@ -2032,6 +2072,8 @@ def step_units(ctx, rep):
     rep.line("作業単位なし")
     return
   for line in render_units(units, since, ctx.now, ctx.opts["full"], after or AFTER_AS_OF):
+    rep.line(line)
+  for line in wait_lines(units, ctx.now):
     rep.line(line)
 
 

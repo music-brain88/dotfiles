@@ -633,6 +633,68 @@ class MailboxTest(Base):
     self.assertIsNone(wtload.parse_letter("呼び鈴 x 宛先=commander-proj 差出人=y 用件=z"))
 
 
+class WaitLineTest(Base):
+  """How to wait for the workers the commander acts on (#958) / 司令塔が手を打つ worker の待ち方"""
+
+  WAIT = "bash ~/.claude/skills/wt/worker_wait.sh"
+
+  def _unit(self, name, status, at=AS_OF + HOUR, worker=None):
+    wt = self.fx.worktree(name)
+    self.fx.row(at, "git status", wt)
+    self.fx.agent(worker, "w2:p2", wt, status)
+    return wt
+
+  def _lines(self, out):
+    return [line for line in out.splitlines() if line.startswith("待ち受け:")]
+
+  def test_resting_worker_gets_one_line(self):
+    self._unit("a", "idle", worker="claude-a")
+    self._unit("b", "done", worker="claude-b")
+    self.fx.state()
+    lines = self._lines(self.run_ok())
+    self.assertEqual(len(lines), 1)
+    self.assertIn("回答か指示を送ったら、ターンを終える前に", lines[0])
+    self.assertIn(f"`{self.WAIT} <worker>`", lines[0])
+    self.assertIn("claude-a", lines[0])
+    self.assertIn("claude-b", lines[0])
+
+  def test_working_worker_is_waited_for_at_once(self):
+    self._unit("a", "working", worker="claude-a")
+    self.fx.state()
+    lines = self._lines(self.run_ok())
+    self.assertEqual(len(lines), 1)
+    self.assertIn("いま working の worker には、次をすぐに", lines[0])
+    self.assertTrue(lines[0].endswith(f"`{self.WAIT} claude-a`"))
+
+  def test_working_worker_is_named_in_a_quiet_resume(self):
+    """The quiet line says nothing happened, but nobody waits for the worker yet"""
+    self._unit("a", "working", at=AS_OF - DAY, worker="claude-a")
+    self.fx.state()
+    out = self.run_ok()
+    self.assertIn("留守のあいだの出来事なし", out)
+    self.assertIn(f"`{self.WAIT} claude-a`", "\n".join(self._lines(out)))
+
+  def test_worker_without_a_name_gets_its_sender(self):
+    """W-128: its letters are signed with the branch / 手紙の差出人はブランチから作った名前"""
+    self._unit("a", "working")
+    self.fx.state()
+    self.assertIn(f"`{self.WAIT} w2:p2 feat-a`", "\n".join(self._lines(self.run_ok())))
+
+  def test_no_line_without_a_worker_to_act_on(self):
+    """No worker, a folded unit, a settled PR and a unit of another session add nothing"""
+    fx = self.fx
+    moved = fx.worktree("moved")
+    fx.row(AS_OF + HOUR, "git status", moved)
+    self._unit("fresh", "idle", at=AS_OF - DAY, worker="claude-fresh")
+    self._unit("merged", "idle", worker="claude-merged")
+    fx.pr(9, "feat/merged", state="MERGED", merged=AS_OF - HOUR)
+    other = self._unit("other", "working", worker="claude-other")
+    fx.state(remaining=f"- [別のセッションの管轄] worktree `{other}` 別の司令塔")
+    out = self.run_ok()
+    self.assertIn("feat/moved", out)
+    self.assertEqual(self._lines(out), [])
+
+
 class QuietConditionTest(Base):
   """The quiet line is only for a resume with nothing to act on (review #5)"""
 

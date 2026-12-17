@@ -20,8 +20,10 @@ Claude Code は、Stop hook が 8 回続けてターンを続行させると、�
 司令塔は締める前に、待ち受けている worker の行へ `張り直し:` を足す。値は `command` をバッククォートで囲んで書く。
 
 ```markdown
-- claude-feat-x(pane w1:p2、worktree /path/feat-x、指示書 ~/path/brief.md、待っているもの: CI、張り直し: `herdr agent wait claude-feat-x --until working && herdr agent wait claude-feat-x`)
+- claude-feat-x(pane w1:p2、worktree /path/feat-x、指示書 ~/path/brief.md、待っているもの: CI、張り直し: `bash ~/.claude/skills/wt/worker_wait.sh claude-feat-x`)
 ```
+
+待ち受けを止めて締めてもよい。全部のセッションで走る Stop hook `worker_wait_gate.sh` は、待ち受けの無い worker が居るとターンを止めるが、`/wtclose` を呼んだ後は止めない。締めの途中で worker に新しい指示を送ったときだけ、もう一度止める。
 
 検問は、裏タスクの種類ごとに次のように判定する。
 
@@ -36,7 +38,9 @@ Claude Code は、Stop hook が 8 回続けてターンを続行させると、�
 
 `⏎` は改行の印である。状態ファイルの行は 1 行なので、司令塔は複数行の `command` の改行を `⏎` で書く。次のセッションの司令塔は、`⏎` の位置で改行して実行する。正規化した文字列は比較専用で、改行を失っているので実行しない。
 
-次のセッションの司令塔は、次の順で待ち受けを張り直す。状態ファイルの「張り直し:」に連結の形(`--until working` と既定の wait の連結)が書いてあっても、司令塔は worker の状態に応じて前半を省く。
+次のセッションの司令塔は、`張り直し:` の値が `worker_wait.sh` なら、worker の状態によらず、値のとおり `run_in_background` で流す。`worker_wait.sh` は、休んでいる worker でも手紙が無ければ返らないためである。
+
+値が `herdr agent wait` なら、次の順で待ち受けを張り直す。状態ファイルの「張り直し:」に連結の形(`--until working` と既定の wait の連結)が書いてあっても、司令塔は worker の状態に応じて前半を省く。
 
 1. 司令塔は、状態ファイルの「稼働中の worker」を読み、行ごとに `herdr agent get <名前>` で worker の状態を確かめる。
 2. worker が `working` のときは、司令塔は値の中で最初の `herdr agent wait` を見る。それが `--until working` 付きなら、司令塔はその wait の部分と、それに続く `&&` を省く。省く部分には、`"$AGENT_NAME"` のような変数の形と `> <パス>` のリダイレクトを含む。司令塔は、残り(代入・`herdr agent get`・後続の wait・監視)をそのまま `run_in_background` で実行する。最初の wait がこの形でなければ、司令塔は値のとおり実行する。`herdr agent get` の直後に worker が完了すると `--until working` は次の再開まで解決せず、後続のコマンドも始まらない。この部分を省くのは、その競合を避けるためである。次の例は、`/wt` の手順 5(2) の標準形である。

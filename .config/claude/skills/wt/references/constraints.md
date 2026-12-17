@@ -189,7 +189,7 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 ```
 
 2 段目の後、司令塔は手順5(1)の標準手順で `working` への遷移を確かめる。司令塔は `herdr agent get <名前>` で状態を読み、次のように分ける:
-- `working` なら、司令塔は手順5(2)の `herdr agent wait` を仕掛ける
+- `working` なら、司令塔は手順5(2)の `worker_wait.sh` を流す
 - `blocked` なら、worker は承認待ちのメニューを出している。司令塔は Enter で追撃せず、下記 Constraints の blocked の項のとおりユーザーに知らせる
 - どちらでもなければ、司令塔は `herdr agent read` でメニューが出ていないことを確かめたうえで、`herdr pane send-keys <pane-id> Enter` で追撃する(詳細: 手順5「(1) 下り=指示」の Constraints 参照)
 
@@ -331,52 +331,47 @@ herdr agent prompt <agent-name> "<追加指示のテキスト>"
 
 #### (2) 上り=イベント
 
-委任直後、作業者の状態が `working` に遷移したことを確認してから、`herdr agent wait` で状態遷移を待ち受ける(詳細: Troubleshooting「wait の即時解決」参照)。`--until` を省略した場合のデフォルトで `idle` / `done` / `blocked` のいずれかにマッチして戻ってくるため、1コマンドで済む:
+司令塔は、worker に指示か回答を送ったら、ターンを終える前に、手紙の待ち受け `worker_wait.sh` を worker ごとに 1 つ、`run_in_background` で流す:
 
 ```bash
-# gotcha: 対象が既に指定ステータスだと即座に解決してしまうため、working に遷移済みか確認してから仕掛ける
-AGENT_NAME=<agent-name>
-herdr agent get "$AGENT_NAME"
-
-herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドディレクトリ>/wait-${AGENT_NAME}.json"
+bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 ```
 
-発火後、出力 JSON に含まれるステータスを確認して分岐する。`blocked` ならユーザーに承認を仰ぎ、`idle` / `done` なら `herdr agent read "$AGENT_NAME" --source recent --lines 50` で完了報告を確認する(`idle` の場合は完了と断定せず下記「相談 idle の判別」も併せて行う)。
+`worker_wait.sh` は、worker の【相談】【報告】が郵便受けに届くまで待つ。worker は CI の結果を待つ間もターンを終えるので、herdr の状態は `done` になる。`herdr agent wait` だけの待ち受けはそこで返り、その後に届く手紙に司令塔は気づけなかった(#958)。`worker_wait.sh` は、worker が休んでも手紙が無ければ待ち続ける。worker が手紙を置いた後も働き続けるときは、5 分ごとに郵便受けを読み直すので、遅くとも 5 分後に返る。仕様は dotfiles の `docs/reference/worker-wait.md` に在る。
 
 **Constraints:**
-- [W-093] **MUST**: ログファイル名には `<agent-name>` を含める。複数 worktree を並行監視しているときに固定ファイル名だと内容が上書きされてしまうため
+- [W-130] **MUST**: 司令塔は、`herdr agent start` の後の起動プロンプト・追加の指示・【相談】への回答のどれを送ったときも、ターンを終える前に `worker_wait.sh` を流す。worker の手紙は司令塔のターンを起こさない。起こすのは、裏のコマンドが終わったことだけである。2026-12-17 の司令塔は、回答を 3 回送って 3 回とも待ち受けを流さず、手紙に 22 分と 1 時間 45 分気づかなかった(#958)。`working` への遷移を確かめてから流す必要は無い。worker がまだ休んでいても、手紙が無ければ `worker_wait.sh` は返らない
+- [W-131] **MUST**: 司令塔は、`worker_wait.sh` の成否を stdout の最後の 1 行 `result=…` で読む。その直前の行に、次の一手の案内が出る。`mail` なら手紙の行(`ack` のコマンド付き)が出るので、`herdr agent read` で会話の全文を読む。`blocked` ならユーザーに承認を仰ぐ。`no_mail` は、手紙が無いまま 25 分休んでいることを表す。worker が `post` に失敗して会話内の報告に縮退したのかもしれないので、会話を読んで下記「相談 idle の判別」で分ける。`gone` は herdr に worker が居ないことを、`timeout` は 6 時間の時間切れを、`herdr_error` は herdr の誤りが続いたことを表す
+- [W-132] **MUST**: Stop hook(`~/.claude/scripts/worker_wait_gate.sh`)は、このセッションが指示を送った worker が `working` なのに裏の待ち受けが無いとき、司令塔のターンを 1 回止めて、流すコマンドを出す。司令塔は、出たコマンドを `run_in_background` で流してからターンを終える。待たなくてよい worker なら、何もせずにターンを終えてよい(hook は続けて 2 回は止めない)。hook が止めないことを、待ち受けが在ることの証拠にしない。hook は、確かめられないときは通すためである
+- [W-093] **MUST**: `herdr agent wait` を直接使うときは、ログファイル名に `<agent-name>` を含める。複数 worktree を並行監視しているときに固定ファイル名だと内容が上書きされてしまうため
 - [W-094] **MUST**: 出力先は司令塔自身のスクラッチパッドディレクトリ(システムプロンプトに明記されるセッション固有の `/tmp/claude-<uid>/<cwd正規化>/<session-id>/scratchpad`)配下とする。`/tmp` 直下の固定パスは読み取り時に権限分類器の確認対象になりうるため使わない。2026-07-19(#446 の運用中)、司令塔が `/tmp/wait-idle-<agent-name>.json` を `cat` する Bash コマンドが権限確認プロンプト(`Yes, allow reading from tmp/ from this project`)で停止し、作業者の【相談】に長時間応答できなくなった(#462。作業者側の影響は #463)
-- [W-095] **MUST**: `<agent-name>` は手順4でエージェントに付けたユニーク名。`herdr agent wait` / `herdr agent read` は pane-id ではなく agent 名を直接ターゲットにできるため、監視中に pane-id を引き直す必要がない
-- [W-096] **MUST NOT**: 定期ポーリング(`herdr pane list` 等を一定間隔で呼び続けるループ)は禁止。コストが高いうえ、このプロトコルが解消したいアンチパターンそのもの
+- [W-095] **MUST**: `<agent-name>` は手順4でエージェントに付けたユニーク名。`worker_wait.sh` / `herdr agent wait` / `herdr agent read` は pane-id ではなく agent 名を直接ターゲットにできるため、監視中に pane-id を引き直す必要がない。名前が付かなかった worker では、`worker_wait.sh <pane-id> <差出人>` の形で、W-128 で作業指示に埋めた差出人も渡す。手紙の差出人が pane-id と違うためである
+- [W-096] **MUST NOT**: 定期ポーリング(`herdr pane list` 等を一定間隔で呼び続けるループ)は禁止。コストが高いうえ、このプロトコルが解消したいアンチパターンそのもの。`worker_wait.sh` が 5 分ごとに郵便受けを読み直すのは、裏のスクリプトの中で行うので司令塔の context を使わず、状態の変化は `herdr agent wait` で待つので、この禁止に当たらない
 - [W-097] **MUST**: 特定のステータスだけを待ちたい場合は `--until <STATUS>` を明示する(繰り返し指定可、例: `--until blocked --until idle`)。`done` は herdr 0.7.5 以降 `--until` / デフォルトの両方で受理される(詳細: Troubleshooting「herdr agent wait の done 受理(0.7.5)」参照)
 - [W-098] **MUST**: 似た用途で `herdr wait agent-status <pane-id> --status <...|done|...>` というコマンドもあるが、こちらは pane-id が必須の UI 向けのコマンド。CLI 主導のこのプロトコルでは agent 名を直接使える `herdr agent wait <agent-name>` を使う
 - [W-099] **MAY**: `--timeout`(ミリ秒)は省略可能で、省略すると無期限にブロックする。バックグラウンドで放置する分には問題ないが、安全弁として妥当な値を指定してもよい
-- [W-100] **MUST**: タイムアウトした場合は同じ wait を仕掛け直す(これは定期ポーリングではなく、イベント待ちの再武装)
-- [W-101] **SHOULD**: 作業者が CI 待ちなどで裏の処理を仕掛けてターンを終えた直後(`herdr agent get` が `done` か `idle` で、直近ログに最終報告が無い)に待ち受けを張り直すときは、`herdr agent wait <agent-name> --until working` と既定の `herdr agent wait <agent-name>` を `&&` で連結した 1 本のバックグラウンドコマンドにする。前半が作業者の再開で解決し、後半が最終報告の後の `idle` / `done` / `blocked` で解決する。既定の待ちだけを張り直すと、対象が既に `done` か `idle` なので即座に解決する(Troubleshooting「wait の即時解決」参照)。2026-10-04〜05 の運用(worker 4 体)と 2026-10-19 の PR #721 の運用(PR 作成後とレビュー対応後の CI 待ちの 2 回)で、司令塔はこの形で最終報告の時点に 1 回の通知を受けた。待っているあいだは、PR の差分のレビューに使ってよい:
-  ```bash
-  herdr agent wait "$AGENT_NAME" --until working > "<司令塔自身のスクラッチパッドディレクトリ>/wait-working-${AGENT_NAME}.json" \
-    && herdr agent wait "$AGENT_NAME" > "<司令塔自身のスクラッチパッドディレクトリ>/wait-${AGENT_NAME}.json"
-  ```
+- [W-100] **MUST**: タイムアウトした場合は同じ待ち受けを流し直す(`worker_wait.sh` の `result=timeout` と、`herdr agent wait` の時間切れの両方)(これは定期ポーリングではなく、イベント待ちの再武装)
+- [W-101] 廃止(#958)。代わりの決まりは W-130。`worker_wait.sh` が、作業者が裏の処理を待って休む間も待ち続けるので、司令塔が 2 つの wait をつなぐ必要が無い(廃止の前の決まり: 作業者が裏の処理を仕掛けてターンを終えた直後に待ち受けを張り直すときは、`herdr agent wait <agent-name> --until working` と既定の `herdr agent wait <agent-name>` を `&&` で連結する)
 
 **相談 idle の判別:**
 
 作業者は【相談】送信後も司令塔からの回答を待つ間 `idle` に遷移する(手順4テンプレート「## 相談」参照)。また、作業者の bash が `sleep` 主体の待ち(実機検証のポーリング等)に入ると、完了前でも一時的に `idle` が発火することがある(フラップ)。そのため `idle` 発火は「完了」「相談待ち」「作業続行中のフラップ」「裏の処理(CI の watch)の待ち」のいずれもありうる。
 
-- [W-102] **MUST**: `idle` 発火時は完了と断定せず、`herdr agent read "$AGENT_NAME" --source recent --lines 50` で直近ログを確認し、次の4通りで判定する: (1) 末尾付近に `【相談】` がある → 「相談待ちの idle」、(2) 完了報告がある → 「完了の idle」、(3) spinner が稼働中で最終報告がまだ無い → 「作業続行中のフラップ」、(4) spinner が止まっていて pane 下部に「1 shell still running」が出ていて最終報告が無い → 「裏の処理(CI の watch)の待ち」
-- [W-103] **MUST**: (3)「作業続行中のフラップ」と判定したら、作業者が `working` に遷移したことを `herdr agent get` で確認してから `herdr agent wait` を仕掛け直す(これはポーリングではなくイベント待ちの再武装。詳細: Troubleshooting「sleep 主体フェーズで idle が完了前に一時発火する」参照)。この事前確認は (3) だけに効く
-- [W-104] **MUST**: (4)「裏の処理(CI の watch)の待ち」と判定したら、`working` の事前確認はせずに、上記 Constraints の SHOULD の連結 wait(`--until working` と既定の wait を `&&` で連結)を直接張る。先に `working` を待ってから張ると、短い `working` を見逃して作業者が最終報告まで進み、既定の wait が即時解決する
-- [W-105] **MUST**: 「相談待ちの idle」と判定したら、上記(1)「下り=指示」の手順(`herdr agent prompt <agent-name> "<回答>"`)で回答を返す。回答後は作業者が再び `working` に遷移したことを確認したうえで、`herdr agent wait` を仕掛け直す(詳細: Troubleshooting「相談待ち idle と完了 idle の判別」参照)
+- [W-102] **MUST**: `idle` 発火時は完了と断定せず、`herdr agent read <agent-name> --source recent --lines 50` で直近ログを確認し、次の4通りで判定する: (1) 末尾付近に `【相談】` がある → 「相談待ちの idle」、(2) 完了報告がある → 「完了の idle」、(3) spinner が稼働中で最終報告がまだ無い → 「作業続行中のフラップ」、(4) spinner が止まっていて pane 下部に「1 shell still running」が出ていて最終報告が無い → 「裏の処理(CI の watch)の待ち」
+- [W-103] **MUST**: (3)「作業続行中のフラップ」と判定したら、`worker_wait.sh` をそのまま流し直す。`worker_wait.sh` は休んでいる worker でもすぐには返らないので、`working` への遷移を先に確かめる必要は無い(詳細: Troubleshooting「sleep 主体フェーズで idle が完了前に一時発火する」参照)
+- [W-104] **MUST**: (4)「裏の処理(CI の watch)の待ち」と判定したら、`worker_wait.sh` をそのまま流し直す
+- [W-105] **MUST**: 「相談待ちの idle」と判定したら、上記(1)「下り=指示」の手順(`herdr agent prompt <agent-name> "<回答>"`)で回答を返し、W-088 のとおり `working` への遷移を確かめる。続けて、回答した【相談】の手紙を `ack` で消してから(W-107)、`worker_wait.sh` を流し直す。手紙を残したまま流すと、`worker_wait.sh` は同じ手紙を見つけてすぐに返る(詳細: Troubleshooting「相談待ち idle と完了 idle の判別」参照)
 
 #### (3) 上り=内容
 
-作業者からの報告内容そのもの(進捗・完了・気づき)を受け取るチャネル。主チャネルはあくまで手順5(2)の `herdr agent wait` で、作業者が `idle`/`blocked` に遷移したのを検知してから `herdr agent read "$AGENT_NAME" --source recent --lines 50` で会話内容を読みに行くプル型。
+作業者からの報告内容そのもの(進捗・完了・気づき)を受け取るチャネル。内容の正は作業者の会話で、司令塔は手順5(2)の `worker_wait.sh` が返ったら `herdr agent read <agent-name> --source recent --lines 50` で会話内容を読みに行く(プル型)。
 
-作業者は完了時、上記のプル型に加えて司令塔の郵便受けに 1 行の【報告】も入れる(`bash ~/.claude/scripts/claude_mail.sh post report <sender> "<用件>"`。作業指示プロンプトの「## 報告」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。郵便受けはこのプロトコルの主チャネルではなく、司令塔が報告を見落とさないための副次的な冗長化と位置づける。#947 より前は、作業者が `herdr agent prompt` で司令塔の pane の入力欄に push を送っていた。push は決定者が打っている途中の文に連結して届き、決定者の決定と取り違えられたので、郵便受けに替えた(#913)。切り替えの前の作業指示で動いている作業者は、まだ push を送ってくることがある。
+作業者は完了時、上記のプル型に加えて司令塔の郵便受けに 1 行の【報告】も入れる(`bash ~/.claude/scripts/claude_mail.sh post report <sender> "<用件>"`。作業指示プロンプトの「## 報告」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。手紙は、司令塔の待ち受けを終わらせる合図であり、内容の正ではない(#958)。手紙が置けなかったときは、`worker_wait.sh` が `no_mail` で返り、司令塔は会話を読む。#947 より前は、作業者が `herdr agent prompt` で司令塔の pane の入力欄に push を送っていた。push は決定者が打っている途中の文に連結して届き、決定者の決定と取り違えられたので、郵便受けに替えた(#913)。切り替えの前の作業指示で動いている作業者は、まだ push を送ってくることがある。
 
 作業者はこれとは別に、完了を待たず判断に迷った時点で郵便受けに【相談】を入れることがある(`post consult`。作業指示プロンプトの「## 相談」欄に規定。手順4「作業指示プロンプトのテンプレート」参照)。【報告】が完了時の事後報告なのに対し、【相談】は判断時点でのエスカレーションで、置いた後に作業者がターンを終えて `idle` 化する点が異なる。作業者が自分の推奨案で進めるのは、【相談】を置けなかった(`post` の終了コードが 0 以外の)ときだけである(#913 の決定 8)。判別と応答の手順は上記(2)「相談 idle の判別」を参照。
 
 **Constraints:**
-- [W-106] **MUST**: `idle`/`blocked` の検知は `herdr agent wait`(手順5(2))で行う。郵便受けの手紙は agent wait を代替しない。wait が返って `herdr agent read` で worker の会話を読むときに、司令塔は郵便受けも `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` で読む。`post` は同期せずに置くので、同じ機械の worker の手紙は `--no-sync` で atuin の同期を省いても読める。決定者が何かを送ったときは UserPromptSubmit の hook が、セッションを始めたときは SessionStart の hook と /wtload が、未読の手紙を司令塔に渡す(#913 の「移した後の流れ」)
+- [W-106] **MUST**: 手紙と `blocked` の検知は `worker_wait.sh`(手順5(2))で行う。手紙は、それだけでは司令塔のターンを起こさない。待ち受けの外で郵便受けを読むときは、司令塔は `bash ~/.claude/scripts/claude_mail.sh list --no-sync --kind consult,report` を使う。`post` は同期せずに置くので、同じ機械の worker の手紙は `--no-sync` で atuin の同期を省いても読める。決定者が何かを送ったときは UserPromptSubmit の hook が、セッションを始めたときは SessionStart の hook と /wtload が、未読の手紙を司令塔に渡す(#913 の「移した後の流れ」)
 - [W-107] **MUST**: 【相談】【報告】の正は worker の会話内の報告(プル型で回収する側)で、郵便受けの手紙は用件 1 行の要約である(用件の形は `<branch>: <一行サマリ>（<PR URL>）` などで、種別は `list` の行の頭の【相談】【報告】が示す)。司令塔は、手紙を扱い終えたら(【相談】に回答したら、【報告】の PR を受け取ったら)、`list` の行の末尾に出る `bash ~/.claude/scripts/claude_mail.sh ack <宛先> <キー>` で消す。消さない手紙は、次のセッションの SessionStart の hook と /wtload が出し続け、【相談】は /wtclose の検問も注意として出す
 - [W-108] **MUST NOT**: 郵便受けに【報告】が無いことを理由に、作業者の完了報告そのものを止めない(待たない)。`post` はベストエフォートで、作業者は終了コードが 0 以外なら会話内報告のみに縮退する
 - [W-129] **MUST**: 同じプロジェクトに司令塔が 2 つ在るとき、2 つの司令塔は同じ郵便受け `commander-<project>` を読む(宛先は herdr の名前でなくプロジェクトで決まる)。司令塔は、差出人が自分の起こした worker の名前(W-128 で作業指示に埋めた名前)の手紙だけを扱い、ほかの差出人の手紙は ack しない。ほかの司令塔の worker の手紙を消すと、その司令塔が読む前に手紙が無くなるためである
