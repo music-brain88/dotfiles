@@ -11,14 +11,18 @@
 
 use serde_json::{json, Value};
 
-use crate::mcp::{self, Context, TOOL_PROPOSE, TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE};
+use crate::mcp::{
+  self, Context, TOOL_DRAFT, TOOL_PROPOSE, TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE,
+};
 use crate::write;
 
 /// この層で有効にできる、書き込みのツール。`claudia_memory_revise` と `claudia_memory_propose_core_change` は、
-/// 書ける範囲を `home/` に絞る検査をまだ持たないので、入れていない。
+/// 書ける範囲を `home/` に絞る検査をまだ持たないので、入れていない。`claudia_memory_draft` は、下書きの置き場に
+/// 新しいファイルを作るだけで、既に在るファイルを変えないので、入れてある。
 /// The write tools this gate can enable. `claudia_memory_revise` and `claudia_memory_propose_core_change` are
-/// left out because no check here confines them to `home/` yet.
-pub const ENABLEABLE: &[&str] = &[TOOL_REMEMBER];
+/// left out because no check here confines them to `home/` yet. `claudia_memory_draft` is in: it only creates new
+/// files in the drafts folder and never changes an existing one.
+pub const ENABLEABLE: &[&str] = &[TOOL_REMEMBER, TOOL_DRAFT];
 
 /// 書き込みを許す枝。`write::DEFAULT_BRANCH` とは別に持つ。既定の枝が変わったときに、枝を省いた書き込みが、
 /// 許していない枝に黙って入るのではなく、拒否されるようにするためである。
@@ -77,7 +81,7 @@ impl Gate {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
       "ping" => mcp::handle(ctx, message),
-      "initialize" => mcp::handle(ctx, message).map(|reply| self.describe_limits(reply)),
+      "initialize" => mcp::handle(ctx, message).map(|reply| self.describe_limits(ctx, reply)),
       "tools/list" => mcp::handle(ctx, message).map(|reply| self.hide_disabled(reply)),
       "tools/call" => match self.refusal(ctx, id, message) {
         Some(refused) => Some(refused),
@@ -150,13 +154,22 @@ impl Gate {
     reply
   }
 
-  /// サーバーの説明文は 4 つのツールを前提に書いてあるので、この口で使えるツールを書き足す。
-  /// The server instructions assume all four tools, so state which ones work on this endpoint.
-  fn describe_limits(&self, mut reply: Value) -> Value {
+  /// サーバーの説明文はすべてのツールを前提に書いてあるので、この口で使えるツールを書き足す。有効にしても、
+  /// 保存先が出さないツール (置き場を渡していない下書きのツール) は書かない。
+  /// The server instructions assume every tool, so state which ones work on this endpoint. A tool enabled here
+  /// but not offered by the store (the draft tool without a drafts folder) is left out.
+  fn describe_limits(&self, ctx: &Context, mut reply: Value) -> Value {
+    let offered = mcp::offered_tools(ctx.store);
+    let usable: Vec<&str> = self
+      .tools
+      .iter()
+      .copied()
+      .filter(|tool| offered.contains(tool))
+      .collect();
     if let Some(Value::String(text)) = reply.pointer_mut("/result/instructions") {
       text.push_str(&format!(
         " ただし、この口で使えるツールは {} だけである。",
-        self.tools.join("、")
+        usable.join("、")
       ));
     }
     reply
@@ -180,7 +193,13 @@ fn remember_branch(arguments: &Value) -> Option<&str> {
 /// The log line for a call refused here, in the shape of `CallRecord::line` in `mcp`. Only known tool names are
 /// printed and the path has passed `write::target_of`, so caller-supplied values cannot add lines.
 fn refused_line(tool: &str, reason: &str, path: Option<&str>) -> String {
-  let known = [TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE, TOOL_PROPOSE];
+  let known = [
+    TOOL_RECALL,
+    TOOL_REMEMBER,
+    TOOL_REVISE,
+    TOOL_PROPOSE,
+    TOOL_DRAFT,
+  ];
   let tool = if known.contains(&tool) {
     tool
   } else {

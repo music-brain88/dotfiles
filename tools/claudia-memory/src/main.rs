@@ -12,10 +12,12 @@ use std::panic;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use claudia_memory::draft::Drafts;
 use claudia_memory::endpoint::Endpoint;
 use claudia_memory::gate::Gate;
 use claudia_memory::http::{Limits, Server};
 use claudia_memory::mcp;
+use claudia_memory::notes::Notes;
 use claudia_memory::store::FsStore;
 use claudia_memory::token::Token;
 
@@ -26,9 +28,10 @@ const DEFAULT_PORT: u16 = 7911;
 const USAGE: &str = "claudia-memory — AgentMemory を MCP で読み書きさせる関所
 
 使い方 / Usage:
-  claudia-memory [--root <AgentMemory のフォルダ>]
+  claudia-memory [--root <AgentMemory のフォルダ>] [ノートと下書きの引数]
       標準入出力で MCP を話す。 / Speaks MCP over stdio.
   claudia-memory serve --token-file <ファイル> [--root <フォルダ>] [--port <番号>] [--enable <ツール>]...
+                       [ノートと下書きの引数]
       127.0.0.1 の HTTP で MCP を話す。 / Speaks MCP over HTTP on 127.0.0.1.
 
   --root   AgentMemory のルート。省くと、環境変数 CLAUDIA_MEMORY_ROOT、
@@ -39,8 +42,20 @@ const USAGE: &str = "claudia-memory — AgentMemory を MCP で読み書きさ�
            The file holding the token that requests must present as Authorization: Bearer.
   --port   待つポート。省くと 7911。0 なら OS が選ぶ。 / The port; 7911 by default, 0 lets the OS choose.
   --enable 有効にする書き込みのツール。省くと、読み出しだけになる。有効にできるのは claudia_memory_remember
-           だけで、書ける枝は home だけである。
-           A write tool to enable; reading only by default. Only claudia_memory_remember, confined to home.
+           (書ける枝は home だけ) と claudia_memory_draft (--drafts-dir が要る) である。
+           A write tool to enable; reading only by default. claudia_memory_remember (home only) and
+           claudia_memory_draft (needs --drafts-dir) can be enabled.
+
+ノートと下書きの引数 / Notes and drafts (どちらの口でも使える / for both transports):
+  --notes-root <フォルダ>
+           AgentMemory の外の、読ませてよいノートの親フォルダ。--notes-folder と一緒に渡す。
+           The parent folder of the notes outside AgentMemory that may be served; goes with --notes-folder.
+  --notes-folder <名前>
+           --notes-root の直下の、読ませるフォルダの名前。繰り返して渡せる。探す順は渡した順。
+           A folder directly under --notes-root whose notes are served. Repeatable; searched in the order given.
+  --drafts-dir <フォルダ>
+           claudia_memory_draft が下書きを置くフォルダ。省くと、このツールは使えない。
+           Where claudia_memory_draft places drafts. Without it the tool is unavailable.
   --version, --help";
 
 /// `serve` に渡された引数。 / The arguments given to `serve`.
@@ -72,6 +87,7 @@ fn serve(
   store: &FsStore,
   today: &(dyn Fn() -> String + Sync),
   log: &(dyn Fn(&str) + Sync),
+  notices: &[String],
 ) -> ExitCode {
   let Some(token_file) = args.token_file else {
     return usage_error("serve には --token-file が要る");
@@ -105,6 +121,9 @@ fn serve(
     );
   }));
   log(&format!("http listening={address}"));
+  for notice in notices {
+    log(notice);
+  }
   let endpoint = Endpoint {
     token,
     gate: args.gate,
@@ -119,8 +138,49 @@ fn serve(
   .run(&listener)
 }
 
+/// ノートと下書きの置き場を、保存先に添える。起動の時点で見つからない置き場は、失敗にせず、記録に出す行
+/// (`notices`) に足す。置き場の無い機械でも、AgentMemory の読み書きは止めないためである。
+/// Attaches the places of notes and drafts to the store. A place missing at startup is not a failure; it is added
+/// to the lines to log (`notices`), so a machine without it still serves AgentMemory.
+fn attach_places(
+  store: FsStore,
+  notes_root: Option<PathBuf>,
+  notes_folders: Vec<String>,
+  drafts_dir: Option<PathBuf>,
+  notices: &mut Vec<String>,
+) -> Result<FsStore, ExitCode> {
+  let store = match (notes_root, notes_folders.is_empty()) {
+    (None, true) => store,
+    (None, false) => return Err(usage_error("--notes-folder には --notes-root が要る")),
+    (Some(root), _) => {
+      let notes = Notes::new(&root, notes_folders).map_err(|reason| usage_error(&reason))?;
+      for folder in notes.unavailable_folders() {
+        notices.push(format!("notes folder={folder} unavailable"));
+      }
+      store.with_notes(notes)
+    }
+  };
+  let Some(dir) = drafts_dir else {
+    return Ok(store);
+  };
+  let drafts = Drafts::new(&dir).map_err(|reason| usage_error(&reason))?;
+  // 下書きを AgentMemory の中に置かせない。置かせると、記憶の層の検査 (write) を通らない書き込みになる。
+  // Drafts never go inside AgentMemory: that would be a write that bypasses the layer checks (in write).
+  if drafts.dir().starts_with(store.root()) {
+    eprintln!("claudia-memory: --drafts-dir は AgentMemory の外に置く");
+    return Err(ExitCode::from(2));
+  }
+  if !drafts.is_usable() {
+    notices.push("drafts folder unavailable".to_string());
+  }
+  Ok(store.with_drafts(drafts))
+}
+
 fn main() -> ExitCode {
   let mut root: Option<PathBuf> = None;
+  let mut notes_root: Option<PathBuf> = None;
+  let mut notes_folders: Vec<String> = Vec::new();
+  let mut drafts_dir: Option<PathBuf> = None;
   let mut args = env::args().skip(1).peekable();
   let mut serve_args = args
     .next_if(|arg| arg == "serve")
@@ -155,10 +215,17 @@ fn main() -> ExitCode {
         println!("claudia-memory {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
       }
-      "--root" => match args.next() {
-        Some(value) => root = Some(PathBuf::from(value)),
-        None => return usage_error("--root には値が要る"),
-      },
+      "--root" | "--notes-root" | "--notes-folder" | "--drafts-dir" => {
+        let Some(value) = args.next() else {
+          return usage_error(&format!("{arg} には値が要る"));
+        };
+        match arg.as_str() {
+          "--root" => root = Some(PathBuf::from(value)),
+          "--notes-root" => notes_root = Some(PathBuf::from(value)),
+          "--notes-folder" => notes_folders.push(value),
+          _ => drafts_dir = Some(PathBuf::from(value)),
+        }
+      }
       other => return usage_error(&format!("知らない引数: {other}")),
     }
   }
@@ -175,6 +242,11 @@ fn main() -> ExitCode {
       eprintln!("claudia-memory: AgentMemory のルートを開けない。{e}");
       return ExitCode::from(1);
     }
+  };
+  let mut notices = Vec::new();
+  let store = match attach_places(store, notes_root, notes_folders, drafts_dir, &mut notices) {
+    Ok(store) => store,
+    Err(code) => return code,
   };
 
   // 記憶の modified は、利用者の暮らす日付で付ける。UTC で付けると、朝の書き込みが前の日の日付になる。
@@ -193,7 +265,10 @@ fn main() -> ExitCode {
     let _ = writeln!(io::stderr(), "claudia-memory: {line}");
   };
   if let Some(serve_args) = serve_args {
-    return serve(serve_args, &store, &today, &log);
+    return serve(serve_args, &store, &today, &log, &notices);
+  }
+  for notice in &notices {
+    log(notice);
   }
   let ctx = mcp::Context {
     store: &store,

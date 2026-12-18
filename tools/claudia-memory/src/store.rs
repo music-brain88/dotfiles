@@ -8,6 +8,9 @@ use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::draft::Drafts;
+use crate::notes::Notes;
+
 /// 1 ファイルの上限。索引と記憶は数 KB〜数十 KB なので、これを超えるものは読ませない。
 /// Per-file cap. Indexes and memories are a few KB to tens of KB; anything larger is refused.
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -181,11 +184,25 @@ pub trait Store {
   /// 直前の `create` を取り消す。2 つのファイルを続けて書く途中で失敗したときの後始末にだけ使う。
   /// Undoes the `create` that just happened; only for cleaning up when a two-file write fails midway.
   fn undo_create(&self, _path: &RelPath) {}
+
+  /// AgentMemory の外の、読ませてよいノートの置き場。渡していない保存先では None で、ノートは 1 つも読めない。
+  /// Where the notes outside AgentMemory that may be served live; None, serving no note, unless one was given.
+  fn notes(&self) -> Option<&Notes> {
+    None
+  }
+
+  /// 下書きの置き場。渡していない保存先では None で、下書きのツールは使えない。
+  /// The drafts folder; None, leaving the draft tool unavailable, unless one was given.
+  fn drafts(&self) -> Option<&Drafts> {
+    None
+  }
 }
 
 /// 手元のフォルダを保存先にする。 / A store backed by a local folder.
 pub struct FsStore {
   root: PathBuf,
+  notes: Option<Notes>,
+  drafts: Option<Drafts>,
 }
 
 impl FsStore {
@@ -199,7 +216,28 @@ impl FsStore {
         root.display()
       )));
     }
-    Ok(FsStore { root: canonical })
+    Ok(FsStore {
+      root: canonical,
+      notes: None,
+      drafts: None,
+    })
+  }
+
+  /// AgentMemory のルートの実体のパス。 / The real path of the AgentMemory root.
+  pub fn root(&self) -> &Path {
+    &self.root
+  }
+
+  /// ノートの置き場を添える。 / Attaches the place of the notes.
+  pub fn with_notes(mut self, notes: Notes) -> FsStore {
+    self.notes = Some(notes);
+    self
+  }
+
+  /// 下書きの置き場を添える。 / Attaches the drafts folder.
+  pub fn with_drafts(mut self, drafts: Drafts) -> FsStore {
+    self.drafts = Some(drafts);
+    self
   }
 
   /// 実体のパスに直し、シンボリックリンクを辿った先を検査する。
@@ -414,6 +452,14 @@ impl Store for FsStore {
     if let Ok(target) = self.new_file_path(path) {
       let _ = fs::remove_file(target);
     }
+  }
+
+  fn notes(&self) -> Option<&Notes> {
+    self.notes.as_ref()
+  }
+
+  fn drafts(&self) -> Option<&Drafts> {
+    self.drafts.as_ref()
   }
 }
 

@@ -788,3 +788,135 @@ fn simultaneous_writes_do_not_lose_inbox_lines() {
     assert!(index.contains(&format!("(m{n}.md)")), "{index}");
   }
 }
+
+// ---- ノートと下書き (実際のバイナリ) / notes and drafts (the real binary) ----
+
+const DRAFT: &str = "claudia_memory_draft";
+
+fn instructions(answer: &Answer) -> String {
+  answer.json()["result"]["instructions"]
+    .as_str()
+    .unwrap()
+    .to_string()
+}
+
+/// 下書きの置き場にあるファイルの名前。 / The file names in the drafts folder.
+fn names_in(dir: &Path) -> Vec<String> {
+  let mut names: Vec<String> = fs::read_dir(dir)
+    .unwrap()
+    .map(|e| e.unwrap().file_name().into_string().unwrap())
+    .collect();
+  names.sort();
+  names
+}
+
+#[test]
+fn drafts_over_http_need_both_the_folder_and_enable() {
+  let fx = Fixture::new();
+  fx.write("Vault/FleetingNotes/Fleeting-Example.md", "走り書き\n");
+  let folder = fx.base.join("Vault/FleetingNotes");
+  let drafts_dir = folder.display().to_string();
+  let draft = call(DRAFT, json!({ "title": "下書き", "body": "SECRET-BODY" }));
+  let list = rpc("tools/list", json!({}));
+  let init = rpc("initialize", json!({}));
+  let before = fx.snapshot();
+
+  // 置き場だけ渡しても、有効にしなければ拒否され、一覧にも出ない
+  // A drafts folder alone is refused and unlisted until the tool is enabled
+  let serving = fx.serve(&["--drafts-dir", &drafts_dir]);
+  assert_eq!(tool_names(&serving.post(&list)), ["claudia_memory_recall"]);
+  assert_eq!(serving.post(&draft).json()["error"]["code"], -32602);
+  assert_eq!(
+    serving.stop(),
+    [format!(
+      "claudia-memory: call tool={DRAFT} result=refused reason=not-enabled"
+    )]
+  );
+
+  // 有効にしても、置き場が無ければ使えず、説明文にも出ない
+  // Enabled without a drafts folder, it is still unusable and left out of the instructions
+  let serving = fx.serve(&["--enable", DRAFT]);
+  assert_eq!(tool_names(&serving.post(&list)), ["claudia_memory_recall"]);
+  assert!(instructions(&serving.post(&init))
+    .ends_with(" ただし、この口で使えるツールは claudia_memory_recall だけである。"));
+  assert_eq!(serving.post(&draft).json()["error"]["code"], -32602);
+  assert_eq!(
+    serving.stop(),
+    [format!(
+      "claudia-memory: call tool={DRAFT} result=refused reason=not-configured"
+    )]
+  );
+  assert_eq!(names_in(&folder), ["Fleeting-Example.md"]);
+
+  // 両方そろえば、新しいファイルを 1 つ置く。記録に本文は出ない。
+  // With both, one new file is placed; the log carries no body
+  let serving = fx.serve(&["--enable", DRAFT, "--drafts-dir", &drafts_dir]);
+  assert_eq!(
+    tool_names(&serving.post(&list)),
+    ["claudia_memory_recall", DRAFT]
+  );
+  let text = instructions(&serving.post(&init));
+  assert!(
+    text.contains("claudia_memory_draft で下書きの置き場"),
+    "{text}"
+  );
+  assert!(text.ends_with(
+    " ただし、この口で使えるツールは claudia_memory_recall、claudia_memory_draft だけである。"
+  ));
+  let answer = serving.post(&draft);
+  assert_eq!(answer.json()["result"]["isError"], false, "{answer:?}");
+  let log = serving.stop();
+  let names = names_in(&folder);
+  assert_eq!(names.len(), 2);
+  let placed = names.iter().find(|n| n.starts_with("Draft-")).unwrap();
+  assert!(placed.ends_with("-下書き.md"), "{placed}");
+  assert_eq!(
+    log,
+    [format!(
+      "claudia-memory: call tool={DRAFT} result=ok path={placed}"
+    )]
+  );
+  assert_eq!(fx.snapshot(), before);
+}
+
+#[test]
+fn notes_are_readable_over_http_and_withheld_ones_are_not() {
+  let fx = Fixture::new();
+  fx.write(
+    "Vault/ResearchNotes/Session-Example.md",
+    "---\ndate: 2026-12-18\n---\n読めるノート\n",
+  );
+  fx.write(
+    "Vault/ResearchNotes/Withheld-Example.md",
+    "---\nremote_read: false\n---\nSECRET-WITHHELD\n",
+  );
+  fx.write("Vault/Secret/Secret-Example.md", "SECRET-FOLDER\n");
+  let vault = fx.base.join("Vault").display().to_string();
+  let serving = fx.serve(&["--notes-root", &vault, "--notes-folder", "ResearchNotes"]);
+  assert!(serving
+    .post(&recall("[[Session-Example]]"))
+    .text()
+    .contains("読めるノート"));
+  let withheld = serving.post(&recall("[[Withheld-Example]]")).text();
+  let missing = serving.post(&recall("[[Missing-Example]]")).text();
+  assert_eq!(withheld.replace("Withheld", "Missing"), missing);
+  let listing = serving.post(&recall("ResearchNotes")).text();
+  assert!(
+    listing.contains("[[ResearchNotes/Session-Example]]"),
+    "{listing}"
+  );
+  for path in [
+    "[[Secret/Secret-Example]]",
+    "[[../Secret/Secret-Example]]",
+    "[[Secret-Example]]",
+    "Secret",
+  ] {
+    assert!(
+      !serving.post(&recall(path)).text().contains("SECRET"),
+      "{path}"
+    );
+  }
+  assert!(!listing.contains("Withheld") && !withheld.contains("SECRET"));
+  let log = serving.stop().join("\n");
+  assert!(!log.contains("SECRET"), "{log}");
+}
