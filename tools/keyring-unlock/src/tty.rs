@@ -10,15 +10,24 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// 端末の設定を、drop のときに元へ戻す / Restores the terminal settings on drop
+/// 端末の設定を、drop のときに元へ戻す。読み終えていなければ(失敗と中断)、その前に、まだ読んでいない
+/// 入力を捨てる。打ちかけのパスワードを、次の読み手(シェル)に渡さないためである。
+/// Restores the terminal settings on drop. Unless the line was read (so on failure or a signal), it
+/// first discards unread input, so a half-typed password never reaches the next reader (the shell).
 struct RestoreOnDrop<'a> {
   tty: &'a File,
   saved: libc::termios,
+  /// 1 行を読み終えた。その後の先打ちは残す / The line was read; keep any typeahead after it
+  line_read: bool,
 }
 
 impl Drop for RestoreOnDrop<'_> {
   fn drop(&mut self) {
-    unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.saved) };
+    let fd = self.tty.as_raw_fd();
+    if !self.line_read {
+      unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+    }
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, &self.saved) };
   }
 }
 
@@ -119,6 +128,9 @@ pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
   let result = read_without_echo(&tty, prompt, &signals, &mut password);
   let password = signals.finish(result, password);
   if CAUGHT.load(Ordering::SeqCst) != 0 {
+    // 1 行を読み終えた後に中断と分かった場合も、残りの入力を捨てる
+    // Also discard the rest when the signal was only noticed after the line had been read
+    unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
     // 次の文が案内と同じ行に続かないようにする / Keep the next message off the prompt's line
     let _ = (&tty).write_all(b"\n");
   }
@@ -138,7 +150,11 @@ fn read_without_echo(
   if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
     return Err(io::Error::last_os_error());
   }
-  let _restore = RestoreOnDrop { tty, saved: term };
+  let mut restore = RestoreOnDrop {
+    tty,
+    saved: term,
+    line_read: false,
+  };
   // 打った文字は出さず、Enter の改行だけを出す / Hide typed characters, but echo the newline
   term.c_lflag &= !libc::ECHO;
   term.c_lflag |= libc::ECHONL;
@@ -158,7 +174,9 @@ fn read_without_echo(
   if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
     return Err(io::Error::last_os_error());
   }
-  read_secret_line(&mut || signals.wait_readable(fd), &mut tty, password)
+  read_secret_line(&mut || signals.wait_readable(fd), &mut tty, password)?;
+  restore.line_read = true;
+  Ok(())
 }
 
 /// 1 バイトずつ、`wait` で待ってから読み、改行で止める。バッファ付きの読み出しで余計な複製を作らない

@@ -27,7 +27,7 @@
 
 1. `org.freedesktop.DBus.Properties.Get("org.freedesktop.Secret.Collection", "Locked")`(`/org/freedesktop/secrets/collection/login`)。`false` ならここで終わる。
 2. `org.freedesktop.DBus.Introspectable.Introspect`(`/org/freedesktop/secrets`)。内部の口が無ければ、パスワードを聞かずに終了コード 3 で終わる。
-3. 端末からパスワードを読む。返事を待つ要求が 1 つも無いところで読むので、入力中に Ctrl-C で止めても、要求を出したまま切断することにはならない。案内は、エコーを止めてから出す。入力のあいだの SIGINT・SIGHUP・SIGTERM は、`pthread_sigmask` で止めておき、入力を待つ `ppoll` の中でだけ受ける。どれかが届いたら、本体は読んだ分を消し、端末の設定とシグナルの扱いを戻して、D-Bus の呼び出しを送らずに終わる(終了コードは SIGINT が 130、ほかは 2)。
+3. 端末からパスワードを読む。返事を待つ要求が 1 つも無いところで読むので、入力中に Ctrl-C で止めても、要求を出したまま切断することにはならない。案内は、エコーを止めてから出す。入力のあいだの SIGINT・SIGHUP・SIGTERM は、`pthread_sigmask` で止めておき、入力を待つ `ppoll` の中でだけ受ける。どれかが届いたら、本体は読んだ分を消し、端末の設定とシグナルの扱いを戻して、D-Bus の呼び出しを送らずに終わる(終了コードは SIGINT が 130、ほかは 2)。中断したときと、EOF や読み取りのエラーで終わるときは、打ちかけのパスワードがシェルに渡らないように、端末に残った未読の入力も捨てる(1 行を読み終えた後の先打ちは残す)。
 4. `org.freedesktop.Secret.Service.OpenSession("plain", "")`。失敗したら、5 と 6 を送らずに終了コード 2 で終わる。
 5. `UnlockWithMasterPassword("/org/freedesktop/secrets/collection/login", (セッション, 空のバイト列, パスワード, "text/plain"))`。引数のシグネチャは `o(oayays)` である。
 6. 1 と同じ `Get` で、解除の後の `Locked` を読む。成否はこの値だけで決める。5 がエラーを返しても、値が `false` なら、本体は「解除した」と出して終了コード 0 で終わり、エラーは stderr に警告として 1 行出す(利用者が同じ時に画面の窓で解除した場合がこれに当たる)。

@@ -734,6 +734,44 @@ impl Pty {
     assert_eq!(done, 0, "{}", io::Error::last_os_error());
   }
 
+  /// 文字を打ち、端末の入力の待ち行列に入り終えるまで待つ。最後に打つ Ctrl-S は待ち行列に入らず、
+  /// 出力の停止としてパケットモードで知らされるので、それが来たら前の文字は入り終えている。
+  /// Types and waits until it is all queued as terminal input. The trailing Ctrl-S is not queued but
+  /// reported as a stop in packet mode, and by then everything typed before it has been queued.
+  fn type_and_settle(&mut self, typed: &[u8]) {
+    let on: libc::c_int = 1;
+    let set = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCPKT, &on) };
+    assert_eq!(set, 0, "{}", io::Error::last_os_error());
+    self.master.write_all(typed).unwrap();
+    self.master.write_all(b"\x13").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let stopped = |packet: Vec<u8>| {
+      packet
+        .first()
+        .is_some_and(|b| libc::c_int::from(*b) & TIOCPKT_STOP != 0)
+    };
+    while !stopped(self.read_available(100)) {
+      assert!(Instant::now() < deadline, "打った文字が端末に入らない");
+    }
+  }
+
+  /// 本体が残した入力。シェルと同じように、行単位でない読み方に変えて読む
+  /// The input left behind, read the way a shell would: with line mode off
+  fn leftover_input(&mut self) -> Vec<u8> {
+    let fd = self.slave.as_raw_fd();
+    let mut count: libc::c_int = 0;
+    unsafe {
+      let mut term: libc::termios = std::mem::zeroed();
+      assert_eq!(libc::tcgetattr(fd, &mut term), 0);
+      term.c_lflag &= !(libc::ICANON | libc::ECHO);
+      assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &term), 0);
+      assert_eq!(libc::ioctl(fd, libc::FIONREAD, &mut count), 0);
+    }
+    let mut left = vec![0; count as usize];
+    self.slave.read_exact(&mut left).unwrap();
+    left
+  }
+
   /// 画面に出た文字を、`wanted` が出るまで読む / Reads what was displayed until `wanted` shows up
   fn read_until(&mut self, wanted: &str) -> String {
     let deadline = Instant::now() + PATIENCE;
@@ -777,6 +815,10 @@ fn wait_for_exit(mut child: Child) -> Output {
   }
   child.wait_with_output().unwrap()
 }
+
+/// パケットモードで、出力の停止を知らせるビット(linux の asm-generic/ioctls.h。libc に無い)
+/// The packet-mode bit for "output stopped" (Linux asm-generic/ioctls.h; missing from libc)
+const TIOCPKT_STOP: libc::c_int = 4;
 
 const PROMPT: &str = "パスワード: ";
 
@@ -841,4 +883,79 @@ fn ctrl_c_at_the_prompt_restores_echo_and_sends_nothing_more() {
   assert!(pty.echo_is_on(), "Ctrl-C の後に、エコーが戻っていない");
   assert_eq!(members(&record), ["Get", "Introspect"]);
   assert!(String::from_utf8_lossy(&output.stderr).contains("Ctrl-C"));
+}
+
+#[test]
+fn unread_input_is_discarded_unless_the_line_was_read() {
+  struct Case<'a> {
+    name: &'a str,
+    typed: &'a [u8],
+    signal: Option<libc::c_int>,
+    code: u8,
+    left: &'a [u8],
+  }
+  let line_and_typeahead = [DUMMY_PASSWORD, b"\nnext"].concat();
+  let cases = [
+    Case {
+      name: "SIGTERM",
+      typed: b"dummy-part",
+      signal: Some(libc::SIGTERM),
+      code: EXIT_ERROR,
+      left: b"",
+    },
+    Case {
+      name: "SIGHUP",
+      typed: b"dummy-part",
+      signal: Some(libc::SIGHUP),
+      code: EXIT_ERROR,
+      left: b"",
+    },
+    // Ctrl-D を 2 回打つと、改行の前の EOF になる / Two Ctrl-Ds make an EOF before the newline
+    Case {
+      name: "EOF",
+      typed: b"dummy-part\x04\x04dummy-rest",
+      signal: None,
+      code: EXIT_ERROR,
+      left: b"",
+    },
+    Case {
+      name: "success",
+      typed: &line_and_typeahead,
+      signal: None,
+      code: EXIT_UNLOCKED,
+      left: b"next",
+    },
+  ];
+  for Case {
+    name,
+    typed,
+    signal,
+    code,
+    left,
+  } in cases
+  {
+    let bus = TestBus::start();
+    let fake = FakeKeyring::start(&bus, FakeConfig::locked());
+    let mut pty = Pty::open();
+    let child = pty.spawn(bus.binary(&[]));
+    pty.read_until(PROMPT);
+    // 打った文字が入り終えるまで、このテストの子を止めておく。途中まで入った所で読み終えるのを防ぐ
+    // Our own child stays stopped until everything is queued, so it cannot finish on a partial queue
+    let pid = child.id() as libc::pid_t;
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    pty.type_and_settle(typed);
+    if let Some(signal) = signal {
+      unsafe { libc::kill(pid, signal) };
+    }
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    let output = wait_for_exit(child);
+    fake.finish();
+    assert_eq!(
+      output.status.code(),
+      Some(code.into()),
+      "{name}: {output:?}"
+    );
+    assert!(pty.echo_is_on(), "{name}: エコーが戻っていない");
+    assert_eq!(pty.leftover_input(), left, "{name}: 端末に残った入力が違う");
+  }
 }
