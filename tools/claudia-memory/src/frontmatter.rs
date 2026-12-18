@@ -235,12 +235,14 @@ impl Document {
 /// - 先頭の BOM と空の行を飛ばしてから、開きの `---` を探す。
 /// - 閉じの `---` が無いときは、残りの全部の行を frontmatter として扱う。
 /// - コロンの前の空白 (`key :`) と、引用符で囲んだキーも拾う。
+/// - 行の区切りには、LF と CRLF のほかに、CR だけの改行も数える。
 ///
 /// Reads the frontmatter of a note outside AgentMemory, erring on the side of missing nothing; it reads
 /// differently from `Document`, because missing the do-not-serve mark (`remote_read`) would let a note out.
 /// - A leading BOM and blank lines are skipped before looking for the opening `---`.
 /// - Without a closing `---`, every remaining line is treated as frontmatter.
 /// - Keys with a space before the colon (`key :`) and quoted keys are recognized.
+/// - Lines end at LF, CRLF, and a lone CR too.
 #[derive(Debug)]
 pub struct Fields<'a> {
   lines: Vec<&'a str>,
@@ -253,10 +255,22 @@ fn key_and_value(line: &str) -> Option<(&str, &str)> {
   Some((unquote(key), value))
 }
 
+/// 行が、ちょうど `key: value` の形か。前後の空白と、キーと値を囲む引用符は許す。値は大文字小文字を問わない。
+/// Whether the line is exactly `key: value`; surrounding spaces and quotes around the key and the value are
+/// allowed, and the value ignores ASCII case.
+pub fn is_exactly(line: &str, key: &str, value: &str) -> bool {
+  key_and_value(line.trim())
+    .is_some_and(|(k, v)| k == key && unquote(v).eq_ignore_ascii_case(value))
+}
+
 impl<'a> Fields<'a> {
   pub fn parse(text: &'a str) -> Fields<'a> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.lines().skip_while(|line| line.trim().is_empty());
+    // CR だけの改行も行の区切りにする。CRLF は、間に空の行が 1 つ挟まるだけで、frontmatter の読み方は変わらない。
+    // A lone CR ends a line too; a CRLF only adds an empty line in between, which changes nothing here.
+    let mut lines = text
+      .split(['\n', '\r'])
+      .skip_while(|line| line.trim().is_empty());
     if lines.next().map(str::trim_end) != Some("---") {
       return Fields { lines: Vec::new() };
     }
@@ -274,6 +288,18 @@ impl<'a> Fields<'a> {
       .filter_map(|line| key_and_value(line.trim_start()))
       .filter(|(k, _)| *k == key)
       .map(|(_, value)| unquote(value))
+      .collect()
+  }
+
+  /// 大文字小文字を区別せずに `word` の字を含む行を、すべて返す。行の形 (キーかどうか) は問わない。
+  /// Every line that contains `word`, ignoring ASCII case, whatever shape the line has.
+  pub fn lines_mentioning(&self, word: &str) -> Vec<&'a str> {
+    let word = word.to_ascii_lowercase();
+    self
+      .lines
+      .iter()
+      .copied()
+      .filter(|line| line.to_ascii_lowercase().contains(&word))
       .collect()
   }
 

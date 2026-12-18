@@ -588,7 +588,7 @@ fn call_draft(
   record.path = draft::stem_of(&today, new_draft.title)
     .ok()
     .map(|stem| format!("{stem}.md"));
-  match draft::place(drafts, &today, &new_draft) {
+  match draft::place(drafts, &today, &new_draft, ctx.log) {
     Ok(file_name) => {
       let text = format!(
         "下書きを置いた。既に在るファイルは変えていない。\nfile: {file_name}\n下書きをノートにするかどうかは、利用者が決める。"

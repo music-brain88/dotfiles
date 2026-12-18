@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::notes::{Found, Listing, Note, NoteId, Shelf};
+use crate::notes::{wikilink, Found, Listing, Note, NoteId, Shelf};
 use crate::store::{RelPath, Store, StoreError};
 
 /// 会話の最初に読む 2 つの索引。人格の索引と、配線していない場所の「家」の索引。
@@ -273,7 +273,7 @@ fn resolve_links(store: &dyn Store, index: &mut NameIndex, origin: Origin, body:
       Found::Nothing => push_new(&mut links.unresolved, format!("[[{target}]]")),
       Found::One(id) => {
         if origin != Origin::Note(id) {
-          push_new(&mut links.notes, format!("[[{target}]]"));
+          push_new(&mut links.notes, wikilink(&target));
         }
       }
       Found::Many(ids) => {
@@ -342,7 +342,7 @@ fn prose(body: &str) -> String {
   let mut out = String::with_capacity(body.len());
   let mut fence: Option<(u8, usize)> = None;
   for line in body.split_inclusive('\n') {
-    let head = line.trim_start_matches([' ', '\t', '>']);
+    let head = line_head(line);
     let run_of = |c: u8| head.bytes().take_while(|&b| b == c).count();
     if let Some((c, len)) = fence {
       let run = run_of(c);
@@ -366,6 +366,35 @@ fn prose(body: &str) -> String {
     strip_code_spans(line, &mut out);
   }
   out
+}
+
+/// 行の頭の空白・引用の `>`・リストの印 (`-`・`*`・`+`・`1.`・`1)` の後ろに空白が続くもの) を外す。
+/// リストの印の後ろで開いたフェンス (`- ~~~`) を見分けるためである。見分けないと、閉じの行を新しい開きと読み、
+/// 後ろの本物のリンクを隠す。
+/// Strips leading spaces, quote markers `>` and list markers (`-`, `*`, `+`, `1.`, `1)` followed by a space), so a
+/// fence opened after a list marker (`- ~~~`) is recognized; otherwise its closing line would read as a new
+/// opening and hide the real links after it.
+fn line_head(line: &str) -> &str {
+  let mut head = line.trim_start_matches([' ', '\t', '>']);
+  while let Some(rest) = after_list_marker(head) {
+    head = rest.trim_start_matches([' ', '\t', '>']);
+  }
+  head
+}
+
+/// リストの印の後ろ。印でなければ None。 / What follows a list marker; None when there is no marker.
+fn after_list_marker(text: &str) -> Option<&str> {
+  let rest = match text.strip_prefix(['-', '*', '+']) {
+    Some(rest) => rest,
+    None => {
+      let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+      if digits == 0 || digits > 9 {
+        return None;
+      }
+      text[digits..].strip_prefix(['.', ')'])?
+    }
+  };
+  rest.starts_with([' ', '\t']).then_some(rest)
 }
 
 /// 1 行から、インラインのコード (同じ数の ` で囲んだ所) を除いて、`out` に足す。閉じの無い ` は、そのまま残す。
@@ -545,8 +574,8 @@ fn render_listing(listing: &Listing) -> String {
   out.push_str("行の頭の [[フォルダ/名前]] を、claudia_memory_recall の path にそのまま渡すと読める。distilled_to は、空か、値が在るか (あり) だけを出す。\n\n");
   for row in &listing.rows {
     out.push_str(&format!(
-      "- [[{folder}/{}]] date={} triage={} distilled_to={}\n",
-      row.name,
+      "- {} date={} triage={} distilled_to={}\n",
+      wikilink(&format!("{folder}/{}", row.name)),
       row.date.as_deref().unwrap_or("-"),
       row.triage.as_deref().unwrap_or("-"),
       if row.distilled { "あり" } else { "空" },
@@ -695,6 +724,28 @@ mod tests {
       vec!["values.md", "after.md", "titled.md"]
     );
     assert_eq!(wikilink_targets(body), vec!["self-model", "後ろ"]);
+  }
+
+  #[test]
+  fn a_fence_opened_after_a_list_marker_closes_where_it_should() {
+    // 閉じの行を新しい開きと読むと、後ろの本物のリンクが消える
+    // Reading the closing line as a new opening would hide the real links after it
+    let body = concat!(
+      "- ~~~\n",
+      "  [[箇条書きの中の見本]] [見本](example.md)\n",
+      "  ~~~\n",
+      "[[後ろ1]] [後ろ1](after1.md)\n",
+      "1. ```text\n",
+      "   [[番号付きの中の見本]]\n",
+      "   ```\n",
+      "2) * ~~~\n",
+      "     [[入れ子の中の見本]]\n",
+      "     ~~~\n",
+      "[[後ろ2]] [後ろ2](after2.md)\n",
+      "- 普通の項目 [[項目の中]]\n",
+    );
+    assert_eq!(wikilink_targets(body), vec!["後ろ1", "後ろ2", "項目の中"]);
+    assert_eq!(markdown_link_targets(body), vec!["after1.md", "after2.md"]);
   }
 
   #[test]

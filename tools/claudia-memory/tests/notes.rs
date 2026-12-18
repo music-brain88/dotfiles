@@ -859,3 +859,101 @@ fn the_draft_tool_is_absent_without_a_drafts_folder() {
     .unwrap();
   assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn names_ending_in_md_round_trip_through_every_link_the_server_prints() {
+  let fx = Fixture::new();
+  fx.write(
+    "Vault/ResearchNotes/Guide.md.md",
+    "---\ndate: 2026-12-17\n---\nGUIDE-BODY\n",
+  );
+  fx.write("Vault/ResearchNotes/Twin.md.md", "TWIN-RESEARCH\n");
+  fx.write("Vault/LiteratureNotes/Twin.md.md", "TWIN-LITERATURE\n");
+  fx.write("Vault/ResearchNotes/Linker-Example.md", "[[Guide.md.md]]\n");
+  let (replies, _) = fx.talk(
+    &fx.notes_args(),
+    &[
+      recall(1, "ResearchNotes"),
+      recall(2, "[[Linker-Example]]"),
+      recall(3, "[[Twin.md.md]]"),
+    ],
+  );
+  // 一覧・辿れるノート・候補が出したリンクを、そのまま path に渡す
+  // Every link the listing, the followable notes and the candidates print goes straight back into path
+  let listing = text_of(&replies[0]);
+  assert!(
+    listing.contains("- [[ResearchNotes/Guide.md.md]] date=2026-12-17"),
+    "{listing}"
+  );
+  assert!(
+    text_of(&replies[1]).contains("[[Guide.md.md]]"),
+    "{}",
+    text_of(&replies[1])
+  );
+  assert!(is_error(&replies[2]));
+  let candidates = text_of(&replies[2]);
+  for candidate in [
+    "[[ResearchNotes/Twin.md.md]]",
+    "[[LiteratureNotes/Twin.md.md]]",
+  ] {
+    assert!(candidates.contains(candidate), "{candidates}");
+  }
+  let (replies, _) = fx.talk(
+    &fx.notes_args(),
+    &[
+      recall(1, "[[ResearchNotes/Guide.md.md]]"),
+      recall(2, "[[Guide.md.md]]"),
+      recall(3, "[[ResearchNotes/Twin.md.md]]"),
+      recall(4, "[[LiteratureNotes/Twin.md.md]]"),
+    ],
+  );
+  for (reply, body) in replies.iter().zip([
+    "GUIDE-BODY",
+    "GUIDE-BODY",
+    "TWIN-RESEARCH",
+    "TWIN-LITERATURE",
+  ]) {
+    assert!(!is_error(reply), "{reply}");
+    assert!(text_of(reply).contains(body), "{reply}");
+  }
+  assert!(text_of(&replies[0]).starts_with("===== [[ResearchNotes/Guide.md.md]] =====\n"));
+}
+
+#[test]
+fn links_written_from_the_vault_root_are_read_only_under_the_given_parent() {
+  let fx = Fixture::new();
+  fx.write(
+    "Vault/ResearchNotes/Linker-Example.md",
+    &format!("[[Vault/ResearchNotes/{SESSION}]]\n"),
+  );
+  let (replies, log) = fx.talk(
+    &fx.notes_args(),
+    &[
+      recall(1, &format!("[[Vault/ResearchNotes/{SESSION}]]")),
+      recall(2, "[[Vault/LiteratureNotes/LiteratureNote-Example]]"),
+      // 先頭が親フォルダの名前でない 3 段の形と、許可していないフォルダは、今までどおり見つからない
+      // A three-part link led by another name, or naming a folder not served, is still not found
+      recall(3, &format!("[[Other/ResearchNotes/{SESSION}]]")),
+      recall(4, "[[Vault/Secret/Secret-Example]]"),
+      recall(5, "[[Vault/ResearchNotes/../Secret/Secret-Example]]"),
+      recall(6, "[[Vault/Vault/ResearchNotes/Linker-Example]]"),
+      recall(7, "[[Linker-Example]]"),
+    ],
+  );
+  assert!(!is_error(&replies[0]), "{}", replies[0]);
+  assert!(text_of(&replies[0]).starts_with(&format!("===== [[ResearchNotes/{SESSION}]] =====\n")));
+  assert!(!is_error(&replies[1]), "{}", replies[1]);
+  for reply in &replies[2..6] {
+    assert!(is_error(reply), "{reply}");
+    assert!(!text_of(reply).contains("SECRET"), "{reply}");
+  }
+  let linker = text_of(&replies[6]);
+  assert!(
+    linker.contains(&format!("[[Vault/ResearchNotes/{SESSION}]]")),
+    "{linker}"
+  );
+  assert!(
+    log[0].contains(&format!("path=[[ResearchNotes/{SESSION}]]")),
+    "{log:?}"
+  );
+}

@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// 本文の大きさの上限。蒸留の下書きは数 KB なので、十分に余裕がある。
@@ -42,12 +43,22 @@ const FORBIDDEN_IN_TITLE: &[char] = &[
   '/', '\\', ':', '*', '?', '"', '<', '>', '|', '[', ']', '#', '^',
 ];
 
-/// 幅の無い文字と、文字の向きを変える文字。名前の見た目を偽れるので、題名と元のノートの名前に使わせない。
-/// Zero-width and direction-changing characters. They can disguise a name, so titles and source names refuse them.
-const INVISIBLE: &[char] = &[
-  '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}',
-  '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
-];
+/// 見えない文字と、文字の向きを変える文字か。名前の見た目を偽れるので、題名と元のノートの名前に使わせない。
+/// `char::is_control` は、これらを含まない (Unicode の書式文字 Cf であって、制御文字 Cc でないため)。
+/// Whether `c` is invisible or changes text direction. Such characters can disguise a name, so titles and source
+/// names refuse them. `char::is_control` misses them: they are format characters (Cf), not controls (Cc).
+fn is_invisible(c: char) -> bool {
+  matches!(
+    c,
+    '\u{061c}'
+      | '\u{180e}'
+      | '\u{200b}'..='\u{200f}'
+      | '\u{202a}'..='\u{202e}'
+      | '\u{2060}'..='\u{206f}'
+      | '\u{feff}'
+      | '\u{fff9}'..='\u{fffb}'
+  )
+}
 
 /// 下書きの置き場。 / The drafts folder.
 #[derive(Debug, Clone)]
@@ -193,7 +204,7 @@ fn check_title(title: &str) -> Result<(), DraftError> {
   }
   if let Some(c) = title
     .chars()
-    .find(|c| c.is_control() || FORBIDDEN_IN_TITLE.contains(c) || INVISIBLE.contains(c))
+    .find(|&c| c.is_control() || FORBIDDEN_IN_TITLE.contains(&c) || is_invisible(c))
   {
     return refuse(format!(
       "title に使えない文字がある: {c:?}。使えないのは、制御文字と、{} である。",
@@ -253,7 +264,7 @@ fn source_link(raw: &str) -> Result<String, DraftError> {
   }
   if name
     .chars()
-    .any(|c| c.is_control() || matches!(c, '[' | ']' | '|' | '"' | '\\') || INVISIBLE.contains(&c))
+    .any(|c| c.is_control() || matches!(c, '[' | ']' | '|' | '"' | '\\') || is_invisible(c))
   {
     return Err(DraftError::Input(format!(
       "sources の名前に使えない文字がある: {name:?}。使えないのは、制御文字と、[ ] | \" \\ である。"
@@ -284,7 +295,13 @@ fn render(today: &str, sources: &[String], body: &str) -> String {
 /// 作るときはリンクを辿らない (`create_new` は、同じ名前のものが在れば、切れたシンボリックリンクでも失敗する)。
 /// Places one draft and returns the file name. A taken name is never overwritten; a number is added (`-2`, `-3`,
 /// ...). Creation never follows a link: `create_new` fails on any existing name, a dangling symlink included.
-pub fn place(drafts: &Drafts, today: &str, draft: &NewDraft) -> Result<String, DraftError> {
+/// 後始末で消せなかったときは、`log` に 1 行出す。 / When the cleanup cannot remove a file, one line goes to `log`.
+pub fn place(
+  drafts: &Drafts,
+  today: &str,
+  draft: &NewDraft,
+  log: &dyn Fn(&str),
+) -> Result<String, DraftError> {
   let stem = stem_of(today, draft.title)?;
   check_body(draft.body)?;
   if draft.sources.len() > MAX_SOURCES {
@@ -334,20 +351,47 @@ pub fn place(drafts: &Drafts, today: &str, draft: &NewDraft) -> Result<String, D
     };
     // 確かめてから作るまでの間に、置き場がシンボリックリンクに替えられていたら、作ったものを消して拒否する。
     // If the folder was swapped for a symlink between the check and the creation, remove what was made and refuse.
+    let made = file.metadata().map_err(io)?;
+    let clean_up = || {
+      if !remove_own(drafts, &target, &made) {
+        log(&format!("draft left file={file_name}"));
+      }
+    };
     if fs::canonicalize(&target).ok().as_deref() != Some(target.as_path()) {
-      let _ = fs::remove_file(&target);
+      clean_up();
       return Err(DraftError::ThroughSymlink);
     }
-    return file
+    return match file
       .write_all(content.as_bytes())
       .and_then(|()| file.sync_all())
-      .map(|()| file_name)
-      .map_err(|e| {
-        let _ = fs::remove_file(&target);
-        io(e)
-      });
+    {
+      Ok(()) => Ok(file_name),
+      Err(e) => {
+        clean_up();
+        Err(io(e))
+      }
+    };
   }
   Err(DraftError::DailyLimit)
+}
+
+/// 作ったファイルを消す。置き場がまだ実体のフォルダで、消す相手が作ったファイル (同じ dev と inode) のときだけ
+/// 消し、消せたかを返す。フォルダのハンドルからの相対で消す形 (unlinkat) は標準ライブラリだけでは書けないので、
+/// 確かめてから消すまでの間の競合は残る。その間にフォルダを替えられるのは、vault を直接書ける者だけである。
+/// Removes the file this call made, only while the drafts folder is still the real folder and the name still
+/// points at the made file (same dev and inode); returns whether it was removed. Removing relative to a held
+/// directory handle (unlinkat) needs more than the standard library, so a race between the check and the removal
+/// remains; only someone who can write the vault directly can swap the folder in between.
+fn remove_own(drafts: &Drafts, target: &Path, made: &fs::Metadata) -> bool {
+  if drafts.checked_dir().is_err() {
+    return false;
+  }
+  match fs::symlink_metadata(target) {
+    Ok(now) if now.is_file() && now.dev() == made.dev() && now.ino() == made.ino() => {
+      fs::remove_file(target).is_ok()
+    }
+    _ => false,
+  }
 }
 
 #[cfg(test)]
@@ -421,5 +465,56 @@ mod tests {
       check_body(&"a".repeat(MAX_BODY_BYTES + 1)),
       Err(DraftError::TooLarge(MAX_BODY_BYTES + 1))
     );
+  }
+
+  #[test]
+  fn invisible_and_direction_characters_are_refused_in_titles_and_sources() {
+    for c in [
+      '\u{061c}', '\u{180e}', '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}',
+      '\u{2061}', '\u{2064}', '\u{2066}', '\u{206f}', '\u{feff}', '\u{fff9}', '\u{fffb}',
+    ] {
+      assert!(check_title(&format!("題{c}名")).is_err(), "{c:?}");
+      assert!(source_link(&format!("ノート{c}名")).is_err(), "{c:?}");
+    }
+    assert!(check_title("日本語の 題名").is_ok());
+    assert!(source_link("[[日本語の ノート]]").is_ok());
+  }
+
+  #[test]
+  fn the_cleanup_removes_only_the_file_it_made_inside_the_real_folder() {
+    let base =
+      std::env::temp_dir().join(format!("claudia-memory-draft-unit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("drafts")).unwrap();
+    fs::create_dir_all(base.join("elsewhere")).unwrap();
+    let drafts = Drafts::new(&base.join("drafts")).unwrap();
+    let target = drafts.dir().join("Draft-20261218-a.md");
+    fs::write(&target, "").unwrap();
+    let made = fs::metadata(&target).unwrap();
+
+    // 名前が別のファイルに替わっていれば、消さない / A name now pointing at another file is kept
+    fs::remove_file(&target).unwrap();
+    fs::write(&target, "OTHER").unwrap();
+    assert!(!remove_own(&drafts, &target, &made));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "OTHER");
+
+    // 置き場がリンクに替わっていれば、リンクの先の同じ名前のファイルを消さない
+    // With the folder swapped for a link, the file of the same name behind the link is kept
+    let made = fs::metadata(&target).unwrap();
+    fs::rename(drafts.dir(), base.join("moved")).unwrap();
+    fs::write(base.join("elsewhere/Draft-20261218-a.md"), "OUTSIDE").unwrap();
+    std::os::unix::fs::symlink(base.join("elsewhere"), drafts.dir()).unwrap();
+    assert!(!remove_own(&drafts, &target, &made));
+    assert_eq!(
+      fs::read_to_string(base.join("elsewhere/Draft-20261218-a.md")).unwrap(),
+      "OUTSIDE"
+    );
+
+    // 実体のフォルダで、作ったファイルのままなら消す / In the real folder, the made file is removed
+    fs::remove_file(drafts.dir()).unwrap();
+    fs::rename(base.join("moved"), drafts.dir()).unwrap();
+    assert!(remove_own(&drafts, &target, &made));
+    assert!(!target.exists());
+    fs::remove_dir_all(&base).unwrap();
   }
 }
