@@ -20,6 +20,7 @@
 //!    No call is repeated in a loop.
 
 use std::cell::Cell;
+use std::fmt;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,9 @@ pub const EXIT_NO_INTERNAL: u8 = 3;
 /// パスワードの入力中に Ctrl-C で止めた(シェルの慣習の 128 + SIGINT)
 /// Ctrl-C at the password prompt (the shell convention, 128 + SIGINT)
 pub const EXIT_INTERRUPTED: u8 = 130;
+/// パスワードの入力中に SIGQUIT(Ctrl-\)で止めた(128 + SIGQUIT)
+/// SIGQUIT (Ctrl-\) at the password prompt (128 + SIGQUIT)
+pub const EXIT_QUIT: u8 = 131;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -63,6 +67,39 @@ pub enum Mode {
   /// ロックされていれば、パスワードを読んで解除する / Unlock, asking for the password if locked
   Unlock,
 }
+
+/// パスワードの入力を中断したシグナル。`read_password` のエラーの中身として渡し、終了コードを決める
+/// The signal that cancelled the password input; carried inside `read_password`'s error to pick the exit code
+#[derive(Debug)]
+pub struct InputSignal(pub libc::c_int);
+
+impl InputSignal {
+  fn exit_code(&self) -> u8 {
+    match self.0 {
+      libc::SIGINT => EXIT_INTERRUPTED,
+      libc::SIGQUIT => EXIT_QUIT,
+      _ => EXIT_ERROR,
+    }
+  }
+}
+
+impl fmt::Display for InputSignal {
+  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    let name = match self.0 {
+      libc::SIGINT => "SIGINT(Ctrl-C)",
+      libc::SIGQUIT => "SIGQUIT(Ctrl-\\)",
+      libc::SIGHUP => "SIGHUP",
+      libc::SIGTERM => "SIGTERM",
+      _ => "シグナル",
+    };
+    write!(
+      f,
+      "入力中に {name} を受け取った(解除の呼び出しは送っていない)"
+    )
+  }
+}
+
+impl std::error::Error for InputSignal {}
 
 /// 呼び出しが失敗した理由 / Why a call failed
 #[derive(Debug)]
@@ -411,16 +448,12 @@ fn flow(
   // disconnects with a request in flight.
   let mut password = match read_password() {
     Ok(p) => p,
-    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-      let _ = writeln!(
-        caller.err,
-        "keyring-unlock: パスワードの入力を Ctrl-C で止めた(解除の呼び出しは送っていない)"
-      );
-      return EXIT_INTERRUPTED;
-    }
     Err(e) => {
       let _ = writeln!(caller.err, "keyring-unlock: パスワードを読めなかった: {e}");
-      return EXIT_ERROR;
+      return e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<InputSignal>())
+        .map_or(EXIT_ERROR, InputSignal::exit_code);
     }
   };
   let session = match caller.open_session() {

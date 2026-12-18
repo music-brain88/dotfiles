@@ -28,10 +28,11 @@ use dbus::strings::{ErrorName, Path};
 use dbus::Message;
 use keyring_unlock::{
   run, Mode, COLLECTION_INTERFACE, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_LOCKED, EXIT_NO_INTERNAL,
-  EXIT_UNLOCKED, INTERNAL_INTERFACE, LOGIN_PATH, SERVICE, SERVICE_INTERFACE, SERVICE_PATH,
-  UNLOCK_METHOD,
+  EXIT_QUIT, EXIT_UNLOCKED, INTERNAL_INTERFACE, LOGIN_PATH, SERVICE, SERVICE_INTERFACE,
+  SERVICE_PATH, UNLOCK_METHOD,
 };
 
+const BINARY: &str = env!("CARGO_BIN_EXE_keyring-unlock-dbus");
 const DUMMY_PASSWORD: &[u8] = b"dummy-password-for-tests";
 const WRONG_PASSWORD: &[u8] = b"not-the-dummy";
 const SESSION_PATH: &str = "/org/freedesktop/secrets/session/fake1";
@@ -121,10 +122,15 @@ impl TestBus {
     self.binary(args).output().unwrap()
   }
 
-  /// 本体のバイナリの起動の準備。接続の先は、必ずテストのバスにする
-  /// Prepares the binary's command; it can only ever connect to the test bus
+  /// 本体のバイナリの起動の準備 / Prepares the binary's command
   fn binary(&self, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_keyring-unlock-dbus"));
+    self.command(BINARY, args)
+  }
+
+  /// 起動の準備。本体の接続の先は、必ずテストのバスにする
+  /// Prepares a command; a binary started from it can only ever connect to the test bus
+  fn command(&self, program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     command
       .args(args)
       .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
@@ -904,6 +910,13 @@ fn unread_input_is_discarded_unless_the_line_was_read() {
       left: b"",
     },
     Case {
+      name: "SIGQUIT",
+      typed: b"dummy-part",
+      signal: Some(libc::SIGQUIT),
+      code: EXIT_QUIT,
+      left: b"",
+    },
+    Case {
       name: "SIGHUP",
       typed: b"dummy-part",
       signal: Some(libc::SIGHUP),
@@ -958,4 +971,38 @@ fn unread_input_is_discarded_unless_the_line_was_read() {
     assert!(pty.echo_is_on(), "{name}: エコーが戻っていない");
     assert_eq!(pty.leftover_input(), left, "{name}: 端末に残った入力が違う");
   }
+}
+
+#[test]
+fn ctrl_z_at_the_prompt_does_not_suspend_and_the_line_is_still_read() {
+  let bus = TestBus::start();
+  let fake = FakeKeyring::start(&bus, FakeConfig::locked());
+  let mut pty = Pty::open();
+  // ジョブ制御のあるシェルから起動する。擬似端末から直に起動すると、プロセスグループが孤児になり、
+  // カーネルが SIGTSTP で止めないので、確かめたことにならない。本体が止まると、sh は 148 で終わる。
+  // sh は stderr を端末として使ってジョブ制御を始めるので、stderr も擬似端末につなぐ
+  // Started from a shell with job control: spawned directly, its process group would be orphaned and
+  // the kernel would never stop it on SIGTSTP, proving nothing. If it does stop, sh exits with 148.
+  // sh sets up job control through stderr, so that goes to the pseudo-terminal as well
+  let mut shell = bus.command("sh", &["-m", "-c", "\"$0\"; exit $?", BINARY]);
+  shell.stderr(pty.slave.try_clone().unwrap());
+  let child = pty.spawn(shell);
+  let screen = pty.read_until(PROMPT);
+  assert!(
+    !screen.contains("job control"),
+    "sh のジョブ制御が働いていない: {screen:?}"
+  );
+  // Ctrl-Z は、打ちかけの入力を端末に捨てさせる。その後に打った 1 行だけが読まれる
+  // Ctrl-Z makes the terminal drop what was half typed; only the line typed after it is read
+  let typed = [b"dummy-part\x1a", DUMMY_PASSWORD, b"\n"].concat();
+  pty.master.write_all(&typed).unwrap();
+  let output = wait_for_exit(child);
+  let record = fake.finish();
+  assert_eq!(
+    output.status.code(),
+    Some(EXIT_UNLOCKED.into()),
+    "{output:?}"
+  );
+  assert!(record.mismatches.is_empty(), "{:?}", record.mismatches);
+  assert!(pty.echo_is_on(), "終わった後に、エコーが戻っていない");
 }

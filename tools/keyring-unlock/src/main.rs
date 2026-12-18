@@ -18,7 +18,7 @@ use keyring_unlock::{run, Mode, DEFAULT_WARN_AFTER, EXIT_ERROR, EXIT_UNLOCKED};
 const USAGE: &str = "使い方: keyring-unlock [--check]\n\
   (引数なし)  ロックされていれば、端末からパスワードを読んで login の鍵束を解除する\n\
   --check     パスワードを聞かずに Locked を読む。ロックされていれば終了コード 1\n\
-  終了コード: 0 解除されている / 1 ロックされている・解除できなかった / 2 失敗 / 3 内部の口が無い / 130 入力中に Ctrl-C で止めた\n\
+  終了コード: 0 解除されている / 1 ロックされている・解除できなかった / 2 失敗 / 3 内部の口が無い / 130 入力中に Ctrl-C で止めた / 131 入力中に Ctrl-\\ で止めた\n\
   注意: --check を短い間隔で繰り返し呼ばない。外側を timeout で包まない(鍵束の常駐の既知の不具合)";
 
 fn main() -> ExitCode {

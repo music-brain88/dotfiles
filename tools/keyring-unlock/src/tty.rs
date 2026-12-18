@@ -10,6 +10,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use keyring_unlock::InputSignal;
+
 /// 端末の設定を、drop のときに元へ戻す。読み終えていなければ(失敗と中断)、その前に、まだ読んでいない
 /// 入力を捨てる。打ちかけのパスワードを、次の読み手(シェル)に渡さないためである。
 /// Restores the terminal settings on drop. Unless the line was read (so on failure or a signal), it
@@ -31,8 +33,9 @@ impl Drop for RestoreOnDrop<'_> {
   }
 }
 
-/// 入力のあいだに受けるシグナル / The signals caught during input
-const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM];
+/// 入力のあいだに受けて、中断にするシグナル。扱う範囲の境界は README.md の「入力のあいだに扱うシグナル」
+/// The signals that cancel the input. README.md draws the line around which signals are handled
+const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
 
 /// 届いたシグナルの番号(0 は届いていない) / The signal that arrived, or 0
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
@@ -43,12 +46,15 @@ extern "C" fn note_signal(signal: libc::c_int) {
 }
 
 /// 入力のあいだ、`SIGNALS` を止めておく。届くのは `wait_readable` の `ppoll` の中だけなので、
-/// 読み取りの合間に届いても失われない。drop で、マスク、handler の順に元へ戻す。
+/// 読み取りの合間に届いても失われない。SIGTSTP(Ctrl-Z)は無視する。エコーを止めたまま、打ちかけの入力を
+/// 残してシェルに戻らないためである。drop で、マスク、シグナルの扱いの順に元へ戻す。
 /// Holds `SIGNALS` during input. They are delivered only inside the `ppoll` of `wait_readable`, so
-/// one arriving between reads is never lost. Drop restores the mask, then the old handlers.
+/// one arriving between reads is never lost. SIGTSTP (Ctrl-Z) is ignored, so we never return to the
+/// shell with echo off and input half typed. Drop restores the mask, then the old dispositions.
 struct InputSignals {
   before: libc::sigset_t,
   old: [libc::sigaction; SIGNALS.len()],
+  old_suspend: libc::sigaction,
 }
 
 impl InputSignals {
@@ -66,6 +72,8 @@ impl InputSignals {
       for (signal, old) in SIGNALS.iter().zip(&mut held.old) {
         libc::sigaction(*signal, &action, old);
       }
+      action.sa_sigaction = libc::SIG_IGN;
+      libc::sigaction(libc::SIGTSTP, &action, &mut held.old_suspend);
       held
     }
   }
@@ -89,13 +97,16 @@ impl InputSignals {
   /// pending signal; that signal reaches the handler once the mask is restored, so check here.
   fn finish(self, result: io::Result<()>, mut password: Vec<u8>) -> io::Result<Vec<u8>> {
     drop(self);
-    let error = match CAUGHT.load(Ordering::SeqCst) {
-      0 => return result.map(|()| password),
-      libc::SIGINT => io::ErrorKind::Interrupted.into(),
-      _ => io::Error::other("入力中に SIGHUP か SIGTERM を受け取った"),
-    };
-    keyring_unlock::wipe(&mut password);
-    Err(error)
+    match CAUGHT.load(Ordering::SeqCst) {
+      0 => result.map(|()| password),
+      signal => {
+        keyring_unlock::wipe(&mut password);
+        Err(io::Error::new(
+          io::ErrorKind::Interrupted,
+          InputSignal(signal),
+        ))
+      }
+    }
   }
 }
 
@@ -106,14 +117,15 @@ impl Drop for InputSignals {
       for (signal, old) in SIGNALS.iter().zip(&self.old) {
         libc::sigaction(*signal, old, std::ptr::null_mut());
       }
+      libc::sigaction(libc::SIGTSTP, &self.old_suspend, std::ptr::null_mut());
     }
   }
 }
 
 /// 案内を出して、パスワードを 1 行読む。入力中のシグナルでは死なず、端末の設定を戻してからエラーを返す。
-/// Ctrl-C は `Interrupted`、SIGHUP と SIGTERM はそれ以外のエラーになる。
+/// そのエラーは、届いたシグナルを `InputSignal` として持つ。
 /// Shows the prompt and reads one line of password. A signal during input does not kill us: the
-/// terminal is restored first, then Ctrl-C returns `Interrupted`, SIGHUP and SIGTERM another error.
+/// terminal is restored first, then the error carries the signal as an `InputSignal`.
 pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
   let tty = OpenOptions::new()
     .read(true)
@@ -318,30 +330,39 @@ mod tests {
   // Signal handlers are process-wide, so everything using real signals lives in this one test
   #[test]
   fn a_real_signal_is_never_lost_and_the_old_handling_comes_back() {
-    let sigint_action = || unsafe {
-      let mut now: libc::sigaction = std::mem::zeroed();
-      libc::sigaction(libc::SIGINT, std::ptr::null(), &mut now);
-      now.sa_sigaction
+    let actions = || {
+      [
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGHUP,
+        libc::SIGTERM,
+        libc::SIGTSTP,
+      ]
+      .map(|signal| unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now);
+        now.sa_sigaction
+      })
     };
-    let before = sigint_action();
+    let before = actions();
     // 本体の SIGNALS を使わずに書き並べる。1 つ外れたら、ここで落ちる
     // Spelled out rather than reusing SIGNALS, so dropping one from it fails here
-    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM] {
       // 入力を待つ前に届いていた場合と、行が既に読める時に届いていた場合
       // Already pending before the wait, and pending while a whole line is ready to read
       for typed in [&b""[..], b"dummy-secret\n"] {
         let err = read_with_signal(typed, Some(signal)).unwrap_err();
-        assert_eq!(
-          err.kind() == io::ErrorKind::Interrupted,
-          signal == libc::SIGINT,
-          "{signal}: {err}"
-        );
+        let caught = err
+          .get_ref()
+          .and_then(|inner| inner.downcast_ref::<InputSignal>())
+          .map(|caught| caught.0);
+        assert_eq!(caught, Some(signal), "{err}");
       }
     }
     assert_eq!(
       read_with_signal(b"dummy-secret\n", None).unwrap(),
       b"dummy-secret"
     );
-    assert_eq!(sigint_action(), before);
+    assert_eq!(actions(), before);
   }
 }
