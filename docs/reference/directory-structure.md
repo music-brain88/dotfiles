@@ -198,7 +198,7 @@ Home Manager の設定は `nix/modules/` の下でモジュールに分けてい
 | `desktop.nix` | GUI 設定群 (hypr, waybar, wezterm, alacritty, wofi, gtk-3.0 の gtk.css, mako, mpd, ncmpcpp, fontconfig) と、`tools/wallpaper/` から描いた壁紙の配置 — native profile のみ |
 | `terminal-browser.nix` | terminal-browser (device-auth の承認ページを herdr の pane で開くブラウザ) と、その既定の挙動を止める設定 — native profile のみ |
 | `paru.nix` | `.config/paru/paru.conf` の配置 (AUR のビルドを devtools の chroot に移す、Issue #743)。paru と devtools は OS 層 (pacman) が入れるので、パッケージは入れない — native profile のみ |
-| `claudia-memory.nix` | claudia-memory の HTTP の口を常駐させる systemd の user service (Issue #911)。home を空に見せ、AgentMemory と下書きの置き場 (Zettelkasten の `FleetingNotes`) を書ける形で、読ませるノートのフォルダ (`ResearchNotes`・`LiteratureNotes`・`PermanentNotes`・`ProjectNotes`) を読み出し専用で見せる。`claudia_memory_remember` と `claudia_memory_draft` を有効にする。ノートのフォルダか下書きの置き場が無い機械では、そのフォルダを見せないだけで起動する。トークンのファイルが無い機械では起動を見送る — native profile のみ |
+| `claudia-memory.nix` | claudia-memory の HTTP の口を常駐させる systemd の user service (Issue #911)。home を空に見せ、AgentMemory と下書きの置き場 (Zettelkasten の `FleetingNotes`) を書ける形で、読ませるノートのフォルダ (`ResearchNotes`・`LiteratureNotes`・`PermanentNotes`・`ProjectNotes`) を読み出し専用で見せる。`claudia_memory_remember` と `claudia_memory_draft` を有効にする。ノートのフォルダか下書きの置き場が無い機械では、そのフォルダを見せないだけで起動する。それらのフォルダが 1 つでもシンボリックリンクなら、起動を見送る (systemd の bind がリンクの先を見せ、サーバーの中のリンクの検査が効かないため)。トークンのファイルが無い機械では起動を見送る — native profile のみ |
 | `cloudflared.nix` | claudia-memory の HTTP の口の前段に置く Cloudflare Tunnel のクライアントを常駐させる systemd の user service (Issue #911)。ホスト名と転送先は Cloudflare の画面が持つ。トンネルのトークンのファイルが無い機械では起動を見送る — native profile のみ |
 | `wsl.nix` | WSL 固有: Obsidian vault symlink と Windows 側 WezTerm/Alacritty 設定の配布 — wsl profile のみ |
 

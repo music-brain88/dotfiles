@@ -26,6 +26,9 @@ let
   ];
   draftsDir = "${zettelkasten}/FleetingNotes";
   notesArgs = lib.concatMapStringsSep " " (folder: "--notes-folder ${folder}") noteFolders;
+  # サービスに見せる、AgentMemory の外のフォルダ (読ませるフォルダと下書きの置き場)。
+  # The folders outside AgentMemory shown to the service (the served folders and the drafts folder).
+  servedPaths = map (folder: "${zettelkasten}/${folder}") noteFolders ++ [ draftsDir ];
 in
 {
   systemd.user.services.claudia-memory = {
@@ -35,6 +38,13 @@ in
       # On machines and CI lacking either one, the start is skipped rather than failed.
       ConditionPathExists = tokenFile;
       ConditionPathIsDirectory = agentMemory;
+      # 読ませるフォルダと下書きの置き場が 1 つでもシンボリックリンクなら、起動を見送る。systemd の bind は
+      # リンクを辿ってリンクの先を見せるので、サーバーの中のリンクの検査には、リンクだったことが届かないためである。
+      # 無いフォルダはリンクでないので、この条件を通る (bind の `-` で見せないだけになる)。
+      # Skip the start when any served folder or the drafts folder is a symlink: the bind follows the link and
+      # shows its target, so the server's own symlink check never learns it was a link. A missing folder is not
+      # a link, so it passes here (and the `-` on its bind just leaves it out).
+      ConditionPathIsSymbolicLink = map (folder: "!${folder}") servedPaths;
     };
     Service = {
       # トークンは LoadCredential で渡す。引数に出るのはパスだけで、値は出ない。
