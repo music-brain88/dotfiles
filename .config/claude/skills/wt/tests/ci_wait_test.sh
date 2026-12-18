@@ -214,9 +214,34 @@ run_wait() {
     "stderr: $(tr '\n' '|' <"$root/stderr")"
 }
 
-line_before_last() {
+# The end of stdout is: <lines before>, meaning:, checks:, result= (#963).
+# line_before_meaning is the line just before the meaning line, which is where
+# failed:, pending: and head moved: lines are.
+# stdout の終わりは <前の行>・meaning:・checks:・result= の順(#963)。
+# line_before_meaning は meaning の行の直前の行で、failed:・pending:・
+# head moved: の行はここに在る。
+line_before_meaning() {
+  grep -B1 '^meaning: ' "$root/stdout" | head -n 1
+}
+
+# meaning_line and checks_line are the 3rd and the 2nd line from the end
+# meaning_line と checks_line は、終わりから 3 行目と 2 行目
+meaning_line() {
+  tail -n 3 "$root/stdout" | head -n 1
+}
+
+checks_line() {
   tail -n 2 "$root/stdout" | head -n 1
 }
+
+# The meaning of each result, as the contract fixes it (#963)
+# 結果ごとの意味。契約が決めた文(#963)
+meaning_pass="meaning: 基準のコミットの check が全部完了し、失敗は無い"
+meaning_fail="meaning: 基準のコミットの check に失敗が在る。failed: の行を読む"
+meaning_head_changed="meaning: CI の失敗ではない。PR の最新のコミットが基準のコミットから動いた。新しいコミットを待つなら呼び直す"
+meaning_timeout="meaning: 成否は決まっていない。上限までに check が終わらなかった"
+meaning_no_checks="meaning: 成否は決まっていない。check が 1 つも登録されなかった"
+meaning_api_error="meaning: 成否は決まっていない。GitHub の API を読めなかった"
 
 lines() {
   wc -l <"$root/stdout" | tr -d ' '
@@ -241,7 +266,10 @@ check_runs "Detect Changes|completed|success|1" "Nix Check & Format|completed|su
 statuses "ci/external|success" | put status
 workflow_runs "Nix CI|completed|success|1" "Release Drafter|completed|success|2" | put runs
 run_wait "all checks pass" 0 "result=pass passed=4 failed=0 pending=0 head=aaaaaaa" 7
-check "all checks pass: the only stdout line is the result" [ "$(lines)" = 1 ]
+check "all checks pass: the only stdout lines are meaning, checks and the result" [ "$(lines)" = 3 ]
+check "all checks pass: says what pass means" [ "$(meaning_line)" = "$meaning_pass" ]
+check "all checks pass: lists every check by name with its conclusion, skipped too" \
+  [ "$(checks_line)" = "checks: Nix CI/Detect Changes=success, Nix CI/Nix Check & Format=success, Release Drafter/update_release_draft=skipped, ci/external=success" ]
 check "all checks pass: no waiting" [ "$(elapsed)" = 0 ]
 check "all checks pass: reads the checks of the PR's latest commit" \
   grep -q "commits/$sha_a/check-runs" "$FAKE_DIR/calls"
@@ -256,7 +284,10 @@ check_runs "Detect Changes|completed|success|1" "Nix Check & Format|completed|fa
 workflow_runs "Nix CI|completed|failure|1" | put runs
 run_wait "one check fails" 1 "result=fail passed=1 failed=1 pending=0 head=aaaaaaa" 7
 check "one check fails: names it before the result line" \
-  [ "$(line_before_last)" = "failed: Nix CI/Nix Check & Format" ]
+  [ "$(line_before_meaning)" = "failed: Nix CI/Nix Check & Format" ]
+check "one check fails: says what fail means" [ "$(meaning_line)" = "$meaning_fail" ]
+check "one check fails: lists the failed check with its conclusion" \
+  [ "$(checks_line)" = "checks: Nix CI/Detect Changes=success, Nix CI/Nix Check & Format=failure" ]
 
 # 3. A check is still running: no early exit; the waiting line is written once
 #    while the counts stay the same.
@@ -273,7 +304,7 @@ check "unfinished check keeps the wait: polled 3 times" [ "$(calls check-runs)" 
 check "unfinished check keeps the wait: waited 2 intervals" [ "$(elapsed)" = 60 ]
 check "unfinished check keeps the wait: one waiting line" \
   [ "$(head -n 1 "$root/stdout")" = "waiting: passed=1 failed=0 pending=1" ]
-check "unfinished check keeps the wait: no repeated line" [ "$(lines)" = 2 ]
+check "unfinished check keeps the wait: no repeated line" [ "$(lines)" = 4 ]
 
 # 4. The gap of "needs": every check run is complete, but the next job has no
 #    check run yet. The unfinished workflow run keeps the wait (#876 early exit).
@@ -305,7 +336,7 @@ workflow_runs "Nix CI|completed|success|1" | put runs
 run_wait "checks register late" 0 "result=pass passed=1 failed=0 pending=0 head=aaaaaaa" 7
 check "checks register late: says so" \
   [ "$(head -n 1 "$root/stdout")" = "waiting: no checks registered yet on aaaaaaa" ]
-check "checks register late: says so once" [ "$(lines)" = 2 ]
+check "checks register late: says so once" [ "$(lines)" = 4 ]
 
 # 6. Nothing is ever registered: no_checks at CI_WAIT_REGISTER_TIMEOUT.
 #    最後まで何も登録されない。CI_WAIT_REGISTER_TIMEOUT で no_checks。
@@ -313,6 +344,9 @@ new_case
 export CI_WAIT_REGISTER_TIMEOUT=120
 run_wait "checks never register" 3 "result=no_checks passed=0 failed=0 pending=0 head=aaaaaaa" 7
 check "checks never register: gives up at the register timeout" [ "$(elapsed)" = 120 ]
+check "checks never register: says what no_checks means" [ "$(meaning_line)" = "$meaning_no_checks" ]
+check "checks never register: the checks line says none, it is not omitted" \
+  [ "$(checks_line)" = "checks: (none)" ]
 
 # 7. API errors (a 5xx and a lost connection) are retried, not read as CI
 #    failures.
@@ -326,7 +360,7 @@ run_wait "API errors are retried" 0 "result=pass passed=1 failed=0 pending=0 hea
 check "API errors are retried: each error is one stderr line" \
   [ "$(grep -c 'API error' "$root/stderr")" = 3 ]
 check "API errors are retried: the reason is kept" grep -q 'API error (2 of 6): .*error connecting' "$root/stderr"
-check "API errors are retried: stdout has only the result" [ "$(lines)" = 1 ]
+check "API errors are retried: stdout has only meaning, checks and the result" [ "$(lines)" = 3 ]
 
 # 8. API errors that go on: api_error after CI_WAIT_API_RETRIES + 1 tries.
 #    API の誤りが続く。CI_WAIT_API_RETRIES + 1 回で api_error。
@@ -335,6 +369,9 @@ export CI_WAIT_API_RETRIES=2
 echo '!err gh: Server Error (HTTP 503)' | put check-runs
 run_wait "API errors go on" 5 "result=api_error passed=0 failed=0 pending=0 head=unknown" 7
 check "API errors go on: tried retries + 1 times" [ "$(calls check-runs)" = 3 ]
+check "API errors go on: says what api_error means" [ "$(meaning_line)" = "$meaning_api_error" ]
+check "API errors go on: no poll succeeded, so the checks line says none" \
+  [ "$(checks_line)" = "checks: (none)" ]
 
 # 9. API errors after a successful poll keep its counts and head.
 #    成功した問い合わせの後の API の誤りは、その数と head を残す。
@@ -343,6 +380,8 @@ export CI_WAIT_API_RETRIES=1
 check_runs "Detect Changes|completed|success|1" "Nix Check & Format|in_progress||1" | put check-runs.1
 echo '!err gh: Server Error (HTTP 500)' | put check-runs
 run_wait "API errors keep the last counts" 5 "result=api_error passed=1 failed=0 pending=1 head=aaaaaaa" 7
+check "API errors keep the last counts: the checks line keeps the last poll's checks" \
+  [ "$(checks_line)" = "checks: Detect Changes=success, Nix Check & Format=pending" ]
 
 # 10. The whole wait times out with a check still running.
 #     未完の check が残ったまま、全体が時間切れになる。
@@ -351,8 +390,11 @@ export CI_WAIT_TIMEOUT=100
 check_runs "Detect Changes|completed|success|1" "Nix Check & Format|in_progress||1" | put check-runs
 run_wait "whole wait times out" 4 "result=timeout passed=1 failed=0 pending=1 head=aaaaaaa" 7
 check "whole wait times out: names the pending check" \
-  [ "$(line_before_last)" = "pending: Nix Check & Format" ]
+  [ "$(line_before_meaning)" = "pending: Nix Check & Format" ]
 check "whole wait times out: stops at the timeout" [ "$(elapsed)" = 100 ]
+check "whole wait times out: says what timeout means" [ "$(meaning_line)" = "$meaning_timeout" ]
+check "whole wait times out: lists the pending check as pending" \
+  [ "$(checks_line)" = "checks: Detect Changes=success, Nix Check & Format=pending" ]
 
 # 11. Statuses: a pending status keeps the wait, and a failed one is a failure.
 #     status: pending は待ちを続け、failure は失敗とする。
@@ -362,7 +404,9 @@ statuses "ci/external|pending" | put status.1
 statuses "ci/external|failure" | put status
 run_wait "a failed status fails" 1 "result=fail passed=1 failed=1 pending=0 head=aaaaaaa" 7
 check "a failed status fails: waited for the pending status" [ "$(calls status)" = 2 ]
-check "a failed status fails: names it" [ "$(line_before_last)" = "failed: ci/external" ]
+check "a failed status fails: names it" [ "$(line_before_meaning)" = "failed: ci/external" ]
+check "a failed status fails: lists the status with its state" \
+  [ "$(checks_line)" = "checks: Detect Changes=success, ci/external=failure" ]
 
 # 12. A workflow run fails with no check run (a broken workflow file).
 #     check run を持たずにワークフローの run が失敗する(ワークフローのファイルの誤り)。
@@ -370,7 +414,9 @@ new_case
 check_runs "Detect Changes|completed|success|1" | put check-runs
 workflow_runs "Nix CI|completed|success|1" "Broken|completed|failure|9" | put runs
 run_wait "a broken workflow fails" 1 "result=fail passed=1 failed=1 pending=0 head=aaaaaaa" 7
-check "a broken workflow fails: names it" [ "$(line_before_last)" = "failed: Broken" ]
+check "a broken workflow fails: names it" [ "$(line_before_meaning)" = "failed: Broken" ]
+check "a broken workflow fails: lists the workflow run with its conclusion" \
+  [ "$(checks_line)" = "checks: Broken=failure, Nix CI/Detect Changes=success" ]
 
 # 13. CI_WAIT_HEAD: the PR still shows the previous commit right after the
 #     push. Its checks are not read, and the wait goes on to the pushed commit.
@@ -416,7 +462,11 @@ run_wait "CI_WAIT_HEAD then a new push" 6 \
 check "CI_WAIT_HEAD then a new push: does not read the new commit's checks" \
   absent "commits/$sha_b/" "$FAKE_DIR/calls"
 check "CI_WAIT_HEAD then a new push: reports the move just before the result" \
-  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+  [ "$(line_before_meaning)" = "head moved: aaaaaaa -> bbbbbbb" ]
+check "CI_WAIT_HEAD then a new push: says what head_changed means" \
+  [ "$(meaning_line)" = "$meaning_head_changed" ]
+check "CI_WAIT_HEAD then a new push: the checks line is the base commit's" \
+  [ "$(checks_line)" = "checks: Detect Changes=pending" ]
 
 # 14c. CI_WAIT_REGISTER_TIMEOUT shorter than CI_WAIT_INTERVAL: no_checks comes
 #      at the register deadline, not one interval later, also while waiting
@@ -474,7 +524,7 @@ run_wait "a new push without CI_WAIT_HEAD" 6 \
 check "a new push without CI_WAIT_HEAD: does not read the new commit's checks" \
   absent "commits/$sha_b/" "$FAKE_DIR/calls"
 check "a new push without CI_WAIT_HEAD: reports the move just before the result" \
-  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+  [ "$(line_before_meaning)" = "head moved: aaaaaaa -> bbbbbbb" ]
 check "a new push without CI_WAIT_HEAD: stops at the next poll" [ "$(elapsed)" = 30 ]
 
 # 14g. With CI_WAIT_HEAD, the move from the previous commit to CI_WAIT_HEAD
@@ -497,7 +547,7 @@ check "previous commit, CI_WAIT_HEAD, then a new push: reads only CI_WAIT_HEAD's
 check "previous commit, CI_WAIT_HEAD, then a new push: reports both moves" \
   [ "$(grep -c '^head moved: ' "$root/stdout")" = 2 ]
 check "previous commit, CI_WAIT_HEAD, then a new push: the last move is from CI_WAIT_HEAD" \
-  [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
+  [ "$(line_before_meaning)" = "head moved: bbbbbbb -> ccccccc" ]
 
 # 14h. Without CI_WAIT_HEAD, the checks of the base commit cannot be read at
 #      the first poll, and the head moves at the next one. The move is still
@@ -514,8 +564,10 @@ check_runs "Detect Changes|completed|failure|1" | put check-runs
 run_wait "base checks unread, then a new push" 6 \
   "result=head_changed passed=0 failed=0 pending=0 head=bbbbbbb" 7
 check "base checks unread, then a new push: reports the move from the base commit" \
-  [ "$(line_before_last)" = "head moved: aaaaaaa -> bbbbbbb" ]
+  [ "$(line_before_meaning)" = "head moved: aaaaaaa -> bbbbbbb" ]
 check "base checks unread, then a new push: no failed line" absent '^failed:' "$root/stdout"
+check "base checks unread, then a new push: the checks line says none" \
+  [ "$(checks_line)" = "checks: (none)" ]
 check "base checks unread, then a new push: does not read the new commit's checks" \
   absent "commits/$sha_b/" "$FAKE_DIR/calls"
 
@@ -534,7 +586,7 @@ echo '!err gh: Server Error (HTTP 502)' | put check-runs.1
 run_wait "CI_WAIT_HEAD checks unread, then a new push" 6 \
   "result=head_changed passed=0 failed=0 pending=0 head=ccccccc" 7
 check "CI_WAIT_HEAD checks unread, then a new push: reports the move from CI_WAIT_HEAD" \
-  [ "$(line_before_last)" = "head moved: bbbbbbb -> ccccccc" ]
+  [ "$(line_before_meaning)" = "head moved: bbbbbbb -> ccccccc" ]
 check "CI_WAIT_HEAD checks unread, then a new push: one move line" \
   [ "$(grep -c '^head moved: ' "$root/stdout")" = 1 ]
 
@@ -575,6 +627,8 @@ check "--help shows head_changed" grep -q '| 6    | head_changed |' "$root/stdou
 check "--help shows CI_WAIT_HEAD" grep -q 'CI_WAIT_HEAD' "$root/stdout"
 check "--help shows CI_WAIT_CALL_TIMEOUT" grep -q 'CI_WAIT_CALL_TIMEOUT' "$root/stdout"
 check "--help shows the head= field" grep -q 'pending=<n> head=<sha>' "$root/stdout"
+check "--help shows the meaning: and checks: lines" \
+  grep -q '^#     checks: <name>=<conclusion>' "$root/stdout"
 check "--help stops before the code" absent '^set -euo pipefail' "$root/stdout"
 
 echo "passed: $pass, failed: $failed"
