@@ -7,7 +7,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// 端末の設定を、drop のときに元へ戻す / Restores the terminal settings on drop
 struct RestoreOnDrop<'a> {
@@ -21,42 +22,89 @@ impl Drop for RestoreOnDrop<'_> {
   }
 }
 
-/// SIGINT の handler。何もしない。入れておくことで、Ctrl-C がプロセスを終わらせずに `read` を
-/// `Interrupted` で戻す。 / The SIGINT handler does nothing: being installed is what turns Ctrl-C from
-/// killing the process into `read` returning `Interrupted`.
-extern "C" fn ignore_sigint(_signal: libc::c_int) {}
+/// 入力のあいだに受けるシグナル / The signals caught during input
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM];
 
-/// SIGINT の handler を入れ、drop のときに元の扱いへ戻す / Installs the SIGINT handler, restoring the old one on drop
-struct CatchSigint {
-  old: libc::sigaction,
+/// 届いたシグナルの番号(0 は届いていない) / The signal that arrived, or 0
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+/// handler は番号を書くだけ(async-signal-safe) / Only stores the number (async-signal-safe)
+extern "C" fn note_signal(signal: libc::c_int) {
+  CAUGHT.store(signal, Ordering::SeqCst);
 }
 
-impl CatchSigint {
-  fn new() -> io::Result<CatchSigint> {
+/// 入力のあいだ、`SIGNALS` を止めておく。届くのは `wait_readable` の `ppoll` の中だけなので、
+/// 読み取りの合間に届いても失われない。drop で、マスク、handler の順に元へ戻す。
+/// Holds `SIGNALS` during input. They are delivered only inside the `ppoll` of `wait_readable`, so
+/// one arriving between reads is never lost. Drop restores the mask, then the old handlers.
+struct InputSignals {
+  before: libc::sigset_t,
+  old: [libc::sigaction; SIGNALS.len()],
+}
+
+impl InputSignals {
+  fn hold() -> InputSignals {
+    CAUGHT.store(0, Ordering::SeqCst);
     unsafe {
+      let mut held: InputSignals = std::mem::zeroed();
       let mut action: libc::sigaction = std::mem::zeroed();
-      let mut old: libc::sigaction = std::mem::zeroed();
-      action.sa_sigaction = ignore_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t;
+      action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
       libc::sigemptyset(&mut action.sa_mask);
-      // SA_RESTART を付けない。付けると、カーネルが read を黙って続けてしまう
-      // No SA_RESTART: with it the kernel would silently resume the read
-      action.sa_flags = 0;
-      if libc::sigaction(libc::SIGINT, &action, &mut old) != 0 {
-        return Err(io::Error::last_os_error());
+      for signal in SIGNALS {
+        libc::sigaddset(&mut action.sa_mask, signal);
       }
-      Ok(CatchSigint { old })
+      libc::pthread_sigmask(libc::SIG_BLOCK, &action.sa_mask, &mut held.before);
+      for (signal, old) in SIGNALS.iter().zip(&mut held.old) {
+        libc::sigaction(*signal, &action, old);
+      }
+      held
+    }
+  }
+
+  /// 入力かシグナルを待つ。シグナルなら `Interrupted` / Waits for input, or `Interrupted` on a signal
+  fn wait_readable(&self, fd: RawFd) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+      fd,
+      events: libc::POLLIN,
+      revents: 0,
+    };
+    match unsafe { libc::ppoll(&mut poll, 1, std::ptr::null(), &self.before) } {
+      n if n < 0 => Err(io::Error::last_os_error()),
+      _ => Ok(()),
+    }
+  }
+
+  /// 元の扱いに戻してから、入力の結果を決める。読める入力が在ると、`ppoll` は保留のシグナルより
+  /// 入力を先に返す。そのシグナルはマスクを戻した時に handler に届くので、ここで必ず確かめる。
+  /// Restores everything, then settles the result. With input ready, `ppoll` reports it ahead of a
+  /// pending signal; that signal reaches the handler once the mask is restored, so check here.
+  fn finish(self, result: io::Result<()>, mut password: Vec<u8>) -> io::Result<Vec<u8>> {
+    drop(self);
+    let error = match CAUGHT.load(Ordering::SeqCst) {
+      0 => return result.map(|()| password),
+      libc::SIGINT => io::ErrorKind::Interrupted.into(),
+      _ => io::Error::other("入力中に SIGHUP か SIGTERM を受け取った"),
+    };
+    keyring_unlock::wipe(&mut password);
+    Err(error)
+  }
+}
+
+impl Drop for InputSignals {
+  fn drop(&mut self) {
+    unsafe {
+      libc::pthread_sigmask(libc::SIG_SETMASK, &self.before, std::ptr::null_mut());
+      for (signal, old) in SIGNALS.iter().zip(&self.old) {
+        libc::sigaction(*signal, old, std::ptr::null_mut());
+      }
     }
   }
 }
 
-impl Drop for CatchSigint {
-  fn drop(&mut self) {
-    unsafe { libc::sigaction(libc::SIGINT, &self.old, std::ptr::null_mut()) };
-  }
-}
-
-/// 案内を出して、パスワードを 1 行読む。Ctrl-C は `Interrupted` のエラーになる。
-/// Shows the prompt and reads one line of password. Ctrl-C becomes an `Interrupted` error.
+/// 案内を出して、パスワードを 1 行読む。入力中のシグナルでは死なず、端末の設定を戻してからエラーを返す。
+/// Ctrl-C は `Interrupted`、SIGHUP と SIGTERM はそれ以外のエラーになる。
+/// Shows the prompt and reads one line of password. A signal during input does not kill us: the
+/// terminal is restored first, then Ctrl-C returns `Interrupted`, SIGHUP and SIGTERM another error.
 pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
   let tty = OpenOptions::new()
     .read(true)
@@ -64,18 +112,33 @@ pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
     .open("/dev/tty")
     .map_err(|e| io::Error::new(e.kind(), format!("端末(/dev/tty)を開けない: {e}")))?;
 
+  // 容量を先に取るのは、伸びるたびに古い領域が塗られずに残るのを減らすためである
+  // Reserved up front so that growing the buffer leaves fewer unwiped old allocations behind
+  let mut password = Vec::with_capacity(256);
+  let signals = InputSignals::hold();
+  let result = read_without_echo(&tty, prompt, &signals, &mut password);
+  let password = signals.finish(result, password);
+  if CAUGHT.load(Ordering::SeqCst) != 0 {
+    // 次の文が案内と同じ行に続かないようにする / Keep the next message off the prompt's line
+    let _ = (&tty).write_all(b"\n");
+  }
+  password
+}
+
+/// エコーを止め、案内を出し、1 行読む。返る時には、端末の設定は元に戻っている。
+/// Turns echo off, shows the prompt and reads a line. The terminal is restored by the time it returns.
+fn read_without_echo(
+  tty: &File,
+  prompt: &str,
+  signals: &InputSignals,
+  password: &mut Vec<u8>,
+) -> io::Result<()> {
   let fd = tty.as_raw_fd();
   let mut term: libc::termios = unsafe { std::mem::zeroed() };
   if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
     return Err(io::Error::last_os_error());
   }
-  // drop は宣言の逆の順に走る。端末の設定を戻し終えるまで、SIGINT で死なないようにする
-  // Drops run in reverse order, so SIGINT cannot kill us until the terminal is restored
-  let _sigint = CatchSigint::new()?;
-  let _restore = RestoreOnDrop {
-    tty: &tty,
-    saved: term,
-  };
+  let _restore = RestoreOnDrop { tty, saved: term };
   // 打った文字は出さず、Enter の改行だけを出す / Hide typed characters, but echo the newline
   term.c_lflag &= !libc::ECHO;
   term.c_lflag |= libc::ECHONL;
@@ -85,29 +148,33 @@ pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
 
   // 案内はエコーを止めた後に出す。案内を見てすぐ打たれた文字も、画面に出ない
   // The prompt comes after echo is off, so even input typed the moment it appears stays hidden
-  (&tty).write_all(prompt.as_bytes())?;
+  let mut tty = tty;
+  tty.write_all(prompt.as_bytes())?;
 
-  // 容量を先に取るのは、伸びるたびに古い領域が塗られずに残るのを減らすためである
-  // Reserved up front so that growing the buffer leaves fewer unwiped old allocations behind
-  let mut password = Vec::with_capacity(256);
-  let result = read_secret_line(&mut &tty, &mut password);
-  if matches!(&result, Err(e) if e.kind() == io::ErrorKind::Interrupted) {
-    // 次の文が案内と同じ行に続かないようにする / Keep the next message off the prompt's line
-    let _ = (&tty).write_all(b"\n");
+  // Ctrl-C は端末に溜まった入力も捨てる。ppoll の後に捨てられても、シグナルを止めたまま read で
+  // 固まらないようにする(この設定は、ここで開いた /dev/tty だけに効く)
+  // Ctrl-C also flushes the terminal's input. If that happens right after ppoll, a blocking read
+  // would hang with the signals held. This only affects the /dev/tty opened here.
+  if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+    return Err(io::Error::last_os_error());
   }
-  result.map(|()| password)
+  read_secret_line(&mut || signals.wait_readable(fd), &mut tty, password)
 }
 
-/// 1 バイトずつ読み、改行で止める。バッファ付きの読み出しで余計な複製を作らないためである。
-/// 改行の前に EOF が来たら `UnexpectedEof` を返す。`Interrupted`(Ctrl-C)は読み直さずにそのまま返す。
+/// 1 バイトずつ、`wait` で待ってから読み、改行で止める。バッファ付きの読み出しで余計な複製を作らない
+/// ためである。改行の前に EOF が来たら `UnexpectedEof` を返す。`Interrupted` は待ち直さずにそのまま返す。
 /// どのエラーでも、途中まで読んだ分を消してから返す(解除の呼び出しは送らない)。
-/// Reads byte by byte up to the newline, so no buffered reader keeps an extra copy. EOF before the
-/// newline returns `UnexpectedEof`; `Interrupted` (Ctrl-C) is returned as is, never retried. Every
-/// error wipes what was read first, and no unlock call is sent.
-fn read_secret_line(reader: &mut impl Read, password: &mut Vec<u8>) -> io::Result<()> {
+/// Reads byte by byte up to the newline, calling `wait` before each, so no buffered reader keeps an
+/// extra copy. EOF before the newline returns `UnexpectedEof`; `Interrupted` is returned as is, never
+/// retried. Every error wipes what was read first, and no unlock call is sent.
+fn read_secret_line(
+  wait: &mut impl FnMut() -> io::Result<()>,
+  reader: &mut impl Read,
+  password: &mut Vec<u8>,
+) -> io::Result<()> {
   let mut byte = [0u8; 1];
   loop {
-    let error = match reader.read(&mut byte) {
+    let error = match wait().and_then(|()| reader.read(&mut byte)) {
       Ok(0) => io::Error::new(
         io::ErrorKind::UnexpectedEof,
         "改行の前に入力が終わった(EOF)",
@@ -117,6 +184,8 @@ fn read_secret_line(reader: &mut impl Read, password: &mut Vec<u8>) -> io::Resul
         password.push(byte[0]);
         continue;
       }
+      // 待った後に入力が捨てられた。待ち直す / The input was flushed after the wait; wait again
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
       Err(e) => e,
     };
     keyring_unlock::wipe(password);
@@ -127,35 +196,20 @@ fn read_secret_line(reader: &mut impl Read, password: &mut Vec<u8>) -> io::Resul
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::os::unix::net::UnixStream;
+  use std::sync::mpsc;
+  use std::thread;
+  use std::time::Duration;
 
-  /// 中身を出し切った後に、Ctrl-C と同じ `Interrupted` を 1 回返し、その後は改行を返す読み手。
-  /// 黙って読み直す実装なら、改行まで読んで成功してしまう。
-  /// Yields its bytes, then `Interrupted` once (as Ctrl-C does), then a newline, so an
-  /// implementation that silently retried would wrongly succeed.
-  struct InterruptedAfter {
-    data: &'static [u8],
-    interrupted: bool,
-  }
-
-  impl Read for InterruptedAfter {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-      if !self.data.is_empty() {
-        return self.data.read(buf);
-      }
-      if !self.interrupted {
-        self.interrupted = true;
-        return Err(io::ErrorKind::Interrupted.into());
-      }
-      buf[0] = b'\n';
-      Ok(1)
-    }
+  fn ready() -> io::Result<()> {
+    Ok(())
   }
 
   #[test]
   fn a_line_ending_in_newline_is_returned_without_it() {
     let mut input: &[u8] = b"dummy-secret\nrest";
     let mut password = Vec::new();
-    read_secret_line(&mut input, &mut password).unwrap();
+    read_secret_line(&mut ready, &mut input, &mut password).unwrap();
     assert_eq!(password, b"dummy-secret");
   }
 
@@ -164,22 +218,112 @@ mod tests {
     for data in [&b"dummy-part"[..], b""] {
       let mut input = data;
       let mut password = Vec::new();
-      let err = read_secret_line(&mut input, &mut password).unwrap_err();
+      let err = read_secret_line(&mut ready, &mut input, &mut password).unwrap_err();
       assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
       assert_eq!(password, vec![0; data.len()]);
     }
   }
 
   #[test]
-  fn interrupted_is_returned_without_retrying_and_wipes_what_was_read() {
-    let data = b"dummy-part";
-    let mut input = InterruptedAfter {
-      data,
-      interrupted: false,
-    };
+  fn an_interrupted_wait_wipes_what_was_read_and_is_not_retried() {
+    // 0 は、読み始める前に中断が来ている場合。中断は 1 回だけなので、待ち直す実装なら成功してしまう
+    // 0 means interrupted before the first read. It happens once, so a retry would wrongly succeed
+    for read_before in [0, 5] {
+      let mut input: &[u8] = b"dummy-secret\n";
+      let mut password = Vec::new();
+      let mut waits = 0;
+      let mut wait = || {
+        waits += 1;
+        if waits == read_before + 1 {
+          return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+      };
+      let err = read_secret_line(&mut wait, &mut input, &mut password).unwrap_err();
+      assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+      assert_eq!(password, vec![0; read_before]);
+    }
+  }
+
+  #[test]
+  fn input_flushed_after_the_wait_is_waited_for_again() {
+    struct FlushedOnce(bool, &'static [u8]);
+    impl Read for FlushedOnce {
+      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !std::mem::replace(&mut self.0, true) {
+          return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.1.read(buf)
+      }
+    }
     let mut password = Vec::new();
-    let err = read_secret_line(&mut input, &mut password).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(password, vec![0; data.len()]);
+    let mut input = FlushedOnce(false, b"dummy-secret\n");
+    read_secret_line(&mut ready, &mut input, &mut password).unwrap();
+    assert_eq!(password, b"dummy-secret");
+  }
+
+  /// 端末の代わりのソケットから、本物のシグナルの仕組みを通して 1 行読む。シグナルはこのスレッドに送る。
+  /// Reads a line from a socket standing in for the terminal, through the real signal handling. The
+  /// signal is sent to this thread only.
+  fn read_with_signal(typed: &[u8], signal: Option<libc::c_int>) -> io::Result<Vec<u8>> {
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(typed).unwrap();
+    // シグナルを取りこぼす実装でも固まらずに落ちるように、10 秒たったら改行を送る
+    // If a broken implementation loses the signal, a newline after 10 s makes it fail, not hang
+    let (done, wait_done) = mpsc::channel::<()>();
+    let watchdog = thread::spawn(move || {
+      if wait_done.recv_timeout(Duration::from_secs(10)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        let _ = writer.write_all(b"\n");
+      }
+    });
+    let signals = InputSignals::hold();
+    if let Some(signal) = signal {
+      unsafe { libc::raise(signal) };
+    }
+    let mut password = Vec::new();
+    let fd = reader.as_raw_fd();
+    let result = read_secret_line(
+      &mut || signals.wait_readable(fd),
+      &mut &reader,
+      &mut password,
+    );
+    if typed.is_empty() {
+      assert!(result.is_err(), "シグナルが ppoll に届いていない");
+    }
+    let outcome = signals.finish(result, password);
+    drop(done);
+    watchdog.join().unwrap();
+    outcome
+  }
+
+  // シグナルの扱いはプロセスで 1 つなので、本物のシグナルを使う検査はこの 1 本にまとめる
+  // Signal handlers are process-wide, so everything using real signals lives in this one test
+  #[test]
+  fn a_real_signal_is_never_lost_and_the_old_handling_comes_back() {
+    let sigint_action = || unsafe {
+      let mut now: libc::sigaction = std::mem::zeroed();
+      libc::sigaction(libc::SIGINT, std::ptr::null(), &mut now);
+      now.sa_sigaction
+    };
+    let before = sigint_action();
+    // 本体の SIGNALS を使わずに書き並べる。1 つ外れたら、ここで落ちる
+    // Spelled out rather than reusing SIGNALS, so dropping one from it fails here
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+      // 入力を待つ前に届いていた場合と、行が既に読める時に届いていた場合
+      // Already pending before the wait, and pending while a whole line is ready to read
+      for typed in [&b""[..], b"dummy-secret\n"] {
+        let err = read_with_signal(typed, Some(signal)).unwrap_err();
+        assert_eq!(
+          err.kind() == io::ErrorKind::Interrupted,
+          signal == libc::SIGINT,
+          "{signal}: {err}"
+        );
+      }
+    }
+    assert_eq!(
+      read_with_signal(b"dummy-secret\n", None).unwrap(),
+      b"dummy-secret"
+    );
+    assert_eq!(sigint_action(), before);
   }
 }

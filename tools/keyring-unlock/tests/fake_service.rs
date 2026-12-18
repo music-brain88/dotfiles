@@ -764,25 +764,6 @@ impl Pty {
   }
 }
 
-/// 子が眠る(入力を待つ)まで待つ。案内を書いてから read に入るまでの間に Ctrl-C を送らないためである。
-/// Waits until the child sleeps on input, so Ctrl-C is not sent between the prompt and the read.
-fn wait_until_sleeping(child: &Child) {
-  let deadline = Instant::now() + PATIENCE;
-  loop {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-    // 「PID (名前) 状態 …」の状態の文字 / The state letter in "pid (name) state ..."
-    let state = stat.rsplit_once(')').unwrap().1.trim_start().chars().next();
-    if state == Some('S') {
-      return;
-    }
-    assert!(
-      Instant::now() < deadline,
-      "本体が入力を待つ状態にならない: {stat}"
-    );
-    thread::sleep(Duration::from_millis(2));
-  }
-}
-
 /// 子が終わるのを待つ。終わらなければ、その子だけを止めて、テストを落とす(CI を固まらせない)。
 /// Waits for the child to exit; if it does not, kills that child only and fails instead of hanging CI.
 fn wait_for_exit(mut child: Child) -> Output {
@@ -847,8 +828,8 @@ fn ctrl_c_at_the_prompt_restores_echo_and_sends_nothing_more() {
   let mut pty = Pty::open();
   let child = pty.spawn(bus.binary(&[]));
   pty.read_until(PROMPT);
-  wait_until_sleeping(&child);
-  // 途中まで打ってから Ctrl-C(0x03)。端末が SIGINT に変える / Type a part, then Ctrl-C, which the tty turns into SIGINT
+  // 途中まで打ってから Ctrl-C(0x03)。端末が SIGINT に変える。本体が入力を待ち始める前に届いてもよい
+  // Type a part, then Ctrl-C, which the tty turns into SIGINT. It may even land before the wait begins
   pty.master.write_all(b"dummy-part\x03").unwrap();
   let output = wait_for_exit(child);
   let record = fake.finish();
