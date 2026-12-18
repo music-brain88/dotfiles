@@ -48,6 +48,11 @@
             # In-repo tool: claudia-memory (Rust). Source in tools/claudia-memory/,
             # shipped via home.packages in nix/modules/dev-tools.nix.
             claudia-memory = final.callPackage ./tools/claudia-memory/package.nix { };
+            # 自作ツール: keyring-unlock (gnome-keyring の login の鍵束を端末から解除する、Rust、Issue #966)。
+            # ソースは tools/keyring-unlock/、配布は nix/modules/shell.nix の home.packages。
+            # In-repo tool: keyring-unlock (Rust, Issue #966). Source in tools/keyring-unlock/,
+            # shipped via home.packages in nix/modules/shell.nix.
+            keyring-unlock = final.callPackage ./tools/keyring-unlock/package.nix { };
             # 自作の壁紙: mocha-arch-wallpaper (SVG を resvg で PNG にする、Issue #840)。
             # 元絵は tools/wallpaper/、配置は nix/modules/desktop.nix の home.file (native profile のみ)。
             # In-repo wallpaper: mocha-arch-wallpaper (SVG rendered to PNG by resvg, Issue #840).
@@ -322,6 +327,9 @@
         # 自作ツールを `nix build .#claudia-memory` で単体ビルドできるように出す
         # Expose the in-repo tool so `nix build .#claudia-memory` works on its own
         claudia-memory = pkgs.claudia-memory;
+        # 自作ツールを `nix build .#keyring-unlock` で単体ビルドできるように出す
+        # Expose the in-repo tool so `nix build .#keyring-unlock` works on its own
+        keyring-unlock = pkgs.keyring-unlock;
         # herdr の Claude Code 用フックを `nix build .#herdr-claude-hook` で単体ビルドして確かめられるように出す
         # Expose the generated herdr hook so `nix build .#herdr-claude-hook` can inspect it on its own
         herdr-claude-hook = pkgs.herdr-claude-hook;
@@ -383,6 +391,9 @@
         # claudia-memory も同じ形でビルドして、doCheck のテストをサンドボックスの中で走らせる。
         # Build claudia-memory the same way so its doCheck tests run inside the sandbox.
         claudia-memory = pkgs.claudia-memory;
+        # keyring-unlock も同じ形でビルドして、偽の Secret Service を相手にするテストをサンドボックスの中で走らせる。
+        # Build keyring-unlock the same way so its fake-Secret-Service tests run inside the sandbox.
+        keyring-unlock = pkgs.keyring-unlock;
         # 壁紙を描けること (フォントのファイルが見つかり、resvg が通ること) を `mise run nix:check` でも確かめる。
         # Make `mise run nix:check` render the wallpaper too (font files resolve and resvg succeeds).
         mocha-arch-wallpaper = pkgs.mocha-arch-wallpaper;

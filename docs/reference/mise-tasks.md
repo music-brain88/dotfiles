@@ -21,11 +21,12 @@ mise tasks
 | `mise run nix:update` | Flake inputs を更新 | `nix flake update` |
 | `mise run nix:gc` | 古い世代をガベージコレクト | `nix-collect-garbage -d` |
 
-`nix:check` は、flake の `checks` 出力もビルドして実行する。いまの検査は次の 2 つである。
+`nix:check` は、flake の `checks` 出力もビルドして実行する。いまの検査は次のとおりである。
 
 - `checks.herdr-claude-hook-entries`: herdr の Claude Code 用フックを呼ぶ hooks のエントリが、herdr のインストーラの生成物とずれていないかを見る（[nix-modules.md の「Claude Code の pane の復元」](./nix-modules.md#claude-code-の-pane-の復元)、[#755](https://github.com/music-brain88/dotfiles/issues/755)）。
 - `checks.herdr-ctx`: `tools/herdr-ctx` をビルドし、`package.nix` の `doCheck = true` で動く `cargo test` を Nix のサンドボックスの中で走らせる。`packages` に置いただけでは `nix flake check` が評価しかしないので、手元ではテストが走らなかった（[#807](https://github.com/music-brain88/dotfiles/issues/807)）。`herdr-ctx` のソースを変えた後の最初の 1 回だけ、Rust のビルドの分だけ遅くなる。
 - `checks.claudia-memory`: `tools/claudia-memory` をビルドし、同じく `doCheck = true` の `cargo test` を Nix のサンドボックスの中で走らせる。テストは一時フォルダに小さな AgentMemory を作るので、本物の vault は読まない。
+- `checks.keyring-unlock`: `tools/keyring-unlock` をビルドし、`doCheck = true` の `cargo test` を Nix のサンドボックスの中で走らせる。テストは一時フォルダの設定で自分だけの `dbus-daemon` を起動し、偽の Secret Service を立てるので、生きているセッションバスと鍵束には触らない。
 
 CI の `check` ジョブは `nix flake check --no-build` なのでこれらの検査を実行しないが、`verify-docker` ジョブが同じ検査をビルドして実行する。手元でこのタスクを実行すると、PR を出す前にずれやテストの失敗に気づける。
 

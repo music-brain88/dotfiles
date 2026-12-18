@@ -1,0 +1,26 @@
+[package]
+name = "keyring-unlock"
+version = "0.1.0"
+edition = "2021"
+description = "gnome-keyring の login の鍵束を、画面の入力の窓を使わずに端末から解除する / Unlocks the gnome-keyring login collection from a terminal, without the GUI prompt"
+license = "MIT"
+publish = false
+
+# fish の関数 keyring-unlock と名前がぶつからないように、本体は別の名前にする
+# A different name from the fish function keyring-unlock, which wraps this binary
+[[bin]]
+name = "keyring-unlock-dbus"
+path = "src/main.rs"
+
+[dependencies]
+# libdbus の束ね。Channel::send は時間切れを持たず、blocking_pop_message は待つだけで接続を閉じない
+# (選んだ理由は README.md の「時間切れ」)。既定の機能は使わない
+# Bindings to libdbus. Channel::send has no timeout and blocking_pop_message only waits, never closing
+# the connection (see "Timeouts" in README.md). No default features are used.
+dbus = "0.9.12"
+# 端末のエコーを止める termios。dbus が既に依存しているので、lock の中身は増えない
+# termios to turn off terminal echo. dbus already depends on it, so the lock does not grow.
+libc = "0.2"
+
+[profile.release]
+strip = true
