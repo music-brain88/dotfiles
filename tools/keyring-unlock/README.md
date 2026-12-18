@@ -15,8 +15,9 @@
 |---|---|
 | 0 | 鍵束は解除されている(初めから、または今の解除で) |
 | 1 | 鍵束がロックされたまま(`--check` で読んだ値、または解除の後に読んだ `Locked` が true)。常駐がエラーの返事を返したときだけ、パスワードの違いを疑う文を出す。返事を読めなかったときは、その理由を出す |
-| 2 | 使い方の誤り、セッションバスにつながらない、`Locked` の返事を読めない、端末(`/dev/tty`)を開けない、改行の前に入力が終わった(EOF)、返事を待つ間に SIGHUP か SIGTERM を受け取った |
-| 3 | 内部の口 `org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface.UnlockWithMasterPassword` が無い |
+| 2 | 使い方の誤り、セッションバスにつながらない、`Locked` の返事を読めない、`OpenSession` に失敗した(この場合は解除の呼び出しを送らない)、端末(`/dev/tty`)を開けない、改行の前に入力が終わった(EOF)、返事を待つ間に SIGHUP か SIGTERM を受け取った |
+| 3 | 内部の口 `org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface.UnlockWithMasterPassword` が無い(`Introspect` に載っていない、または解除の呼び出しに `UnknownMethod` などが返った) |
+| 130 | パスワードの入力中に Ctrl-C で止めた。端末のエコーは元に戻り、解除の呼び出しは送らない |
 
 パスワードは `/dev/tty` から読む。標準入力・引数・環境変数からは読まない。そのため、パスワードがシェルの履歴とプロセスの引数に残る形は無い。
 
@@ -26,18 +27,18 @@
 
 1. `org.freedesktop.DBus.Properties.Get("org.freedesktop.Secret.Collection", "Locked")`(`/org/freedesktop/secrets/collection/login`)。`false` ならここで終わる。
 2. `org.freedesktop.DBus.Introspectable.Introspect`(`/org/freedesktop/secrets`)。内部の口が無ければ、パスワードを聞かずに終了コード 3 で終わる。
-3. 端末からパスワードを読む。返事を待つ要求が 1 つも無いところで読むので、入力中に Ctrl-C で止めても、要求を出したまま切断することにはならない。
-4. `org.freedesktop.Secret.Service.OpenSession("plain", "")`。
+3. 端末からパスワードを読む。返事を待つ要求が 1 つも無いところで読むので、入力中に Ctrl-C で止めても、要求を出したまま切断することにはならない。エコーを止めてから案内を出し、読む間だけ SIGINT の handler を入れる。Ctrl-C で読み取りが中断したら、本体は読んだ分を消し、端末の設定を戻して、終了コード 130 で終わる。
+4. `org.freedesktop.Secret.Service.OpenSession("plain", "")`。失敗したら、5 と 6 を送らずに終了コード 2 で終わる。
 5. `UnlockWithMasterPassword("/org/freedesktop/secrets/collection/login", (セッション, 空のバイト列, パスワード, "text/plain"))`。引数のシグネチャは `o(oayays)` である。
-6. 1 と同じ `Get` で、解除の後の `Locked` を読む。成否はこの値だけで決める。4 か 5 がエラーを返しても、値が `false` なら、本体は「解除した」と出して終了コード 0 で終わり、エラーは stderr に警告として 1 行出す(利用者が同じ時に画面の窓で解除した場合がこれに当たる)。
+6. 1 と同じ `Get` で、解除の後の `Locked` を読む。成否はこの値だけで決める。5 がエラーを返しても、値が `false` なら、本体は「解除した」と出して終了コード 0 で終わり、エラーは stderr に警告として 1 行出す(利用者が同じ時に画面の窓で解除した場合がこれに当たる)。
 
 `OpenSession("plain", "")` を使うので、パスワードはセッションバスの上を平文で流れる。同じユーザーのプロセスはバスを覗けるが、同じユーザーのプロセスは端末への入力も読めるので、この道具が足す危険は小さいという前提に立つ。暗号化した受け渡し(`dh-ietf1024-sha256-aes128-cbc-pkcs7`)を使わないのは、内部の口 `UnlockWithMasterPassword` が通った形が、2026-12-18 の実機と 2026-12-19 の隔離した常駐での確認のどちらも `plain` のセッションだったからである。暗号化のセッションでこの口が通るかは、確かめていない。
 
-鍵束の常駐には、上流に報告された既知の不具合が 2 つある。[#203](https://gitlab.gnome.org/GNOME/gnome-keyring/-/work_items/203) では、プロパティの取得の要求を出した呼び出し元が返事の前に切断すると、常駐が落ちる。[#206](https://gitlab.gnome.org/GNOME/gnome-keyring/-/work_items/206) では、新しい接続の最初の呼び出しが呼び出し元の登録より先に処理されると、常駐が `OpenSession` の中で落ちる。本体は、これらの道を踏む回数を減らすため、次の 3 つを守る。
+鍵束の常駐には、上流に報告された既知の不具合が 2 つある。[#203](https://gitlab.gnome.org/GNOME/gnome-keyring/-/work_items/203) では、プロパティの取得の要求を出した呼び出し元が返事の前に切断すると、常駐が落ちる。[#206](https://gitlab.gnome.org/GNOME/gnome-keyring/-/work_items/206) では、新しい接続の最初の呼び出しが呼び出し元の登録より先に処理されると、常駐が `OpenSession` の中で落ちる。本体は、これらの道を踏む回数を減らすため、次の 4 つを守る。
 
 - 1 回の起動で、接続は 1 本だけ使う。
 - 要求に時間切れを付けない。返事が 10 秒来なければ、stderr に警告を 1 回出し、返事を待ち続ける。最後の返事を受け取ってから接続を閉じる。
-- 要求を送ってから返事を受け取るまでの間だけ、SIGHUP(SSH の切断)と SIGTERM を `pthread_sigmask` で止める。その間に届いたら、本体は返事を受け取ってから、次の要求を送らずに接続を閉じ、終了コード 2 で終わる。SIGINT(Ctrl-C)は止めないので、Ctrl-C では止まるが、返事の前に止めると常駐を落としうる。パスワードの入力の間は返事を待つ要求が無いので、シグナルを止めない。
+- 要求を送ってから返事を受け取るまでの間だけ、SIGHUP(SSH の切断)と SIGTERM を `pthread_sigmask` で止める。その間に届いたら、本体は返事を受け取ってから、次の要求を送らずに接続を閉じ、終了コード 2 で終わる。SIGINT(Ctrl-C)は止めないので、Ctrl-C では止まるが、返事の前に止めると常駐を落としうる。パスワードの入力の間は返事を待つ要求が無いので、SIGHUP と SIGTERM も止めない。
 - 呼び出しをループで繰り返さない。
 
 呼ぶ側も、`keyring-unlock --check` を短い間隔で繰り返し呼ばないこと、外側を `timeout` で包まないことを守る。
@@ -59,6 +60,8 @@ cargo test
 
 `tests/fake_service.rs` は、一時ディレクトリの専用の設定で `dbus-daemon` を起動し、偽の Secret Service を立てる。設定にサービスの自動起動を書かないので、本物の鍵束の常駐は起動されない。接続はそのバスのアドレスにだけ張り、本体のバイナリを起動するときも `DBUS_SESSION_BUS_ADDRESS` と `XDG_RUNTIME_DIR` をテストのバスに向ける。生きているセッションバスと鍵束には触らない。パスワードは意味の無いダミーである。
 
+案内の前にエコーが止まることと、入力中の Ctrl-C でエコーが戻ることは、テストが自分で開いた擬似端末を本体の制御端末にして確かめる。テストを流している端末には触らない。
+
 偽の相手は `UnlockWithMasterPassword` の引数を、型を決めて(`o` と `(oayays)`)読む。引数の形が違えば、テストが落ちる。
 
 `nix build .#keyring-unlock` と `mise run nix:check` は、同じテストを Nix のサンドボックスの中で走らせる(`checks.keyring-unlock`)。
@@ -69,6 +72,7 @@ cargo test
 
 1. `keyring-unlock --check; echo $status` を 1 回流す。解除済みなら「解除済み」と `0` が出る。
 2. 鍵束がロックされたとき(常駐が落ちて起動し直した後など)に、`keyring-unlock --check; echo $status` を 1 回流す。「ロックされている」と `1` が出る。
-3. `keyring-unlock` を流し、パスワードを打つ。画面に文字が出ないこと、「Locked(解除の前): true」と「Locked(解除の後): false」と「解除した」が出ること、終了コードが `0` であることを見る。
-4. `gh auth status` が固まらずに返ることを見る。
-5. `history search keyring` に、パスワードが残っていないことを見る。
+3. 鍵束がロックされているときに、`keyring-unlock` を流し、パスワードを途中まで打って Ctrl-C を押す。続けて `echo $status` で `130` が出ることと、その後に打った文字が画面に出ることを見る。
+4. `keyring-unlock` を流し、パスワードを打つ。画面に文字が出ないこと、「Locked(解除の前): true」と「Locked(解除の後): false」と「解除した」が出ること、終了コードが `0` であることを見る。
+5. `gh auth status` が固まらずに返ることを見る。
+6. `history search keyring` に、パスワードが残っていないことを見る。

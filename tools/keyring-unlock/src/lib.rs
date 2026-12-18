@@ -52,6 +52,9 @@ pub const EXIT_UNLOCKED: u8 = 0;
 pub const EXIT_LOCKED: u8 = 1;
 pub const EXIT_ERROR: u8 = 2;
 pub const EXIT_NO_INTERNAL: u8 = 3;
+/// パスワードの入力中に Ctrl-C で止めた(シェルの慣習の 128 + SIGINT)
+/// Ctrl-C at the password prompt (the shell convention, 128 + SIGINT)
+pub const EXIT_INTERRUPTED: u8 = 130;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -232,15 +235,81 @@ impl Caller<'_> {
   }
 }
 
-/// Introspect の XML に、内部の口の interface と method が両方在るかを見る。
-/// Whether the Introspect XML declares both the internal interface and its unlock method.
+/// Introspect の XML で、内部の口の interface の要素の中に、解除の method の要素が在るかを見る。
+/// 属性の引用符(`"` と `'`)、空白と改行、コメントの違いには左右されない。
+/// Whether the Introspect XML declares the unlock method inside the internal interface element.
+/// Quote style (`"` or `'`), whitespace, newlines and comments make no difference.
 pub fn introspection_has_unlock(xml: &str) -> bool {
-  let Some(start) = xml.find(&format!("<interface name=\"{INTERNAL_INTERFACE}\"")) else {
-    return false;
-  };
-  let block = &xml[start..];
-  let block = &block[..block.find("</interface>").unwrap_or(block.len())];
-  block.contains(&format!("<method name=\"{UNLOCK_METHOD}\""))
+  let mut rest = xml;
+  let mut inside = false;
+  while let Some(open) = rest.find('<') {
+    rest = &rest[open + 1..];
+    if let Some(comment) = rest.strip_prefix("!--") {
+      let Some(end) = comment.find("-->") else {
+        return false;
+      };
+      rest = &comment[end + 3..];
+      continue;
+    }
+    let Some(end) = tag_end(rest) else {
+      return false;
+    };
+    let tag = &rest[..end];
+    rest = &rest[end + 1..];
+
+    if let Some(closed) = tag.strip_prefix('/') {
+      if closed.trim_end() == "interface" {
+        inside = false;
+      }
+      continue;
+    }
+    let (tag, self_closing) = match tag.strip_suffix('/') {
+      Some(t) => (t, true),
+      None => (tag, false),
+    };
+    let (element, attributes) = tag
+      .split_once(|c: char| c.is_ascii_whitespace())
+      .unwrap_or((tag, ""));
+    match element {
+      "interface" => {
+        inside = !self_closing && attribute(attributes, "name") == Some(INTERNAL_INTERFACE)
+      }
+      "method" if inside && attribute(attributes, "name") == Some(UNLOCK_METHOD) => return true,
+      _ => {}
+    }
+  }
+  false
+}
+
+/// タグを閉じる `>` の位置。引用符の中の `>` は数えない / Position of the `>` ending a tag, skipping quoted ones
+fn tag_end(tag: &str) -> Option<usize> {
+  let mut quote = None;
+  tag.char_indices().find_map(|(i, c)| {
+    match quote {
+      Some(q) if c == q => quote = None,
+      Some(_) => {}
+      None if c == '"' || c == '\'' => quote = Some(c),
+      None if c == '>' => return Some(i),
+      None => {}
+    }
+    None
+  })
+}
+
+/// 属性の並び(`key="value" key='value'`)から、1 つの属性の値を取り出す
+/// Picks one attribute's value out of a `key="value" key='value'` list
+fn attribute<'a>(attributes: &'a str, wanted: &str) -> Option<&'a str> {
+  let mut rest = attributes;
+  loop {
+    let (key, after) = rest.split_once('=')?;
+    let after = after.trim_start();
+    let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (value, next) = after[1..].split_once(quote)?;
+    if key.trim() == wanted {
+      return Some(value);
+    }
+    rest = next;
+  }
 }
 
 /// 要求を送ってから返事を受け取るまで、SIGHUP と SIGTERM を止めておく(`pthread_sigmask`)。
@@ -342,16 +411,30 @@ fn flow(
   // disconnects with a request in flight.
   let mut password = match read_password() {
     Ok(p) => p,
+    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+      let _ = writeln!(
+        caller.err,
+        "keyring-unlock: パスワードの入力を Ctrl-C で止めた(解除の呼び出しは送っていない)"
+      );
+      return EXIT_INTERRUPTED;
+    }
     Err(e) => {
       let _ = writeln!(caller.err, "keyring-unlock: パスワードを読めなかった: {e}");
       return EXIT_ERROR;
     }
   };
-  let unlocked = caller
-    .open_session()
-    .and_then(|session| caller.unlock(&session, &password));
+  let session = match caller.open_session() {
+    Ok(s) => s,
+    Err(f) => {
+      wipe(&mut password);
+      return fail(caller, "OpenSession に失敗した", &f);
+    }
+  };
+  let unlocked = caller.unlock(&session, &password);
   wipe(&mut password);
 
+  // 「内部の口が無い」と読むのは、解除の呼び出しの返事だけ
+  // Only the unlock call's own reply can mean "the internal method is missing"
   if let Err(f) = &unlocked {
     if f.is_unknown_method() {
       return no_internal(caller);
@@ -362,9 +445,9 @@ fn flow(
     Err(f) => return fail(caller, "解除の後の Locked を読めなかった", &f),
   };
   let _ = writeln!(out, "Locked(解除の後): {after}");
-  // 成否は解除の後の Locked だけで決める。呼び出しがエラーを返しても、解除されていれば成功とし、
+  // 成否は解除の後の Locked だけで決める。解除の呼び出しがエラーを返しても、解除されていれば成功とし、
   // エラーは警告として出す(例: 利用者が同じ時に画面の窓で解除した)
-  // Success is decided by the Locked read after the attempt alone. If the calls failed but the
+  // Success is decided by the Locked read after the attempt alone. If the unlock call failed but the
   // collection is unlocked (say, the user unlocked it in the GUI meanwhile), warn and succeed.
   match (unlocked, after) {
     (result, false) => {
@@ -440,5 +523,45 @@ mod tests {
     );
     assert!(!introspection_has_unlock(&other));
     assert!(!introspection_has_unlock("<node/>"));
+  }
+
+  #[test]
+  fn introspection_accepts_equivalent_xml_formatting() {
+    let single_quoted = format!(
+      "<node><interface name='{INTERNAL_INTERFACE}'><method name='{UNLOCK_METHOD}'/></interface></node>"
+    );
+    let newline_before_name = format!(
+      "<node>\n<interface\n  name=\"{INTERNAL_INTERFACE}\"\n>\n\
+       <method\n\tname = \"{UNLOCK_METHOD}\" >\n</method>\n</interface>\n</node>"
+    );
+    let other_attribute_first = format!(
+      "<node><interface version='a>b' name=\"{INTERNAL_INTERFACE}\">\
+       <method since=\"1\" name='{UNLOCK_METHOD}'/></interface></node>"
+    );
+    for xml in [single_quoted, newline_before_name, other_attribute_first] {
+      assert!(introspection_has_unlock(&xml), "{xml}");
+    }
+  }
+
+  #[test]
+  fn introspection_ignores_the_method_outside_the_internal_interface() {
+    let method = format!("<method name='{UNLOCK_METHOD}'/>");
+    let after_the_interface = format!(
+      "<node><interface name='{INTERNAL_INTERFACE}'></interface >\
+       <interface name='org.example.Other'>{method}</interface></node>"
+    );
+    let after_a_self_closing_interface = format!(
+      "<node><interface name='{INTERNAL_INTERFACE}'/>\
+       <interface name='org.example.Other'>{method}</interface></node>"
+    );
+    let in_a_comment =
+      format!("<node><interface name='{INTERNAL_INTERFACE}'><!-- {method} --></interface></node>");
+    for xml in [
+      after_the_interface,
+      after_a_self_closing_interface,
+      in_a_comment,
+    ] {
+      assert!(!introspection_has_unlock(&xml), "{xml}");
+    }
   }
 }

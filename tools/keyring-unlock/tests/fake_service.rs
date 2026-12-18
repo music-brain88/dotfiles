@@ -8,14 +8,18 @@
 //! directory and every connection goes to that address only. The binary is started with
 //! DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR pointed at the test bus. The password is a dummy.
 
-use std::ffi::CString;
-use std::io::{BufRead, BufReader};
+use std::ffi::{CString, OsString};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::arg::{RefArg, Variant};
 use dbus::channel::Channel;
@@ -23,8 +27,9 @@ use dbus::message::MessageType;
 use dbus::strings::{ErrorName, Path};
 use dbus::Message;
 use keyring_unlock::{
-  run, Mode, COLLECTION_INTERFACE, EXIT_ERROR, EXIT_LOCKED, EXIT_NO_INTERNAL, EXIT_UNLOCKED,
-  INTERNAL_INTERFACE, LOGIN_PATH, SERVICE, SERVICE_INTERFACE, SERVICE_PATH, UNLOCK_METHOD,
+  run, Mode, COLLECTION_INTERFACE, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_LOCKED, EXIT_NO_INTERNAL,
+  EXIT_UNLOCKED, INTERNAL_INTERFACE, LOGIN_PATH, SERVICE, SERVICE_INTERFACE, SERVICE_PATH,
+  UNLOCK_METHOD,
 };
 
 const DUMMY_PASSWORD: &[u8] = b"dummy-password-for-tests";
@@ -32,7 +37,28 @@ const WRONG_PASSWORD: &[u8] = b"not-the-dummy";
 const SESSION_PATH: &str = "/org/freedesktop/secrets/session/fake1";
 const NO_WARN: Duration = Duration::from_secs(600);
 
-static BUS_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// 起きるはずのことを待つ上限。過ぎたら、テストは理由を書いて落ちる
+/// Upper bound on waiting for something that must happen; past it the test fails with a reason
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// 一時ディレクトリの下に、新しいディレクトリを作る。`mkdtemp` は予測できない名前を 0700 で作り、
+/// 既に在るものを使わない(/tmp を共有するほかのユーザーに先回りされない)。
+/// Creates a fresh directory under the temp dir. `mkdtemp` picks an unpredictable name, uses mode 0700
+/// and never accepts an existing path, so another user of a shared /tmp cannot get there first.
+fn make_private_dir() -> PathBuf {
+  let template = std::env::temp_dir().join("keyring-unlock-test-XXXXXX");
+  let mut template = CString::new(template.into_os_string().into_vec())
+    .unwrap()
+    .into_bytes_with_nul();
+  let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+  assert!(
+    !made.is_null(),
+    "一時ディレクトリを作れない: {}",
+    io::Error::last_os_error()
+  );
+  template.pop(); // 終端の NUL / the trailing NUL
+  PathBuf::from(OsString::from_vec(template))
+}
 
 /// テストだけの dbus-daemon。起動した子プロセスの handle だけで止める。
 /// A test-only dbus-daemon, stopped through the handle of the child we started and nothing else.
@@ -45,12 +71,7 @@ struct TestBus {
 
 impl TestBus {
   fn start() -> TestBus {
-    let dir = std::env::temp_dir().join(format!(
-      "keyring-unlock-test-{}-{}",
-      std::process::id(),
-      BUS_COUNTER.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = make_private_dir();
     let config = dir.join("bus.conf");
     // サービスの自動起動のディレクトリを書かないので、本物の gnome-keyring-daemon は起動されない
     // No service directories, so nothing (the real gnome-keyring-daemon included) is ever activated
@@ -97,14 +118,22 @@ impl TestBus {
 
   /// 本体のバイナリを、テストのバスに向けて起動する / Runs the binary against the test bus
   fn run_binary(&self, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_keyring-unlock-dbus"))
+    self.binary(args).output().unwrap()
+  }
+
+  /// 本体のバイナリの起動の準備。接続の先は、必ずテストのバスにする
+  /// Prepares the binary's command; it can only ever connect to the test bus
+  fn binary(&self, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_keyring-unlock-dbus"));
+    command
       .args(args)
       .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
       .env("XDG_RUNTIME_DIR", &self.dir)
       .env_remove("DBUS_STARTER_ADDRESS")
       .stdin(Stdio::null())
-      .output()
-      .unwrap()
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped());
+    command
   }
 }
 
@@ -127,6 +156,11 @@ struct FakeConfig {
   delay: Duration,
   /// 正しいパスワードで解除した後も、エラーを返す / Unlock on the right password, yet reply with an error
   error_on_unlock: bool,
+  /// OpenSession に、この名前のエラーを返す / Answer OpenSession with an error of this name
+  open_session_error: Option<&'static str>,
+  /// 呼び出しを記録した直後(返事を遅らせる前)に、メソッドの名前を送る先
+  /// Told each method name right after the call is recorded, before its reply is delayed
+  arrived: Option<mpsc::Sender<String>>,
 }
 
 impl FakeConfig {
@@ -137,6 +171,8 @@ impl FakeConfig {
       serve_internal: true,
       delay: Duration::ZERO,
       error_on_unlock: false,
+      open_session_error: None,
+      arrived: None,
     }
   }
   fn unlocked() -> FakeConfig {
@@ -203,7 +239,15 @@ impl FakeKeyring {
         }
         let sender = msg.sender().map(|s| s.to_string()).unwrap_or_default();
         let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
-        record_in.lock().unwrap().calls.push((sender, member));
+        record_in
+          .lock()
+          .unwrap()
+          .calls
+          .push((sender, member.clone()));
+        if let Some(arrived) = &config.arrived {
+          // テストが先に落ちて受け手が消えていても、偽の相手は続ける / Carry on even if the test is gone
+          let _ = arrived.send(member);
+        }
         if !config.delay.is_zero() {
           thread::sleep(config.delay);
           // 返事の前に切断されていないかを、バスの NameHasOwner で確かめる
@@ -287,6 +331,11 @@ fn respond(
         "<node><interface name=\"{SERVICE_INTERFACE}\"/>{internal}</node>"
       ))
     }
+    (SERVICE_INTERFACE, "OpenSession") if config.open_session_error.is_some() => error_reply(
+      msg,
+      config.open_session_error.unwrap_or_default(),
+      "no session for you",
+    ),
     (SERVICE_INTERFACE, "OpenSession") => match msg.read2::<&str, Variant<Box<dyn RefArg>>>() {
       Ok(("plain", input)) if input.0.as_str() == Some("") => msg
         .method_return()
@@ -573,22 +622,20 @@ fn sighup_while_waiting_keeps_the_process_until_the_reply() {
   // SSH の切断(SIGHUP)が返事を待つ間に届いても、本体は返事を受け取ってから止まる
   // A hang-up while waiting does not kill the process before the reply arrives
   let bus = TestBus::start();
+  let (arrived_tx, arrived) = mpsc::channel();
   let config = FakeConfig {
     delay: Duration::from_millis(1500),
+    arrived: Some(arrived_tx),
     ..FakeConfig::locked()
   };
   let fake = FakeKeyring::start(&bus, config);
-  let child = Command::new(env!("CARGO_BIN_EXE_keyring-unlock-dbus"))
-    .arg("--check")
-    .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
-    .env("XDG_RUNTIME_DIR", &bus.dir)
-    .env_remove("DBUS_STARTER_ADDRESS")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-  thread::sleep(Duration::from_millis(500));
+  let child = bus.binary(&["--check"]).spawn().unwrap();
+  // Get が偽の相手に届いたなら、本体は要求を送り終えて返事を待っている(シグナルはその前から止めてある)
+  // Once Get has arrived, the binary is waiting for the reply, with the signals held since before sending
+  let first = arrived
+    .recv_timeout(PATIENCE)
+    .expect("本体の Get が偽の相手に届かないので、SIGHUP を送る時を決められない");
+  assert_eq!(first, "Get");
   // 送り先は、このテストが起動した子の PID だけ / Signals only the child this test started
   unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
   let output = child.wait_with_output().unwrap();
@@ -597,4 +644,220 @@ fn sighup_while_waiting_keeps_the_process_until_the_reply() {
   assert_eq!(members(&record), ["Get"]);
   assert_eq!(output.status.code(), Some(EXIT_ERROR.into()), "{output:?}");
   assert!(String::from_utf8_lossy(&output.stderr).contains("SIGHUP"));
+}
+
+#[test]
+fn open_session_failure_stops_before_the_unlock_call() {
+  // UnknownMethod でも「内部の口が無い」とは報告しない / Even UnknownMethod is not "the internal method is missing"
+  for name in [
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.Failed",
+  ] {
+    let config = FakeConfig {
+      open_session_error: Some(name),
+      ..FakeConfig::locked()
+    };
+    let o = run_flow(config, Mode::Unlock, DUMMY_PASSWORD, NO_WARN);
+    assert_eq!(o.code, EXIT_ERROR, "err: {}", o.err);
+    // UnlockWithMasterPassword も、解除の後の Get も届かない / Neither the unlock call nor the second Get arrives
+    assert_eq!(members(&o.record), ["Get", "Introspect", "OpenSession"]);
+    assert!(
+      o.err.contains("OpenSession に失敗した") && o.err.contains(name),
+      "{}",
+      o.err
+    );
+    assert!(!o.err.contains("内部の口"), "{}", o.err);
+  }
+}
+
+/// 擬似端末。本体はこれを制御端末として開くので、テストを流している端末には触らない。
+/// A pseudo-terminal the binary gets as its controlling terminal, leaving the real one alone.
+struct Pty {
+  master: File,
+  slave: File,
+}
+
+impl Pty {
+  fn open() -> Pty {
+    let (mut master, mut slave) = (-1, -1);
+    let opened = unsafe {
+      libc::openpty(
+        &mut master,
+        &mut slave,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null(),
+      )
+    };
+    assert_eq!(
+      opened,
+      0,
+      "擬似端末を開けない: {}",
+      io::Error::last_os_error()
+    );
+    for fd in [master, slave] {
+      unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    unsafe {
+      Pty {
+        master: File::from_raw_fd(master),
+        slave: File::from_raw_fd(slave),
+      }
+    }
+  }
+
+  /// この擬似端末を制御端末にして起動する / Starts the command with this as its controlling terminal
+  fn spawn(&self, mut command: Command) -> Child {
+    command.stdin(self.slave.try_clone().unwrap());
+    unsafe {
+      command.pre_exec(|| {
+        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+          return Err(io::Error::last_os_error());
+        }
+        Ok(())
+      });
+    }
+    command.spawn().unwrap()
+  }
+
+  fn echo_is_on(&self) -> bool {
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut term) };
+    assert_eq!(got, 0, "{}", io::Error::last_os_error());
+    term.c_lflag & libc::ECHO != 0
+  }
+
+  /// 画面への出力を止める・再開する。止めている間、本体が端末に書く処理は返らない
+  /// Stops or resumes output; while stopped, the binary's writes to the terminal block
+  fn set_output(&self, action: libc::c_int) {
+    let done = unsafe { libc::tcflow(self.slave.as_raw_fd(), action) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+  }
+
+  /// 画面に出た文字を、`wanted` が出るまで読む / Reads what was displayed until `wanted` shows up
+  fn read_until(&mut self, wanted: &str) -> String {
+    let deadline = Instant::now() + PATIENCE;
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(wanted) {
+      assert!(
+        Instant::now() < deadline,
+        "端末に {wanted:?} が出ない: {:?}",
+        String::from_utf8_lossy(&seen)
+      );
+      seen.extend(self.read_available(100));
+    }
+    String::from_utf8(seen).unwrap()
+  }
+
+  fn read_available(&mut self, wait_ms: libc::c_int) -> Vec<u8> {
+    let mut poll = libc::pollfd {
+      fd: self.master.as_raw_fd(),
+      events: libc::POLLIN,
+      revents: 0,
+    };
+    if unsafe { libc::poll(&mut poll, 1, wait_ms) } <= 0 {
+      return Vec::new();
+    }
+    let mut buf = [0u8; 1024];
+    let n = self.master.read(&mut buf).unwrap();
+    buf[..n].to_vec()
+  }
+}
+
+/// 子が眠る(入力を待つ)まで待つ。案内を書いてから read に入るまでの間に Ctrl-C を送らないためである。
+/// Waits until the child sleeps on input, so Ctrl-C is not sent between the prompt and the read.
+fn wait_until_sleeping(child: &Child) {
+  let deadline = Instant::now() + PATIENCE;
+  loop {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    // 「PID (名前) 状態 …」の状態の文字 / The state letter in "pid (name) state ..."
+    let state = stat.rsplit_once(')').unwrap().1.trim_start().chars().next();
+    if state == Some('S') {
+      return;
+    }
+    assert!(
+      Instant::now() < deadline,
+      "本体が入力を待つ状態にならない: {stat}"
+    );
+    thread::sleep(Duration::from_millis(2));
+  }
+}
+
+/// 子が終わるのを待つ。終わらなければ、その子だけを止めて、テストを落とす(CI を固まらせない)。
+/// Waits for the child to exit; if it does not, kills that child only and fails instead of hanging CI.
+fn wait_for_exit(mut child: Child) -> Output {
+  let deadline = Instant::now() + PATIENCE;
+  while child.try_wait().unwrap().is_none() {
+    if Instant::now() >= deadline {
+      let _ = child.kill();
+      panic!("本体が終わらないので止めた: {:?}", child.wait_with_output());
+    }
+    thread::sleep(Duration::from_millis(5));
+  }
+  child.wait_with_output().unwrap()
+}
+
+const PROMPT: &str = "パスワード: ";
+
+#[test]
+fn echo_is_already_off_when_the_prompt_appears() {
+  let bus = TestBus::start();
+  let fake = FakeKeyring::start(&bus, FakeConfig::locked());
+  let mut pty = Pty::open();
+  assert!(pty.echo_is_on());
+  // 出力を止めておくと、本体は案内を書くところで止まる。案内が先の作りなら、エコーは止まらないままになる
+  // With output stopped, the binary blocks writing the prompt. If the prompt came first, echo would stay on
+  pty.set_output(libc::TCOOFF);
+  let mut child = pty.spawn(bus.binary(&[]));
+  let deadline = Instant::now() + PATIENCE;
+  while pty.echo_is_on() {
+    if Instant::now() >= deadline {
+      let _ = child.kill();
+      panic!("案内を出す前に、エコーが止まらない");
+    }
+    thread::sleep(Duration::from_millis(5));
+  }
+  assert!(
+    pty.read_available(0).is_empty(),
+    "エコーを止める前に、案内が出た"
+  );
+  pty.set_output(libc::TCOON);
+  let mut screen = pty.read_until(PROMPT);
+  // 案内を見てすぐ打っても、打った文字は捨てられず、画面にも出ない
+  // Input typed the moment the prompt appears is neither dropped nor displayed
+  pty.master.write_all(DUMMY_PASSWORD).unwrap();
+  pty.master.write_all(b"\n").unwrap();
+  let output = wait_for_exit(child);
+  let record = fake.finish();
+  screen.push_str(&String::from_utf8_lossy(&pty.read_available(0)));
+  assert_eq!(
+    output.status.code(),
+    Some(EXIT_UNLOCKED.into()),
+    "{output:?}"
+  );
+  assert!(record.mismatches.is_empty(), "{:?}", record.mismatches);
+  assert!(!screen.contains(std::str::from_utf8(DUMMY_PASSWORD).unwrap()));
+  assert!(pty.echo_is_on(), "終わった後に、エコーが戻っていない");
+}
+
+#[test]
+fn ctrl_c_at_the_prompt_restores_echo_and_sends_nothing_more() {
+  let bus = TestBus::start();
+  let fake = FakeKeyring::start(&bus, FakeConfig::locked());
+  let mut pty = Pty::open();
+  let child = pty.spawn(bus.binary(&[]));
+  pty.read_until(PROMPT);
+  wait_until_sleeping(&child);
+  // 途中まで打ってから Ctrl-C(0x03)。端末が SIGINT に変える / Type a part, then Ctrl-C, which the tty turns into SIGINT
+  pty.master.write_all(b"dummy-part\x03").unwrap();
+  let output = wait_for_exit(child);
+  let record = fake.finish();
+  assert_eq!(
+    output.status.code(),
+    Some(EXIT_INTERRUPTED.into()),
+    "{output:?}"
+  );
+  assert!(pty.echo_is_on(), "Ctrl-C の後に、エコーが戻っていない");
+  assert_eq!(members(&record), ["Get", "Introspect"]);
+  assert!(String::from_utf8_lossy(&output.stderr).contains("Ctrl-C"));
 }
