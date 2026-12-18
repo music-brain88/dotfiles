@@ -292,15 +292,32 @@ impl<'a> Fields<'a> {
   }
 
   /// 大文字小文字を区別せずに `word` の字を含む行を、すべて返す。行の形 (キーかどうか) は問わない。
-  /// Every line that contains `word`, ignoring ASCII case, whatever shape the line has.
-  pub fn lines_mentioning(&self, word: &str) -> Vec<&'a str> {
+  /// 行ごとに、値が次の行へ続いているか (`is_continued`) を添える。
+  /// Every line that contains `word`, ignoring ASCII case, whatever shape the line has, each with whether
+  /// its value runs on into the following lines (`is_continued`).
+  pub fn lines_mentioning(&self, word: &str) -> Vec<(&'a str, bool)> {
     let word = word.to_ascii_lowercase();
     self
       .lines
       .iter()
-      .copied()
-      .filter(|line| line.to_ascii_lowercase().contains(&word))
+      .enumerate()
+      .filter(|(_, line)| line.to_ascii_lowercase().contains(&word))
+      .map(|(i, line)| (*line, self.is_continued(i)))
       .collect()
+  }
+
+  /// `at` の行の値が、次の行へ続いているか。空の行とコメントだけの行を飛ばし、その次の行が字下げされていれば、
+  /// 続いているとみなす。YAML では、`key: true` の次の字下げした `false` は、値 `true false` の続きである。
+  /// 行を YAML として読み解かずに、字下げだけで決める (続きでない字下げの行も、続きの側に倒す)。
+  /// Whether the value of line `at` runs on into the following lines: blank lines and comment-only lines are
+  /// skipped, and an indented line after them counts as a continuation. In YAML, an indented `false` after
+  /// `key: true` continues the value into `true false`. Only the indentation decides, without interpreting
+  /// the line, so an indented line that is not a continuation is still taken as one.
+  fn is_continued(&self, at: usize) -> bool {
+    self.lines[at + 1..]
+      .iter()
+      .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+      .is_some_and(|line| line.starts_with([' ', '\t']))
   }
 
   /// 最上位 (字下げの無い行) の `key` の値。最初の 1 つを返す。空の値は None にする。

@@ -171,16 +171,18 @@ impl Notes {
 /// その行がちょうど `remote_read: true` の形 (前後の空白と、キーと値の引用符の違いは許す) でなければ、読ませない。
 /// 行の形を読み解かずに字だけで決めるのは、フロー形式 (`{remote_read: false}`)・明示のキー (`? remote_read`)・
 /// 大文字のキー (`Remote_Read: false`) のような、読み解き方の違いで印を読み落とさないためである。
+/// `remote_read: true` の行でも、値が次の字下げした行へ続いていれば (`true` の次の行に `false` など)、読ませない。
 /// エスケープしたキー (`"remote\u005fread"`) は、この規則では拾えない (README に書いてある)。
 /// Whether the note is withheld: some frontmatter line contains `remote_read` (ignoring ASCII case) and is not
 /// exactly `remote_read: true` (surrounding spaces and quotes aside). Deciding on the characters alone, without
 /// interpreting the line, keeps flow mappings, explicit keys and capitalised keys from slipping through.
-/// An escaped key (`"remote\u005fread"`) is not caught by this rule (the README says so).
+/// A `remote_read: true` line whose value runs on into an indented following line (a `false` under the `true`)
+/// withholds too. An escaped key (`"remote\u005fread"`) is not caught by this rule (the README says so).
 pub fn is_withheld(text: &str) -> bool {
   Fields::parse(text)
     .lines_mentioning(REMOTE_READ)
     .iter()
-    .any(|line| !is_exactly(line, REMOTE_READ, "true"))
+    .any(|&(line, continued)| continued || !is_exactly(line, REMOTE_READ, "true"))
 }
 
 /// フォルダを列挙して見つけた、ノートの候補 1 つ。中身はまだ確かめていない。
@@ -521,6 +523,15 @@ mod tests {
       "---\nRemote_Read: false\n---\n",
       "---\nREMOTE_READ: true\n---\n",
       "---\ntags: [a, remote_read]\n---\n",
+      // 値が次の字下げした行へ続くと、YAML の値は `true false` になるので読ませない。間の空の行とコメントは飛ばす
+      // A value running on into an indented line is `true false` in YAML, so it withholds; blank lines and
+      // comments in between are skipped
+      "---\nremote_read: true\n  false\n---\n",
+      "---\nremote_read: true\n\tfalse\n---\n",
+      "---\nremote_read: true\n\n  false\n---\n",
+      "---\nremote_read: true\n  # まだ\n  false\n---\n",
+      "---\r\nremote_read: true\r\n  false\r\n---\r\n",
+      "---\nremote_read: \"true\"\n  x\n---\n",
       // CR だけの改行と CRLF も、行の区切りとして読む / A lone CR and CRLF end lines too
       "---\rremote_read: false\r---\r本文\r",
       "---\r\nremote_read: false\r\n---\r\n",
@@ -529,6 +540,13 @@ mod tests {
     }
     assert!(!is_withheld("---\r\nremote_read: true\r\n---\r\n"));
     assert!(!is_withheld("---\r remote_read : 'true' \r---\r"));
+    // 次の行が字下げされていなければ、続きではない。コメントだけの行と空の行も、続きではない
+    // An unindented next line is no continuation, and neither are comment-only and blank lines
+    assert!(!is_withheld("---\nremote_read: true\ntags:\n  - a\n---\n"));
+    assert!(!is_withheld(
+      "---\nremote_read: true\n  # 後で見直す\n\ndate: 2026-12-18\n---\n"
+    ));
+    assert!(!is_withheld("---\nremote_read: true\n"));
     // エスケープしたキーは拾えない (README に書いてある) / An escaped key is not caught (documented in the README)
     assert!(!is_withheld("---\n\"remote\\u005fread\": false\n---\n"));
   }
