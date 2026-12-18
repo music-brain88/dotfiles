@@ -21,7 +21,22 @@ const USAGE: &str = "使い方: keyring-unlock [--check]\n\
   終了コード: 0 解除されている / 1 ロックされている・解除できなかった / 2 失敗 / 3 内部の口が無い / 130 入力中に Ctrl-C で止めた / 131 入力中に Ctrl-\\ で止めた\n\
   注意: --check を短い間隔で繰り返し呼ばない。外側を timeout で包まない(鍵束の常駐の既知の不具合)";
 
+/// このプロセスを core dump の対象から外す。どう落ちても、メモリの中のパスワードがファイルに残らない。
+/// Excludes this process from core dumps, so however it dies, no password in memory reaches a file.
+fn refuse_core_dumps() -> io::Result<()> {
+  let off: libc::c_ulong = 0;
+  if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, off, off, off) } != 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(())
+}
+
 fn main() -> ExitCode {
+  // 守りが無いまま、パスワードを読まない / Never go on to read a password without this protection
+  if let Err(e) = refuse_core_dumps() {
+    eprintln!("keyring-unlock: core dump の対象から外せないので、止まる: {e}");
+    return ExitCode::from(EXIT_ERROR);
+  }
   let args: Vec<String> = std::env::args().skip(1).collect();
   let mode = match args
     .iter()
@@ -64,4 +79,15 @@ fn main() -> ExitCode {
   );
   drop(channel);
   ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn core_dumps_are_refused() {
+    refuse_core_dumps().unwrap();
+    assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+  }
 }

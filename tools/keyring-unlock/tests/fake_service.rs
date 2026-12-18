@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1005,4 +1005,37 @@ fn ctrl_z_at_the_prompt_does_not_suspend_and_the_line_is_still_read() {
   );
   assert!(record.mismatches.is_empty(), "{:?}", record.mismatches);
   assert!(pty.echo_is_on(), "終わった後に、エコーが戻っていない");
+}
+
+#[test]
+fn dying_with_the_password_in_memory_leaves_no_core_dump() {
+  // 解除の返事を待つ間(パスワードがメモリに在る)に Ctrl-\ で落とす。core dump を取らない環境では、
+  // 守りが無くても通るので、prctl そのものは src/main.rs の単体のテストでも確かめる
+  // Ctrl-\ while waiting for the unlock reply, with the password in memory. Where core dumps are off
+  // anyway this passes regardless, so a unit test in src/main.rs checks the prctl itself too
+  let bus = TestBus::start();
+  let (arrived_tx, arrived) = mpsc::channel();
+  let config = FakeConfig {
+    delay: Duration::from_millis(300),
+    arrived: Some(arrived_tx),
+    ..FakeConfig::locked()
+  };
+  let fake = FakeKeyring::start(&bus, config);
+  let mut pty = Pty::open();
+  let child = pty.spawn(bus.binary(&[]));
+  pty.read_until(PROMPT);
+  pty
+    .master
+    .write_all(&[DUMMY_PASSWORD, b"\n"].concat())
+    .unwrap();
+  while arrived
+    .recv_timeout(PATIENCE)
+    .expect("解除の呼び出しが偽の相手に届かない")
+    != UNLOCK_METHOD
+  {}
+  pty.master.write_all(b"\x1c").unwrap();
+  let status = wait_for_exit(child).status;
+  fake.finish();
+  assert_eq!(status.signal(), Some(libc::SIGQUIT), "{status:?}");
+  assert!(!status.core_dumped(), "core dump が作られた");
 }
