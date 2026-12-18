@@ -319,11 +319,15 @@ impl<'a> Fields<'a> {
   }
 
   /// 最上位の `key` が、空でない値を持つか。行の値が空 (`key:`) でも、続く行に並び (`  - [[ノート]]` や
-  /// `- [[ノート]]`) があれば、値を持つとみなす。`[]`・`""`・`~`・`null` は空とみなす。
+  /// `- [[ノート]]`) があれば、値を持つとみなす。`[]`・`""`・`~`・`null` は空とみなす。YAML のコメント
+  /// (`# …`) は値に数えず、続く行を見る間に字下げの無いコメントの行が在っても、その先の並びまで見る。
   /// Whether the top-level `key` holds a non-empty value. An empty line value (`key:`) still counts when the
   /// following lines carry a list (`  - [[note]]` or `- [[note]]`). `[]`, `""`, `~` and `null` count as empty.
+  /// YAML comments (`# ...`) never count as a value, and an unindented comment line among the following lines
+  /// does not stop the look at the list after it.
   pub fn has_value(&self, key: &str) -> bool {
-    let is_empty = |value: &str| matches!(unquote(value), "" | "[]" | "~" | "null");
+    let is_empty =
+      |value: &str| matches!(unquote(without_comment(value)), "" | "[]" | "~" | "null");
     let Some(i) = self.top_line(key) else {
       return false;
     };
@@ -333,8 +337,27 @@ impl<'a> Fields<'a> {
     }
     self.lines[i + 1..]
       .iter()
-      .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t', '-']))
+      .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']))
       .any(|line| !is_empty(line.trim().trim_start_matches('-')))
+  }
+}
+
+/// 値から、YAML のコメントを外す。コメントは、値の頭か空白の後ろの `#` から行の終わりまでである。引用符で始まる
+/// 値は、閉じの引用符までの `#` をコメントとして扱わない (`"[[ノート#見出し]]"` は値のまま)。
+/// The value without its YAML comment: from a `#` at the start or after a space to the end of the line. In a value
+/// that starts with a quote, a `#` before the closing quote is not a comment (`"[[note#heading]]"` stays a value).
+fn without_comment(value: &str) -> &str {
+  let text = value.trim_start();
+  let from = match text.chars().next() {
+    Some(q @ ('"' | '\'')) => text[1..].find(q).map_or(text.len(), |end| end + 2),
+    _ => 0,
+  };
+  let bytes = text.as_bytes();
+  let comment = (from..bytes.len())
+    .find(|&i| bytes[i] == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')));
+  match comment {
+    Some(i) => &text[..i],
+    None => text,
   }
 }
 
@@ -443,6 +466,37 @@ mod tests {
     ] {
       assert!(!Fields::parse(empty).has_value("distilled_to"), "{empty}");
     }
+  }
+
+  #[test]
+  fn comments_are_not_values_and_do_not_stop_the_look_at_a_list() {
+    // コメントだけなら、未蒸留のまま / Only comments: still not distilled
+    for empty in [
+      "---\ndistilled_to: # pending\n---\n",
+      "---\ndistilled_to: # \"[[PermanentNote-Example]]\"\n---\n",
+      "---\ndistilled_to:\n  # pending\ntype: x\n---\n",
+      "---\ndistilled_to:\n# pending\n  -  # later\n---\n",
+      "---\ndistilled_to: \"\" # pending\n---\n",
+      "---\ndistilled_to: [] # pending\n---\n",
+    ] {
+      assert!(!Fields::parse(empty).has_value("distilled_to"), "{empty:?}");
+    }
+    // コメントの先の並びと、引用符の中の `#` は値 / A list past a comment, and a `#` inside quotes, are values
+    for listed in [
+      "---\ndistilled_to:\n# 蒸留した先\n  - \"[[PermanentNote-Example]]\"\n---\n",
+      "---\ndistilled_to: # 蒸留した先\n  - \"[[PermanentNote-Example]]\"\n---\n",
+      "---\ndistilled_to: \"[[PermanentNote-Example#見出し]]\"\n---\n",
+      "---\ndistilled_to:\n  - '[[PermanentNote-Example#見出し]]' # 注\n---\n",
+      "---\ndistilled_to: [[PermanentNote-Example#見出し]]\n---\n",
+    ] {
+      assert!(
+        Fields::parse(listed).has_value("distilled_to"),
+        "{listed:?}"
+      );
+    }
+    assert_eq!(without_comment(" \"a # b\" # c"), "\"a # b\" ");
+    assert_eq!(without_comment("a#b # c"), "a#b ");
+    assert_eq!(without_comment("'unclosed # c"), "'unclosed # c");
   }
 
   #[test]

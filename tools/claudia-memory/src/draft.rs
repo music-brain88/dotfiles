@@ -131,6 +131,23 @@ fn io(e: std::io::Error) -> DraftError {
   DraftError::Io(e.to_string())
 }
 
+/// 下書きを置けなかったときの理由と、作ったのに後始末で消せずに置き場に残ったファイルの名前。残ったファイルは、
+/// 呼び出しの記録の 1 行の中に出す (記録は、呼び出し 1 回につき 1 行である)。
+/// Why a draft was not placed, and the file this call made but could not remove in its cleanup. A left file goes
+/// into the one log line of the call (the log keeps one line per call).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+  pub error: DraftError,
+  /// 作ったが、消せずに残ったファイルの名前。 / The name of the file made and left behind.
+  pub left: Option<String>,
+}
+
+impl From<DraftError> for Refused {
+  fn from(error: DraftError) -> Refused {
+    Refused { error, left: None }
+  }
+}
+
 impl Drafts {
   pub fn new(dir: &Path) -> Result<Drafts, String> {
     // 置き場の親のフォルダは、起動の時点で在れば実体のパスに直す (vault の手前のシンボリックリンクは、運用の設定と
@@ -295,19 +312,13 @@ fn render(today: &str, sources: &[String], body: &str) -> String {
 /// 作るときはリンクを辿らない (`create_new` は、同じ名前のものが在れば、切れたシンボリックリンクでも失敗する)。
 /// Places one draft and returns the file name. A taken name is never overwritten; a number is added (`-2`, `-3`,
 /// ...). Creation never follows a link: `create_new` fails on any existing name, a dangling symlink included.
-/// 後始末で消せなかったときは、`log` に 1 行出す。 / When the cleanup cannot remove a file, one line goes to `log`.
-pub fn place(
-  drafts: &Drafts,
-  today: &str,
-  draft: &NewDraft,
-  log: &dyn Fn(&str),
-) -> Result<String, DraftError> {
+/// 作った後に拒否して、後始末で消せなかったときは、そのファイルの名前を `Refused::left` で返す。
+/// When it refuses after making a file and the cleanup cannot remove it, `Refused::left` names that file.
+pub fn place(drafts: &Drafts, today: &str, draft: &NewDraft) -> Result<String, Refused> {
   let stem = stem_of(today, draft.title)?;
   check_body(draft.body)?;
   if draft.sources.len() > MAX_SOURCES {
-    return Err(DraftError::Input(format!(
-      "sources は {MAX_SOURCES} 件まで。"
-    )));
+    return Err(DraftError::Input(format!("sources は {MAX_SOURCES} 件まで。")).into());
   }
   let sources = draft
     .sources
@@ -332,7 +343,7 @@ pub fn place(
     })
     .count();
   if placed_today >= MAX_PER_DAY {
-    return Err(DraftError::DailyLimit);
+    return Err(DraftError::DailyLimit.into());
   }
   for n in 1..=MAX_PER_DAY + 1 {
     let file_name = match n {
@@ -347,32 +358,56 @@ pub fn place(
     {
       Ok(file) => file,
       Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-      Err(e) => return Err(io(e)),
+      Err(e) => return Err(io(e).into()),
+    };
+    // 作ったファイルの dev と inode を読めなければ、消す相手を確かめられないので、消さずに残す。
+    // Without the made file's dev and inode, the removal cannot be checked, so the file is left in place.
+    let made = match file.metadata() {
+      Ok(made) => made,
+      Err(e) => {
+        return Err(Refused {
+          error: io(e),
+          left: Some(file_name),
+        })
+      }
     };
     // 確かめてから作るまでの間に、置き場がシンボリックリンクに替えられていたら、作ったものを消して拒否する。
     // If the folder was swapped for a symlink between the check and the creation, remove what was made and refuse.
-    let made = file.metadata().map_err(io)?;
-    let clean_up = || {
-      if !remove_own(drafts, &target, &made) {
-        log(&format!("draft left file={file_name}"));
-      }
-    };
     if fs::canonicalize(&target).ok().as_deref() != Some(target.as_path()) {
-      clean_up();
-      return Err(DraftError::ThroughSymlink);
+      return Err(refuse_made(
+        drafts,
+        &target,
+        &made,
+        &file_name,
+        DraftError::ThroughSymlink,
+      ));
     }
     return match file
       .write_all(content.as_bytes())
       .and_then(|()| file.sync_all())
     {
       Ok(()) => Ok(file_name),
-      Err(e) => {
-        clean_up();
-        Err(io(e))
-      }
+      Err(e) => Err(refuse_made(drafts, &target, &made, &file_name, io(e))),
     };
   }
-  Err(DraftError::DailyLimit)
+  Err(DraftError::DailyLimit.into())
+}
+
+/// 作った後に拒否するときの返事。作ったファイルを消し、消せなかったときは、その名前を `left` に入れる。
+/// 呼ぶ間、作ったファイルを開いたままにしておく。開いている間は、その inode の番号が別のファイルに使い回されない。
+/// The refusal after a file was made: the file is removed, and when it cannot be, its name goes into `left`.
+/// Callers keep the made file open meanwhile, so its inode number cannot be handed to another file.
+fn refuse_made(
+  drafts: &Drafts,
+  target: &Path,
+  made: &fs::Metadata,
+  file_name: &str,
+  error: DraftError,
+) -> Refused {
+  Refused {
+    error,
+    left: (!remove_own(drafts, target, made)).then(|| file_name.to_string()),
+  }
 }
 
 /// 作ったファイルを消す。置き場がまだ実体のフォルダで、消す相手が作ったファイル (同じ dev と inode) のときだけ
@@ -492,8 +527,13 @@ mod tests {
     fs::write(&target, "").unwrap();
     let made = fs::metadata(&target).unwrap();
 
-    // 名前が別のファイルに替わっていれば、消さない / A name now pointing at another file is kept
-    fs::remove_file(&target).unwrap();
+    // 名前が別のファイルに替わっていれば、消さない。作ったファイルは消さずに別の名前へ移し、生かしておく。
+    // 消すと、ファイルシステムによっては (ext4 など) その inode の番号がすぐ次のファイルに使い回され、別のファイルが
+    // 作ったファイルと同じ dev と inode を持つ。本番の後始末は、作ったファイルを開いたまま確かめるので、こうはならない。
+    // A name now pointing at another file is kept. The made file is moved aside, not removed: once removed, some
+    // filesystems (ext4, for one) hand its inode number straight to the next file, which then carries the made
+    // file's dev and inode. The real cleanup checks while the made file is still open, so it never sees this.
+    fs::rename(&target, drafts.dir().join("Draft-20261218-a-moved.md")).unwrap();
     fs::write(&target, "OTHER").unwrap();
     assert!(!remove_own(&drafts, &target, &made));
     assert_eq!(fs::read_to_string(&target).unwrap(), "OTHER");
@@ -515,6 +555,43 @@ mod tests {
     fs::rename(base.join("moved"), drafts.dir()).unwrap();
     assert!(remove_own(&drafts, &target, &made));
     assert!(!target.exists());
+    fs::remove_dir_all(&base).unwrap();
+  }
+
+  #[test]
+  fn a_refusal_names_the_file_its_cleanup_had_to_leave() {
+    let base =
+      std::env::temp_dir().join(format!("claudia-memory-draft-left-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("drafts")).unwrap();
+    let drafts = Drafts::new(&base.join("drafts")).unwrap();
+    let name = "Draft-20261218-a.md";
+    let target = drafts.dir().join(name);
+    let file = File::create_new(&target).unwrap();
+    let made = file.metadata().unwrap();
+
+    // 置き場がリンクに替わっていれば、消さずに、残ったファイルの名前を返す
+    // With the folder swapped for a link, nothing is removed and the left file is named
+    fs::rename(drafts.dir(), base.join("moved")).unwrap();
+    std::os::unix::fs::symlink(base.join("moved"), drafts.dir()).unwrap();
+    assert_eq!(
+      refuse_made(&drafts, &target, &made, name, DraftError::ThroughSymlink),
+      Refused {
+        error: DraftError::ThroughSymlink,
+        left: Some(name.to_string()),
+      }
+    );
+    assert!(base.join("moved").join(name).exists());
+
+    // 実体のフォルダに戻れば、消して、残ったものは無い / Back in the real folder, it is removed and nothing is left
+    fs::remove_file(drafts.dir()).unwrap();
+    fs::rename(base.join("moved"), drafts.dir()).unwrap();
+    assert_eq!(
+      refuse_made(&drafts, &target, &made, name, DraftError::ThroughSymlink),
+      DraftError::ThroughSymlink.into()
+    );
+    assert!(!target.exists());
+    drop(file);
     fs::remove_dir_all(&base).unwrap();
   }
 }

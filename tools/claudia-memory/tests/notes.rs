@@ -601,6 +601,7 @@ fn bad_notes_arguments_stop_the_server_at_startup() {
       "../Secret",
     ],
     vec!["--notes-root", "/nonexistent", "--notes-folder", "a/b"],
+    vec!["--notes-root", "/nonexistent", "--notes-folder", "A#B"],
     vec![
       "--notes-root",
       "/nonexistent",
@@ -917,6 +918,67 @@ fn names_ending_in_md_round_trip_through_every_link_the_server_prints() {
     assert!(text_of(reply).contains(body), "{reply}");
   }
   assert!(text_of(&replies[0]).starts_with("===== [[ResearchNotes/Guide.md.md]] =====\n"));
+}
+
+#[test]
+fn names_a_printed_wikilink_cannot_lead_back_to_are_never_shown_or_read() {
+  let fx = Fixture::new();
+  let unlinkable = [
+    "Hash#Example",
+    "Pipe|Example",
+    "Open[Example",
+    "Close]Example",
+    "Trailing-Example ",
+    " Leading-Example",
+  ];
+  for name in unlinkable {
+    fx.write(&format!("Vault/ResearchNotes/{name}.md"), "UNLINKABLE\n");
+  }
+  fx.write("Vault/LiteratureNotes/Open[Example.md", "UNLINKABLE\n");
+  fx.write(
+    "Vault/ResearchNotes/Pointer-Example.md",
+    "[[Open[Example]] [[Close]Example]] [[ResearchNotes/Close]Example]]\n",
+  );
+  let (replies, log) = fx.talk(
+    &fx.notes_args(),
+    &[
+      recall(1, "ResearchNotes"),
+      // 2 つのフォルダに在っても、候補にしない / not offered as candidates, though in two folders
+      recall(2, "[[Open[Example]]"),
+      recall(3, "[[ResearchNotes/Close]Example]]"),
+      recall(4, "[[Pointer-Example]]"),
+    ],
+  );
+  for reply in &replies {
+    assert!(!text_of(reply).contains("UNLINKABLE"), "{reply}");
+  }
+  let listing = text_of(&replies[0]);
+  assert!(listing.contains("読めるノートは 6 件。"), "{listing}");
+  for name in unlinkable {
+    assert!(!listing.contains(name.trim()), "{name:?}: {listing}");
+  }
+  for (reply, target) in replies[1..3]
+    .iter()
+    .zip(["Open[Example", "ResearchNotes/Close]Example"])
+  {
+    assert!(is_error(reply), "{reply}");
+    assert_eq!(
+      text_of(reply),
+      format!("記憶を読めなかった。記憶もノートも見つからない: [[{target}]]")
+    );
+  }
+  assert_eq!(
+    log[1],
+    format!("claudia-memory: call tool={RECALL} result=refused reason=read path=[[Open[Example]]")
+  );
+  // 本文のリンクは、辿れるノートに出さず、辿れないリンクに出す / Body links go to the unresolved list
+  let pointer = text_of(&replies[3]);
+  assert!(!pointer.contains("ここから辿れるノート"), "{pointer}");
+  assert!(
+    pointer
+      .contains("- [[Open[Example]]\n- [[Close]Example]]\n- [[ResearchNotes/Close]Example]]\n"),
+    "{pointer}"
+  );
 }
 
 #[test]

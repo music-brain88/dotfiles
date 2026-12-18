@@ -333,33 +333,34 @@ fn resolve_wikilink(
 /// 本文から、コードブロックとインラインのコードを除いたもの。索引の説明文にあるリンクの見本
 /// (`` `- [名前](file.md)` ``) を、本物のリンクとして拾わないためである。インラインのコードは空白 1 つに替える
 /// (前後の文字がつながって、別のリンクに化けないように)。コードブロックの行は、空の行に替える。
-/// フェンス (``` か ~~~) は、行の頭の空白と引用の `>` の後ろに在っても見る (リストの中のコードブロックのため)。
+/// 開きのフェンス (``` か ~~~) は、行の頭の空白・引用の `>`・リストの印の後ろに在っても見る。閉じは、開きと同じ
+/// 引用とリストの項目の中の行だけを見る (`Fence::read`)。
 /// The body without code blocks and inline code, so that link examples in an index's prose
 /// (`` `- [name](file.md)` ``) are not picked up as real links. Inline code becomes one space (so the text around
-/// it cannot join into another link); code block lines become empty lines. A fence (``` or ~~~) counts after
-/// leading spaces and quote markers `>` too, for code blocks inside lists.
+/// it cannot join into another link); code block lines become empty lines. An opening fence (``` or ~~~) counts
+/// after leading spaces, quote markers `>` and list markers too; a closing one only on a line inside the same
+/// quote and list item as the opening (`Fence::read`).
 fn prose(body: &str) -> String {
   let mut out = String::with_capacity(body.len());
-  let mut fence: Option<(u8, usize)> = None;
+  let mut fence: Option<Fence> = None;
   for line in body.split_inclusive('\n') {
-    let head = line_head(line);
-    let run_of = |c: u8| head.bytes().take_while(|&b| b == c).count();
-    if let Some((c, len)) = fence {
-      let run = run_of(c);
-      if run >= len && head[run..].trim().is_empty() {
-        fence = None;
+    if let Some(open) = fence {
+      match open.read(line) {
+        InFence::Code => {
+          out.push('\n');
+          continue;
+        }
+        InFence::Close => {
+          fence = None;
+          out.push('\n');
+          continue;
+        }
+        // コードブロックはここで終わり、この行は、下で改めて読む / The block ends; the line is read anew below
+        InFence::Outside => fence = None,
       }
-      out.push('\n');
-      continue;
     }
-    let opening = [b'`', b'~'].into_iter().find_map(|c| {
-      let run = run_of(c);
-      // ``` の後ろの情報文字列には ` を書けない (CommonMark)。書いてあれば、フェンスでなくインラインのコード。
-      // A backtick fence's info string may not contain a backtick (CommonMark); if it does, it is inline code.
-      (run >= 3 && !(c == b'`' && head[run..].contains('`'))).then_some((c, run))
-    });
-    if opening.is_some() {
-      fence = opening;
+    if let Some(open) = Fence::opening(line) {
+      fence = Some(open);
       out.push('\n');
       continue;
     }
@@ -368,18 +369,125 @@ fn prose(body: &str) -> String {
   out
 }
 
-/// 行の頭の空白・引用の `>`・リストの印 (`-`・`*`・`+`・`1.`・`1)` の後ろに空白が続くもの) を外す。
-/// リストの印の後ろで開いたフェンス (`- ~~~`) を見分けるためである。見分けないと、閉じの行を新しい開きと読み、
-/// 後ろの本物のリンクを隠す。
-/// Strips leading spaces, quote markers `>` and list markers (`-`, `*`, `+`, `1.`, `1)` followed by a space), so a
-/// fence opened after a list marker (`- ~~~`) is recognized; otherwise its closing line would read as a new
-/// opening and hide the real links after it.
-fn line_head(line: &str) -> &str {
-  let mut head = line.trim_start_matches([' ', '\t', '>']);
-  while let Some(rest) = after_list_marker(head) {
-    head = rest.trim_start_matches([' ', '\t', '>']);
+/// 開いているコードブロックのフェンスと、開きの行の文脈 (引用の `>` の数、リストの印の有無と字下げ)。
+/// ふつうのコードブロックの中の `> ~~~` や `- ~~~` を閉じと読むと、本物の閉じを新しい開きと読み、後ろの本物の
+/// リンクを隠す。それを避けるために、閉じは開きと同じ文脈の行だけで見る。
+/// The fence of an open code block and the context of its opening line (how many quote markers `>`, whether a
+/// list marker came before it, and its indent). Reading `> ~~~` or `- ~~~` inside a plain code block as the
+/// closing fence would turn the real closing fence into a new opening and hide the real links after it, so only a
+/// line in the same context can close.
+#[derive(Debug, Clone, Copy)]
+struct Fence {
+  /// フェンスの字 (` か ~) と、開きの字の数。 / The fence character (` or ~) and the length of the opening run.
+  ch: u8,
+  len: usize,
+  /// 開きの行の、引用の `>` の数。 / How many quote markers `>` the opening line had.
+  quotes: usize,
+  /// 閉じを置ける字下げの幅 (最後の `>` の後ろから数える)。開きがリストの印の後ろに在ったときは、印の後ろの桁から
+  /// 3 つ先まで。印が無いときは、0 から、開きの字下げの 3 つ先まで (行の上の項目の字下げは、この行からは分からない)。
+  /// Where a closing fence may sit, in columns after the last `>`: from the column after the list marker to three
+  /// beyond when the opening followed one; otherwise from 0 to three beyond the opening's indent (the indent of an
+  /// enclosing item on an earlier line is unknown from this line).
+  lowest: usize,
+  highest: usize,
+}
+
+/// 開いているフェンスの下で、1 行がどう読めるか。 / How a line reads under an open fence.
+#[derive(Debug, PartialEq, Eq)]
+enum InFence {
+  /// コードブロックの中身。 / Content of the code block.
+  Code,
+  /// 閉じのフェンス。 / The closing fence.
+  Close,
+  /// 開きの行の引用か、リストの項目の外に出た。コードブロックはそこで終わる (CommonMark と同じ)。
+  /// The line falls outside the quote or list item the fence opened in, so the block ends there (as in CommonMark).
+  Outside,
+}
+
+/// 字下げの幅と、その後ろ。`col` の桁から数え始め、タブは次の 4 の倍数の桁まで進める。
+/// The indent width, counted on from column `col` (a tab advances to the next multiple of 4), and what follows.
+fn indent(text: &str, mut col: usize) -> (usize, &str) {
+  let rest = text.trim_start_matches([' ', '\t']);
+  for b in text[..text.len() - rest.len()].bytes() {
+    col = if b == b'\t' { col / 4 * 4 + 4 } else { col + 1 };
   }
-  head
+  (col, rest)
+}
+
+impl Fence {
+  /// 開きのフェンスの行なら、そのフェンス。行の頭の空白・引用の `>`・リストの印 (`-`・`*`・`+`・`1.`・`1)` の後ろに
+  /// 空白が続くもの) の後ろに在っても見る。
+  /// The fence a line opens, if any; it counts after leading spaces, quote markers `>` and list markers (`-`, `*`,
+  /// `+`, `1.`, `1)` followed by a space).
+  fn opening(line: &str) -> Option<Fence> {
+    let mut quotes = 0;
+    let mut listed = false;
+    let mut col = 0;
+    let mut rest = line;
+    loop {
+      let (at, text) = indent(rest, col);
+      if let Some(after) = text.strip_prefix('>') {
+        // `>` の後ろの空白 1 つは、引用の印の一部 / One space after `>` belongs to the quote marker
+        quotes += 1;
+        listed = false;
+        col = 0;
+        rest = after.strip_prefix(' ').unwrap_or(after);
+      } else if let Some(after) = after_list_marker(text) {
+        listed = true;
+        col = at + (text.len() - after.len());
+        rest = after;
+      } else {
+        col = at;
+        rest = text;
+        break;
+      }
+    }
+    let (ch, len) = [b'`', b'~'].into_iter().find_map(|c| {
+      let run = rest.bytes().take_while(|&b| b == c).count();
+      // ``` の後ろの情報文字列には ` を書けない (CommonMark)。書いてあれば、フェンスでなくインラインのコード。
+      // A backtick fence's info string may not contain a backtick (CommonMark); if it does, it is inline code.
+      (run >= 3 && !(c == b'`' && rest[run..].contains('`'))).then_some((c, run))
+    })?;
+    let lowest = if listed { col } else { 0 };
+    Some(Fence {
+      ch,
+      len,
+      quotes,
+      lowest,
+      highest: col + 3,
+    })
+  }
+
+  /// 開いているフェンスの下で、1 行を読む。開きと同じ数の `>` を外した後ろが、閉じを置ける字下げの幅に在る、
+  /// 開き以上の長さのフェンスだけのときに閉じる。`>` が足りない行と、リストの項目の字下げより浅い行は、
+  /// 開きの引用か項目の外の行である。空の行は、どちらでもなく中身とする。
+  /// Reads one line under the open fence. It closes when, after as many `>` as the opening had, it holds nothing
+  /// but a fence at least as long as the opening's, at an indent where a closing fence may sit. A line with fewer
+  /// `>`, or indented less than the list item, is outside the opening's quote or item; a blank line is content.
+  fn read(&self, line: &str) -> InFence {
+    let mut rest = line;
+    for _ in 0..self.quotes {
+      let text = rest.trim_start_matches([' ', '\t']);
+      match text.strip_prefix('>') {
+        Some(after) => rest = after.strip_prefix(' ').unwrap_or(after),
+        None if text.trim().is_empty() => return InFence::Code,
+        None => return InFence::Outside,
+      }
+    }
+    if rest.trim().is_empty() {
+      return InFence::Code;
+    }
+    let (col, text) = indent(rest, 0);
+    if col < self.lowest {
+      return InFence::Outside;
+    }
+    let run = text.bytes().take_while(|&b| b == self.ch).count();
+    if col <= self.highest && run >= self.len && text[run..].trim().is_empty() {
+      InFence::Close
+    } else {
+      InFence::Code
+    }
+  }
 }
 
 /// リストの印の後ろ。印でなければ None。 / What follows a list marker; None when there is no marker.
@@ -746,6 +854,94 @@ mod tests {
     );
     assert_eq!(wikilink_targets(body), vec!["後ろ1", "後ろ2", "項目の中"]);
     assert_eq!(markdown_link_targets(body), vec!["after1.md", "after2.md"]);
+  }
+
+  #[test]
+  fn only_a_line_in_the_opening_s_own_context_closes_a_fence() {
+    // どの区切りも、2 行目は中身。閉じと読むと、後ろの本物の閉じを新しい開きと読み、`[[後ろN]]` が消える
+    // In every group the second line is content; read as the closing fence, it would turn the real closing fence
+    // after it into a new opening and hide `[[後ろN]]`
+    let body = concat!(
+      "~~~\n",
+      "> ~~~\n",
+      "[[見本1]]\n",
+      "~~~\n",
+      "[[後ろ1]] [後ろ1](after1.md)\n",
+      "~~~\n",
+      "- ~~~\n",
+      "~~~\n",
+      "[[後ろ2]]\n",
+      "```\n",
+      "1. ```\n",
+      "```\n",
+      "[[後ろ3]]\n",
+      "~~~\n",
+      "    ~~~\n",
+      "~~~\n",
+      "[[後ろ4]]\n",
+      "> ```\n",
+      "> > ```\n",
+      "> ```\n",
+      "[[後ろ5]]\n",
+      "- ~~~\n",
+      "  - ~~~\n",
+      "  [[見本6]]\n",
+      "  ~~~\n",
+      "[[後ろ6]] [後ろ6](after6.md)\n",
+    );
+    assert_eq!(
+      wikilink_targets(body),
+      vec!["後ろ1", "後ろ2", "後ろ3", "後ろ4", "後ろ5", "後ろ6"]
+    );
+    assert_eq!(markdown_link_targets(body), vec!["after1.md", "after6.md"]);
+  }
+
+  #[test]
+  fn a_fence_opened_in_a_quote_or_a_list_item_ends_with_it() {
+    // 開きの引用かリストの項目の外の行が来たら、コードブロックもそこで終わる (CommonMark と同じ)。その行は改めて読む
+    // A line outside the quote or list item the fence opened in ends the block there (as in CommonMark), and the
+    // line itself is read anew
+    let body = concat!(
+      "> ```\n",
+      "> [[引用の中の見本]]\n",
+      "\n",
+      "[[引用の後ろ]]\n",
+      "- ~~~\n",
+      "  [[項目の中の見本]]\n",
+      "\n",
+      "[[項目の後ろ]]\n",
+      "> ~~~\n",
+      "```\n",
+      "[[開き直した中の見本]]\n",
+      "```\n",
+      "[[最後]]\n",
+    );
+    assert_eq!(
+      wikilink_targets(body),
+      vec!["引用の後ろ", "項目の後ろ", "最後"]
+    );
+  }
+
+  #[test]
+  fn a_fence_remembers_where_its_closing_may_sit() {
+    let fence = |line: &str| Fence::opening(line).unwrap();
+    // 字下げした項目の続きの行で開いたフェンスは、同じ字下げで閉じる / Opened on an indented continuation line
+    assert_eq!(fence("    ```\n").read("    ```\n"), InFence::Close);
+    assert_eq!(fence("    ```\n").read("        ```\n"), InFence::Code);
+    // リストの印の後ろで開いたものは、印より浅い行で終わる / After a list marker, a shallower line is outside
+    assert_eq!(fence("1. ~~~\n").read("   ~~~\n"), InFence::Close);
+    assert_eq!(fence("1. ~~~\n").read("  ~~~\n"), InFence::Outside);
+    // 引用の中の閉じは、同じ数の `>` の後ろ / Inside a quote, the closing follows as many `>`
+    assert_eq!(fence(">```\n").read("> ```\n"), InFence::Close);
+    assert_eq!(fence("> > ```\n").read("> ```\n"), InFence::Outside);
+    assert_eq!(fence("> > ```\n").read(">> ```\n"), InFence::Close);
+    assert_eq!(fence("- > ```\n").read("  > ```\n"), InFence::Close);
+    // 空の行は中身 / A blank line is content
+    assert_eq!(fence("> - ~~~\n").read("\n"), InFence::Code);
+    // 短いフェンスと、違う字のフェンスは閉じない / A shorter fence or another character does not close
+    assert_eq!(fence("````\n").read("```\n"), InFence::Code);
+    assert_eq!(fence("~~~\n").read("```\n"), InFence::Code);
+    assert!(Fence::opening("``` a ` b\n").is_none());
   }
 
   #[test]

@@ -38,6 +38,9 @@ struct CallRecord {
   refused: Option<&'static str>,
   /// 対象の記憶のパス。検査を通ったパスだけを入れる。 / The memory's path; only a validated path goes here.
   path: Option<String>,
+  /// 下書きのツールが、作ったファイルを後始末で消せずに残したか。残したときの `path` は、残ったファイルの名前。
+  /// Whether the draft tool left behind a file its cleanup could not remove; `path` then names that file.
+  left: bool,
 }
 
 impl CallRecord {
@@ -45,6 +48,7 @@ impl CallRecord {
     CallRecord {
       refused: None,
       path: None,
+      left: false,
     }
   }
 
@@ -52,10 +56,10 @@ impl CallRecord {
     self.refused = Some(kind);
   }
 
-  /// 記録の 1 行。`tool=<名前> result=ok|refused [reason=<種類>] [path=<パス>]` の形で、パスを最後に置く
+  /// 記録の 1 行。`tool=<名前> result=ok|refused [reason=<種類>] [left=yes] [path=<パス>]` の形で、パスを最後に置く
   /// (パスは空白を含みうる)。制御文字は `?` に置き換える。呼び出し側が渡した値で、記録の行を増やせないようにするためである。
-  /// One log line: `tool=<name> result=ok|refused [reason=<kind>] [path=<path>]`, with the path last because
-  /// it may contain spaces. Control characters become `?`, so caller-supplied values cannot add log lines.
+  /// One log line: `tool=<name> result=ok|refused [reason=<kind>] [left=yes] [path=<path>]`, with the path last
+  /// because it may contain spaces. Control characters become `?`, so caller-supplied values cannot add log lines.
   fn line(&self, tool: &str) -> String {
     let known = [
       TOOL_RECALL,
@@ -73,6 +77,9 @@ impl CallRecord {
     match self.refused {
       None => line.push_str(" result=ok"),
       Some(kind) => line.push_str(&format!(" result=refused reason={kind}")),
+    }
+    if self.left {
+      line.push_str(" left=yes");
     }
     if let Some(path) = &self.path {
       let path: String = path
@@ -588,7 +595,7 @@ fn call_draft(
   record.path = draft::stem_of(&today, new_draft.title)
     .ok()
     .map(|stem| format!("{stem}.md"));
-  match draft::place(drafts, &today, &new_draft, ctx.log) {
+  match draft::place(drafts, &today, &new_draft) {
     Ok(file_name) => {
       let text = format!(
         "下書きを置いた。既に在るファイルは変えていない。\nfile: {file_name}\n下書きをノートにするかどうかは、利用者が決める。"
@@ -596,9 +603,15 @@ fn call_draft(
       record.path = Some(file_name);
       tool_text(id, text, false)
     }
-    Err(e) => {
-      record.refuse(e.kind());
-      tool_text(id, format!("下書きを置けなかった。{e}"), true)
+    Err(refused) => {
+      record.refuse(refused.error.kind());
+      // 作ったファイルを消せずに残したときは、残ったファイルの名前を、この呼び出しの 1 行の記録に出す。
+      // A file left behind by the cleanup is named in this call's one log line.
+      if let Some(left) = refused.left {
+        record.left = true;
+        record.path = Some(left);
+      }
+      tool_text(id, format!("下書きを置けなかった。{}", refused.error), true)
     }
   }
 }
@@ -671,4 +684,24 @@ pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
 /// JSON として読めなかった行への返事。 / The reply to a line that is not valid JSON.
 pub fn parse_error() -> Value {
   error(&Value::Null, -32700, "parse error")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_file_left_by_the_draft_cleanup_stays_inside_the_one_line_of_the_call() {
+    let mut record = CallRecord::new();
+    record.refuse("symlink");
+    record.left = true;
+    record.path = Some("Draft-20261218-題 名.md".to_string());
+    assert_eq!(
+      record.line(TOOL_DRAFT),
+      "tool=claudia_memory_draft result=refused reason=symlink left=yes path=Draft-20261218-題 名.md"
+    );
+    // 残さなかったときは、項目を出さない / Nothing left, no item
+    record.left = false;
+    assert!(!record.line(TOOL_DRAFT).contains("left="));
+  }
 }

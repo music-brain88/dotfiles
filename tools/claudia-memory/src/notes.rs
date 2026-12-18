@@ -6,6 +6,7 @@
 //! - 許可していないフォルダのノートと、フォルダの直下に無いファイル (サブフォルダの中のファイル)
 //! - シンボリックリンク (ファイル自身、許可したフォルダ自身、途中のフォルダ)
 //! - `.md` でないファイル、`.` で始まる名前、制御文字を含む名前
+//! - サーバーが出す wikilink のままでは戻れない名前 (`#`・`|`・`[`・`]` を含む名前と、前後に空白の在る名前)
 //! - `MAX_FILE_BYTES` を超えるファイルと、UTF-8 でないファイル
 //! - frontmatter に `remote_read` があり、その値が `true` でないノート (値が空でも読ませない)
 //!
@@ -16,6 +17,7 @@
 //! - notes in folders not configured, and files below the top level of a folder (inside subfolders)
 //! - symbolic links (the file itself, a configured folder itself, or any folder on the way)
 //! - non-`.md` files, names starting with `.`, and names containing control characters
+//! - names the printed wikilink cannot lead back to (names with `#`, `|`, `[` or `]`, or surrounding whitespace)
 //! - files over `MAX_FILE_BYTES`, and files that are not UTF-8
 //! - notes whose frontmatter carries `remote_read` with any value other than `true` (an empty value included)
 
@@ -60,6 +62,20 @@ pub fn wikilink(target: &str) -> String {
   }
 }
 
+/// サーバーが出す wikilink のままで、同じ名前に戻れるか。読むときに、`|` と `#` の後ろは別名と見出しとして外され、
+/// `[[`・`]]` はリンクの区切りと読まれ、前後の空白は外される。戻れない名前のノートは、一覧・辿れるノート・候補の
+/// どれにも出さず、名前で引かれても見つからない扱いにする (断る側に倒す)。戻れない名前の読ませるフォルダは、
+/// 起動の時点で拒否する。
+/// Whether the wikilink the server prints leads back to the same name. Reading drops what follows `|` and `#` as
+/// an alias and a heading, takes `[[` and `]]` as link brackets, and trims surrounding whitespace. Notes whose
+/// names cannot make the round trip are never listed, followed or offered as candidates, and a lookup by name finds
+/// nothing (erring on the side of refusing); a served folder with such a name is refused at startup.
+fn is_linkable(name: &str) -> bool {
+  !name.contains(['#', '|', '[', ']'])
+    && !name.starts_with(char::is_whitespace)
+    && !name.ends_with(char::is_whitespace)
+}
+
 /// フォルダの名前 1 つとして使えるか。 / Whether `name` is usable as a single folder name.
 fn is_folder_name(name: &str) -> bool {
   !name.is_empty()
@@ -77,6 +93,11 @@ impl Notes {
       if !is_folder_name(folder) {
         return Err(format!(
           "--notes-folder には、フォルダの名前を 1 つだけ渡す: {folder:?}"
+        ));
+      }
+      if !is_linkable(folder) {
+        return Err(format!(
+          "--notes-folder の名前には、wikilink のままでは読めない字 (# | [ ] と前後の空白) を使えない: {folder:?}"
         ));
       }
       if folders[..i].contains(folder) {
@@ -179,7 +200,11 @@ impl Entry {
   fn from_listing(folder: usize, listed: &fs::DirEntry) -> Option<Entry> {
     let file_name = listed.file_name().into_string().ok()?;
     let name = file_name.strip_suffix(".md")?;
-    if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+    if name.is_empty()
+      || name.starts_with('.')
+      || name.chars().any(char::is_control)
+      || !is_linkable(name)
+    {
       return None;
     }
     // DirEntry::metadata はシンボリックリンクを辿らない。リンクは、ファイルでないものとして落ちる。
@@ -450,7 +475,23 @@ mod tests {
   #[test]
   fn folder_names_must_be_single_plain_names() {
     let root = Path::new("/nonexistent-notes-root");
-    for bad in ["", ".", "..", ".hidden", "a/b", "a\\b", "a\nb"] {
+    for bad in [
+      "",
+      ".",
+      "..",
+      ".hidden",
+      "a/b",
+      "a\\b",
+      "a\nb",
+      // wikilink のままでは戻れない名前 / names a printed wikilink cannot lead back to
+      "a#b",
+      "a|b",
+      "a[b",
+      "a]b",
+      "a ",
+      " a",
+      "a\u{3000}",
+    ] {
       assert!(Notes::new(root, vec![bad.to_string()]).is_err(), "{bad:?}");
     }
     assert!(Notes::new(root, Vec::new()).is_err());
