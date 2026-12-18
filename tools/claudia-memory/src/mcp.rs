@@ -3,7 +3,8 @@
 
 use serde_json::{json, Value};
 
-use crate::recall;
+use crate::draft::{self, Drafts, NewDraft};
+use crate::recall::{self, Asked, LinkError};
 use crate::store::{RelPath, Store};
 use crate::write::{self, NewMemory, Revision, WriteError, Written};
 
@@ -11,6 +12,7 @@ pub const TOOL_RECALL: &str = "claudia_memory_recall";
 pub const TOOL_REMEMBER: &str = "claudia_memory_remember";
 pub const TOOL_REVISE: &str = "claudia_memory_revise";
 pub const TOOL_PROPOSE: &str = "claudia_memory_propose_core_change";
+pub const TOOL_DRAFT: &str = "claudia_memory_draft";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 /// 1 メッセージを処理するのに要るもの。保存先と、今日の日付 (YYYY-MM-DD) を返す時計と、呼び出しの記録の出し先。
@@ -36,6 +38,9 @@ struct CallRecord {
   refused: Option<&'static str>,
   /// 対象の記憶のパス。検査を通ったパスだけを入れる。 / The memory's path; only a validated path goes here.
   path: Option<String>,
+  /// 下書きのツールが、作ったファイルを後始末で消せずに残したか。残したときの `path` は、残ったファイルの名前。
+  /// Whether the draft tool left behind a file its cleanup could not remove; `path` then names that file.
+  left: bool,
 }
 
 impl CallRecord {
@@ -43,6 +48,7 @@ impl CallRecord {
     CallRecord {
       refused: None,
       path: None,
+      left: false,
     }
   }
 
@@ -50,12 +56,18 @@ impl CallRecord {
     self.refused = Some(kind);
   }
 
-  /// 記録の 1 行。`tool=<名前> result=ok|refused [reason=<種類>] [path=<パス>]` の形で、パスを最後に置く
+  /// 記録の 1 行。`tool=<名前> result=ok|refused [reason=<種類>] [left=yes] [path=<パス>]` の形で、パスを最後に置く
   /// (パスは空白を含みうる)。制御文字は `?` に置き換える。呼び出し側が渡した値で、記録の行を増やせないようにするためである。
-  /// One log line: `tool=<name> result=ok|refused [reason=<kind>] [path=<path>]`, with the path last because
-  /// it may contain spaces. Control characters become `?`, so caller-supplied values cannot add log lines.
+  /// One log line: `tool=<name> result=ok|refused [reason=<kind>] [left=yes] [path=<path>]`, with the path last
+  /// because it may contain spaces. Control characters become `?`, so caller-supplied values cannot add log lines.
   fn line(&self, tool: &str) -> String {
-    let known = [TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE, TOOL_PROPOSE];
+    let known = [
+      TOOL_RECALL,
+      TOOL_REMEMBER,
+      TOOL_REVISE,
+      TOOL_PROPOSE,
+      TOOL_DRAFT,
+    ];
     let tool = if known.contains(&tool) {
       tool
     } else {
@@ -65,6 +77,9 @@ impl CallRecord {
     match self.refused {
       None => line.push_str(" result=ok"),
       Some(kind) => line.push_str(&format!(" result=refused reason={kind}")),
+    }
+    if self.left {
+      line.push_str(" left=yes");
     }
     if let Some(path) = &self.path {
       let path: String = path
@@ -82,6 +97,34 @@ impl CallRecord {
 /// Server instructions. Some clients never surface them (Claude desktop Chat did not, as of 2026-11), so the
 /// start-of-conversation cue lives in the client's own instructions; this text serves the clients that do.
 const INSTRUCTIONS: &str = "クラウディアの記憶 (AgentMemory) を読み書きするサーバーである。会話の最初に claudia_memory_recall を引数なしで呼び、返ってきた索引に従って記憶を読むこと。記憶を足すときは claudia_memory_remember を、直すときは claudia_memory_revise を使う。";
+
+/// サーバーの説明文。ノートの置き場と下書きの置き場を渡したときは、その使い方を書き足す。
+/// The server instructions, with the use of notes and drafts added when their places were given.
+fn instructions(store: &dyn Store) -> String {
+  let mut text = INSTRUCTIONS.to_string();
+  if let Some(notes) = store.notes() {
+    text.push_str(&format!(
+      " AgentMemory の外の、読ませてよいノート (フォルダ: {}) も、claudia_memory_recall の path に [[ノート名]] を渡すと読める。ノートは直せない。",
+      notes.folders().join("、")
+    ));
+  }
+  if store.drafts().is_some() {
+    text.push_str(
+      " 知識の蒸留の下書きは、claudia_memory_draft で下書きの置き場に新しいファイルとして置く。既に在るノートは変えない。",
+    );
+  }
+  text
+}
+
+/// この保存先で使えるツールの名前。`tools/list` に出す順に並べる。下書きのツールは、置き場を渡したときだけ使える。
+/// The tools this store offers, in `tools/list` order; the draft tool only when a drafts folder was given.
+pub fn offered_tools(store: &dyn Store) -> Vec<&'static str> {
+  let mut tools = vec![TOOL_RECALL, TOOL_REMEMBER, TOOL_REVISE, TOOL_PROPOSE];
+  if store.drafts().is_some() {
+    tools.push(TOOL_DRAFT);
+  }
+  tools
+}
 
 fn enum_property(description: &str, values: &[&str]) -> Value {
   json!({ "type": "string", "enum": values, "description": description })
@@ -151,18 +194,53 @@ fn propose_definition() -> Value {
   })
 }
 
-fn recall_definition() -> Value {
+fn recall_definition(store: &dyn Store) -> Value {
+  let mut description = "クラウディアの記憶 (AgentMemory) を読む。会話の最初に、引数なしで 1 回呼ぶこと。引数なしで呼ぶと、人格の索引 (core/MEMORY.md) と「家」の索引 (home/MEMORY.md) が返る。返ってきた「ここから辿れる記憶」のパスを path に渡すと、その記憶を読める。各ファイルに付く version は、あとでその記憶を直すときに使う版の印である。".to_string();
+  let mut path = "読みたい記憶のパス。AgentMemory のルートからの相対パスで、.md で終わる (例: core/self-model.md)。省くと、最初に読む 2 つの索引が返る。".to_string();
+  if let Some(notes) = store.notes() {
+    let folders = notes.folders().join("、");
+    description.push_str(&format!(
+      " AgentMemory の外の、読ませてよいノート (フォルダ: {folders}) も読める。path に [[ノート名]] か [[フォルダ名/ノート名]] を渡すと、まず AgentMemory の中を、無ければそれらのフォルダを探す。同じ名前のノートが 2 つ以上のフォルダに在るときは、読まずに [[フォルダ名/ノート名]] の候補を返す。フォルダ名だけを渡すと、そのフォルダのノートの一覧が返る。ノートは読み出しだけで、直せない (version も付かない)。"
+    ));
+    path.push_str(&format!(
+      " [[ノート名]] か [[フォルダ名/ノート名]] を渡すと、AgentMemory の外のノートも読める (例: [[ClaudeCodeSession-20261218-Example]])。フォルダ名 ({folders}) だけを渡すと、そのフォルダのノートの一覧が返る。"
+    ));
+  }
   json!({
     "name": TOOL_RECALL,
-    "description": "クラウディアの記憶 (AgentMemory) を読む。会話の最初に、引数なしで 1 回呼ぶこと。引数なしで呼ぶと、人格の索引 (core/MEMORY.md) と「家」の索引 (home/MEMORY.md) が返る。返ってきた「ここから辿れる記憶」のパスを path に渡すと、その記憶を読める。各ファイルに付く version は、あとでその記憶を直すときに使う版の印である。",
+    "description": description,
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "description": "読みたい記憶のパス。AgentMemory のルートからの相対パスで、.md で終わる (例: core/self-model.md)。省くと、最初に読む 2 つの索引が返る。"
+          "description": path
         }
       },
+      "additionalProperties": false
+    }
+  })
+}
+
+fn draft_definition() -> Value {
+  json!({
+    "name": TOOL_DRAFT,
+    "description": format!(
+      "知識の蒸留の下書きを 1 件、下書きの置き場に新しいファイルとして置く。既に在るファイルは変えない。ファイルの名前はサーバーが Draft-YYYYMMDD-<title>.md の形で決め、同じ名前が在れば番号を足す。frontmatter (type: draft、date、created、origin: remote、sources、promoted_to) はサーバーが付ける。下書きを清書してノートにするかどうかは、利用者が後で決める。1 日に置けるのは {} 件まで。",
+      draft::MAX_PER_DAY
+    ),
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": format!("下書きの題名。ファイルの名前になる。日本語も使える。{} 文字まで。制御文字と / \\ : * ? \" < > | [ ] # ^ は使えず、. で始めたり終えたりできない。", draft::MAX_TITLE_CHARS) },
+        "body": { "type": "string", "description": format!("本文 (Markdown)。frontmatter は書かない (サーバーが付ける)。{} KiB まで。", draft::MAX_BODY_BYTES / 1024) },
+        "sources": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": format!("元にしたノートの名前の並び (例: ClaudeCodeSession-20261218-Example)。[[ ]] は付けても付けなくてもよい。frontmatter の sources に wikilink で書かれる。{} 件まで。省くと空。", draft::MAX_SOURCES)
+        }
+      },
+      "required": ["title", "body"],
       "additionalProperties": false
     }
   })
@@ -391,6 +469,9 @@ fn call_propose(ctx: &Context, id: &Value, record: &mut CallRecord, arguments: &
   }
 }
 
+/// 記録に出す wikilink の長さの上限 (文字数)。 / The most characters of a wikilink the call log carries.
+const MAX_LOGGED_LINK_CHARS: usize = 200;
+
 fn call_recall(store: &dyn Store, id: &Value, record: &mut CallRecord, arguments: &Value) -> Value {
   let path = match string_arg(arguments, "path") {
     Ok(path) => path,
@@ -399,18 +480,138 @@ fn call_recall(store: &dyn Store, id: &Value, record: &mut CallRecord, arguments
       return tool_text(id, reason, true);
     }
   };
-  let recalled = match path {
-    None => recall::recall_start(store),
-    Some(raw) => RelPath::parse(raw).and_then(|p| {
-      record.path = Some(p.to_string());
-      recall::recall(store, &p).map(|r| vec![r])
-    }),
-  };
-  match recalled {
-    Ok(items) => tool_text(id, recall::render(&items), false),
-    Err(e) => {
+  let asked = match path.map(|raw| recall::parse_asked(store, raw)) {
+    None => {
+      return match recall::recall_start(store) {
+        Ok(items) => tool_text(id, recall::render(&items), false),
+        Err(e) => {
+          record.refuse("read");
+          tool_text(id, format!("記憶を読めなかった。{e}"), true)
+        }
+      }
+    }
+    Some(Ok(asked)) => asked,
+    Some(Err(e)) => {
       record.refuse("read");
-      tool_text(id, format!("記憶を読めなかった。{e}"), true)
+      return tool_text(id, format!("記憶を読めなかった。{e}"), true);
+    }
+  };
+  match asked {
+    Asked::Path(p) => {
+      record.path = Some(p.to_string());
+      match recall::recall(store, &p) {
+        Ok(item) => tool_text(id, recall::render(&[item]), false),
+        Err(e) => {
+          record.refuse("read");
+          tool_text(id, format!("記憶を読めなかった。{e}"), true)
+        }
+      }
+    }
+    Asked::Folder(folder) => {
+      record.path = store.notes().map(|notes| notes.folders()[folder].clone());
+      match recall::list_folder(store, folder) {
+        Some(text) => tool_text(id, text, false),
+        None => {
+          record.refuse("read");
+          tool_text(id, "記憶を読めなかった。".to_string(), true)
+        }
+      }
+    }
+    // 読ませないノートと無いノートは、同じ返事と同じ記録にする。在ることを、違いで知らせないためである。
+    // A withheld note and a missing one get the same reply and the same log line, so neither betrays existence.
+    Asked::Unreadable => {
+      record.refuse("read");
+      tool_text(
+        id,
+        "記憶を読めなかった。記憶もノートも見つからない。".to_string(),
+        true,
+      )
+    }
+    Asked::Link(target) => {
+      let shown: String = target.chars().take(MAX_LOGGED_LINK_CHARS).collect();
+      record.path = Some(format!("[[{shown}]]"));
+      match recall::recall_link(store, &target) {
+        Ok(read) => {
+          record.path = Some(read.read);
+          tool_text(id, read.text, false)
+        }
+        Err(LinkError::NotFound) => {
+          record.refuse("read");
+          tool_text(
+            id,
+            format!("記憶を読めなかった。記憶もノートも見つからない: [[{target}]]"),
+            true,
+          )
+        }
+        Err(LinkError::Ambiguous(candidates)) => {
+          record.refuse("ambiguous");
+          tool_text(id, recall::render_candidates(&target, &candidates), true)
+        }
+        Err(LinkError::Store(e)) => {
+          record.refuse("read");
+          tool_text(id, format!("記憶を読めなかった。{e}"), true)
+        }
+      }
+    }
+  }
+}
+
+/// 元にしたノートの名前の並びを読む。無いか null なら空の並びにする。
+/// Reads the list of source note names; absent or null is an empty list.
+fn sources_arg(arguments: &Value) -> Result<Vec<&str>, String> {
+  let wrong = || "sources は文字列の並びで渡すこと。".to_string();
+  match arguments.get("sources") {
+    None | Some(Value::Null) => Ok(Vec::new()),
+    Some(Value::Array(items)) => items.iter().map(|v| v.as_str().ok_or_else(wrong)).collect(),
+    Some(_) => Err(wrong()),
+  }
+}
+
+fn call_draft(
+  ctx: &Context,
+  drafts: &Drafts,
+  id: &Value,
+  record: &mut CallRecord,
+  arguments: &Value,
+) -> Value {
+  let parsed = (|| {
+    check_known_args(arguments, &["title", "body", "sources"])?;
+    Ok::<_, String>(NewDraft {
+      title: required_arg(arguments, "title")?,
+      body: required_arg(arguments, "body")?,
+      sources: sources_arg(arguments)?,
+    })
+  })();
+  let new_draft = match parsed {
+    Ok(new_draft) => new_draft,
+    Err(reason) => {
+      record.refuse("input");
+      return tool_text(id, format!("下書きを置けなかった。{reason}"), true);
+    }
+  };
+  let today = (ctx.today)();
+  // 拒否したときも、題名が検査を通っていれば、どのファイルを置こうとしたかを記録に出す。本文は出さない。
+  // A refusal is logged with the file it was aimed at when the title passed its check; the body never is.
+  record.path = draft::stem_of(&today, new_draft.title)
+    .ok()
+    .map(|stem| format!("{stem}.md"));
+  match draft::place(drafts, &today, &new_draft) {
+    Ok(file_name) => {
+      let text = format!(
+        "下書きを置いた。既に在るファイルは変えていない。\nfile: {file_name}\n下書きをノートにするかどうかは、利用者が決める。"
+      );
+      record.path = Some(file_name);
+      tool_text(id, text, false)
+    }
+    Err(refused) => {
+      record.refuse(refused.error.kind());
+      // 作ったファイルを消せずに残したときは、残ったファイルの名前を、この呼び出しの 1 行の記録に出す。
+      // A file left behind by the cleanup is named in this call's one log line.
+      if let Some(left) = refused.left {
+        record.left = true;
+        record.path = Some(left);
+      }
+      tool_text(id, format!("下書きを置けなかった。{}", refused.error), true)
     }
   }
 }
@@ -433,15 +634,23 @@ pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
           "protocolVersion": protocol,
           "capabilities": { "tools": {} },
           "serverInfo": { "name": "claudia-memory", "version": env!("CARGO_PKG_VERSION") },
-          "instructions": INSTRUCTIONS
+          "instructions": instructions(ctx.store)
         }),
       )
     }
     "ping" => ok(id, json!({})),
-    "tools/list" => ok(
-      id,
-      json!({ "tools": [recall_definition(), remember_definition(), revise_definition(), propose_definition()] }),
-    ),
+    "tools/list" => {
+      let mut tools = vec![
+        recall_definition(ctx.store),
+        remember_definition(),
+        revise_definition(),
+        propose_definition(),
+      ];
+      if ctx.store.drafts().is_some() {
+        tools.push(draft_definition());
+      }
+      ok(id, json!({ "tools": tools }))
+    }
     "tools/call" => {
       let name = params.get("name").and_then(Value::as_str).unwrap_or("");
       let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -451,6 +660,14 @@ pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
         TOOL_REMEMBER => call_remember(ctx, id, &mut record, &arguments),
         TOOL_REVISE => call_revise(ctx, id, &mut record, &arguments),
         TOOL_PROPOSE => call_propose(ctx, id, &mut record, &arguments),
+        // 置き場を渡していなければ、知らないツールと同じに扱う。 / Without a drafts folder, as if unknown.
+        TOOL_DRAFT => match ctx.store.drafts() {
+          Some(drafts) => call_draft(ctx, drafts, id, &mut record, &arguments),
+          None => {
+            record.refuse("not-configured");
+            error(id, -32602, &format!("unknown tool: {name}"))
+          }
+        },
         _ => {
           record.refuse("unknown-tool");
           error(id, -32602, &format!("unknown tool: {name}"))
@@ -467,4 +684,24 @@ pub fn handle(ctx: &Context, message: &Value) -> Option<Value> {
 /// JSON として読めなかった行への返事。 / The reply to a line that is not valid JSON.
 pub fn parse_error() -> Value {
   error(&Value::Null, -32700, "parse error")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_file_left_by_the_draft_cleanup_stays_inside_the_one_line_of_the_call() {
+    let mut record = CallRecord::new();
+    record.refuse("symlink");
+    record.left = true;
+    record.path = Some("Draft-20261218-題 名.md".to_string());
+    assert_eq!(
+      record.line(TOOL_DRAFT),
+      "tool=claudia_memory_draft result=refused reason=symlink left=yes path=Draft-20261218-題 名.md"
+    );
+    // 残さなかったときは、項目を出さない / Nothing left, no item
+    record.left = false;
+    assert!(!record.line(TOOL_DRAFT).contains("left="));
+  }
 }
