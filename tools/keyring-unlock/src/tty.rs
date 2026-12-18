@@ -46,18 +46,61 @@ pub fn read_password(prompt: &str) -> io::Result<Vec<u8>> {
     return Err(io::Error::last_os_error());
   }
 
-  // 1 バイトずつ読み、改行で止める。バッファ付きの読み出しで余計な複製を作らないためである
-  // Read byte by byte up to the newline, so no buffered reader keeps an extra copy
-  let mut password = Vec::new();
+  let password = read_secret_line(&mut &tty);
+  drop(guard);
+  password
+}
+
+/// 1 バイトずつ読み、改行で止める。バッファ付きの読み出しで余計な複製を作らないためである。
+/// 改行の前に EOF が来たら、途中まで読んだ分を消してから `UnexpectedEof` を返す(解除の呼び出しは送らない)。
+/// 容量を先に取るのは、伸びるたびに古い領域が塗られずに残るのを減らすためである。
+/// Reads byte by byte up to the newline, so no buffered reader keeps an extra copy. EOF before the
+/// newline wipes what was read and returns `UnexpectedEof`, so no unlock call is sent. The capacity
+/// is reserved up front so that growing the buffer leaves fewer unwiped old allocations behind.
+fn read_secret_line(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+  let mut password = Vec::with_capacity(256);
   let mut byte = [0u8; 1];
-  let mut reader = &tty;
   loop {
-    match reader.read(&mut byte)? {
-      0 => break,
-      _ if byte[0] == b'\n' => break,
+    let n = match reader.read(&mut byte) {
+      Ok(n) => n,
+      Err(e) => {
+        keyring_unlock::wipe(&mut password);
+        return Err(e);
+      }
+    };
+    match n {
+      0 => {
+        keyring_unlock::wipe(&mut password);
+        return Err(io::Error::new(
+          io::ErrorKind::UnexpectedEof,
+          "改行の前に入力が終わった(EOF)",
+        ));
+      }
+      _ if byte[0] == b'\n' => return Ok(password),
       _ => password.push(byte[0]),
     }
   }
-  drop(guard);
-  Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_line_ending_in_newline_is_returned_without_it() {
+    let mut input: &[u8] = b"dummy-secret\nrest";
+    assert_eq!(read_secret_line(&mut input).unwrap(), b"dummy-secret");
+  }
+
+  #[test]
+  fn eof_before_newline_is_an_error_not_a_short_password() {
+    let mut input: &[u8] = b"dummy-part";
+    let err = read_secret_line(&mut input).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    let mut empty: &[u8] = b"";
+    assert_eq!(
+      read_secret_line(&mut empty).unwrap_err().kind(),
+      io::ErrorKind::UnexpectedEof
+    );
+  }
 }

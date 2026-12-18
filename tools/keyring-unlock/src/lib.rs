@@ -2,9 +2,12 @@
 //! Unlocks the gnome-keyring login collection through the internal D-Bus method
 //! `UnlockWithMasterPassword` (Issue #966).
 //!
-//! 鍵束の常駐には、プロパティの取得の途中で落ちる既知の不具合がある(上流の #203 と #206)。
-//! 常駐を落とす形を避けるため、次の 3 つを守る。
-//! The keyring daemon has known crashes while answering property reads (upstream #203 and #206).
+//! 鍵束の常駐には、上流に報告された既知の不具合が 2 つある。#203 では、プロパティの取得の要求を出した
+//! 呼び出し元が返事の前に切断すると、常駐が落ちる。#206 では、新しい接続の最初の呼び出しが呼び出し元の
+//! 登録より先に処理されると、常駐が `OpenSession` の中で落ちる。常駐を落とす形を避けるため、次の 3 つを守る。
+//! The keyring daemon has two known crashes upstream: #203 aborts when a caller that asked for a
+//! property disconnects before the reply; #206 aborts inside `OpenSession` when a new connection's
+//! first call is handled before the caller is registered.
 //! To avoid the shapes of calls that trigger them, this module keeps three rules:
 //!
 //! 1. 1 回の起動で、接続は 1 本だけ使う(`run` は渡された 1 本の `Channel` にすべての呼び出しを載せる)。
@@ -65,6 +68,9 @@ enum Failure {
   Reply { name: String, message: String },
   /// 返事を読めなかった、または接続が切れた / The reply could not be read, or the connection dropped
   Transport(String),
+  /// 返事を待つ間に SIGHUP か SIGTERM が届いた。返事は受け取ったが、次の要求は送らない
+  /// SIGHUP or SIGTERM arrived while waiting; the reply was received, but no further request is sent
+  Interrupted,
 }
 
 impl Failure {
@@ -79,6 +85,9 @@ impl Failure {
     match self {
       Failure::Reply { name, message } => format!("{name}: {message}"),
       Failure::Transport(reason) => reason.clone(),
+      Failure::Interrupted => {
+        "SIGHUP か SIGTERM を受け取ったので、返事を受け取ってから止まる".to_string()
+      }
     }
   }
 }
@@ -89,16 +98,32 @@ struct Caller<'a> {
   channel: &'a Channel,
   warn_after: Duration,
   warned: Cell<bool>,
+  /// SIGHUP か SIGTERM を受け取り、止まると決めた / Stopping after a SIGHUP or SIGTERM
+  interrupted: bool,
   err: &'a mut dyn Write,
 }
 
 impl Caller<'_> {
   fn call(&mut self, msg: Message) -> Result<Message, Failure> {
-    let serial = self
+    // シグナルで止まると決めた後は、次の要求を送らない / Once stopping on a signal, send nothing more
+    if self.interrupted {
+      return Err(Failure::Interrupted);
+    }
+    // 要求を送る前から返事を受け取るまで、SIGHUP(SSH の切断)と SIGTERM で死なないようにする。
+    // 死ぬと、要求を出したまま切断することになる(#203 の道)。SIGINT(Ctrl-C)は止めない
+    // From before sending until the reply arrives, SIGHUP (SSH hang-up) and SIGTERM cannot kill us;
+    // dying there would disconnect with the request pending (the #203 path). SIGINT is left alone.
+    let hold = SignalHold::new();
+    let sent = self
       .channel
       .send(msg)
-      .map_err(|()| Failure::Transport("要求を送れなかった".to_string()))?;
-    let mut reply = self.wait_reply(serial)?;
+      .map_err(|()| Failure::Transport("要求を送れなかった".to_string()));
+    let reply = sent.and_then(|serial| self.wait_reply(serial));
+    if hold.release() {
+      self.interrupted = true;
+      return Err(Failure::Interrupted);
+    }
+    let mut reply = reply?;
     if reply.msg_type() == MessageType::Error {
       let error = reply.as_result().err();
       let name = error
@@ -127,7 +152,8 @@ impl Caller<'_> {
         let _ = writeln!(
           self.err,
           "keyring-unlock: 鍵束の常駐が {} 秒応答しない。返事を待ち続ける \
-           (Ctrl-C で止められるが、返事の前に止めると常駐を落としうる)",
+           (SSH の切断と SIGTERM では、返事を受け取ってから止まる。Ctrl-C では止まるが、\
+           返事の前に止めると常駐を落としうる)",
           self.warn_after.as_secs()
         );
       }
@@ -217,6 +243,47 @@ pub fn introspection_has_unlock(xml: &str) -> bool {
   block.contains(&format!("<method name=\"{UNLOCK_METHOD}\""))
 }
 
+/// 要求を送ってから返事を受け取るまで、SIGHUP と SIGTERM を止めておく(`pthread_sigmask`)。
+/// 止めている間に届いたシグナルは保留されるので、`poll` も割り込まれない。
+/// Holds SIGHUP and SIGTERM (`pthread_sigmask`) from sending a request until its reply arrives.
+/// A signal arriving meanwhile stays pending, so `poll` is not interrupted either.
+struct SignalHold {
+  set: libc::sigset_t,
+  old: libc::sigset_t,
+}
+
+impl SignalHold {
+  fn new() -> SignalHold {
+    unsafe {
+      let mut set: libc::sigset_t = std::mem::zeroed();
+      let mut old: libc::sigset_t = std::mem::zeroed();
+      libc::sigemptyset(&mut set);
+      libc::sigaddset(&mut set, libc::SIGHUP);
+      libc::sigaddset(&mut set, libc::SIGTERM);
+      libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+      SignalHold { set, old }
+    }
+  }
+
+  /// 止めていた間に届いたシグナルを取り出して捨て、元の扱いに戻す。届いていたかを返す。
+  /// Takes and drops any signal that arrived while held, restores the old mask, and says whether one came.
+  fn release(self) -> bool {
+    unsafe {
+      let mut pending: libc::sigset_t = std::mem::zeroed();
+      libc::sigpending(&mut pending);
+      let arrived = libc::sigismember(&pending, libc::SIGHUP) == 1
+        || libc::sigismember(&pending, libc::SIGTERM) == 1;
+      let now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+      };
+      while arrived && libc::sigtimedwait(&self.set, std::ptr::null_mut(), &now) > 0 {}
+      libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut());
+      arrived
+    }
+  }
+}
+
 /// 本体の流れ。終了コードを返す。`read_password` は鍵束がロックされていて、内部の口が在るときだけ呼ぶ。
 /// The whole flow; returns the exit code. `read_password` is called only when the collection is
 /// locked and the internal method exists.
@@ -232,6 +299,7 @@ pub fn run(
     channel,
     warn_after,
     warned: Cell::new(false),
+    interrupted: false,
     err,
   };
   let code = flow(&mut caller, mode, read_password, out);
@@ -294,20 +362,33 @@ fn flow(
     Err(f) => return fail(caller, "解除の後の Locked を読めなかった", &f),
   };
   let _ = writeln!(out, "Locked(解除の後): {after}");
+  // 成否は解除の後の Locked だけで決める。呼び出しがエラーを返しても、解除されていれば成功とし、
+  // エラーは警告として出す(例: 利用者が同じ時に画面の窓で解除した)
+  // Success is decided by the Locked read after the attempt alone. If the calls failed but the
+  // collection is unlocked (say, the user unlocked it in the GUI meanwhile), warn and succeed.
   match (unlocked, after) {
-    (Ok(()), false) => {
+    (result, false) => {
+      if let Err(f) = result {
+        let _ = writeln!(
+          caller.err,
+          "keyring-unlock: 警告: 解除の呼び出しはエラーを返したが、鍵束は解除されている: {}",
+          f.describe()
+        );
+      }
       let _ = writeln!(out, "鍵束(login)を解除した");
       EXIT_UNLOCKED
     }
-    (result, _) => {
+    (result, true) => {
+      // パスワードの違いを疑えるのは、常駐がエラーの返事を返したときだけ
+      // A wrong password is only suspected when the daemon answered with an error
       let reason = match result {
-        Err(f) => f.describe(),
-        Ok(()) => "常駐はエラーを返さなかったが、Locked が true のまま".to_string(),
+        Err(f @ Failure::Reply { .. }) => {
+          format!("(パスワードが違う可能性がある): {}", f.describe())
+        }
+        Err(f) => format!(": {}", f.describe()),
+        Ok(()) => ": 常駐はエラーを返さなかったが、Locked が true のまま".to_string(),
       };
-      let _ = writeln!(
-        caller.err,
-        "keyring-unlock: 解除できなかった(パスワードが違う可能性がある): {reason}"
-      );
+      let _ = writeln!(caller.err, "keyring-unlock: 解除できなかった{reason}");
       EXIT_LOCKED
     }
   }
@@ -331,7 +412,7 @@ fn fail(caller: &mut Caller, what: &str, failure: &Failure) -> u8 {
 /// libdbus が送信のために持った複製は消せないので、ここで消せるのは自分の分だけである。
 /// Overwrites our copy of the password with zeros (volatile, so it is not optimised away).
 /// The copy libdbus made for sending is out of reach; this only clears our own.
-fn wipe(buf: &mut [u8]) {
+pub fn wipe(buf: &mut [u8]) {
   for b in buf.iter_mut() {
     unsafe { std::ptr::write_volatile(b, 0) };
   }

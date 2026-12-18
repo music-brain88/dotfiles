@@ -125,6 +125,8 @@ struct FakeConfig {
   serve_internal: bool,
   /// 返事の前に待つ時間 / Delay before each reply
   delay: Duration,
+  /// 正しいパスワードで解除した後も、エラーを返す / Unlock on the right password, yet reply with an error
+  error_on_unlock: bool,
 }
 
 impl FakeConfig {
@@ -134,6 +136,7 @@ impl FakeConfig {
       introspect_internal: true,
       serve_internal: true,
       delay: Duration::ZERO,
+      error_on_unlock: false,
     }
   }
   fn unlocked() -> FakeConfig {
@@ -150,6 +153,9 @@ struct Record {
   calls: Vec<(String, String)>,
   /// 期待と違った引数の記録。空なら、ワイヤの形は期待どおり / Argument mismatches; empty means the wire shape matched
   mismatches: Vec<String>,
+  /// 遅らせた返事を送る時に、呼び出し元がまだバスにつながっていたか
+  /// Whether the caller was still on the bus when each delayed reply was sent
+  alive_at_reply: Vec<bool>,
 }
 
 /// 偽の Secret Service。呼ばれた順と引数の食い違いを記録する。
@@ -200,6 +206,23 @@ impl FakeKeyring {
         record_in.lock().unwrap().calls.push((sender, member));
         if !config.delay.is_zero() {
           thread::sleep(config.delay);
+          // 返事の前に切断されていないかを、バスの NameHasOwner で確かめる
+          // Ask the bus (NameHasOwner) whether the caller disconnected before the reply
+          let sender = msg.sender().map(|s| s.to_string()).unwrap_or_default();
+          let ask = Message::new_method_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+          )
+          .unwrap()
+          .append1(sender);
+          let alive = channel
+            .send_with_reply_and_block(ask, Duration::from_secs(5))
+            .ok()
+            .and_then(|r| r.read1::<bool>().ok())
+            .unwrap_or(false);
+          record_in.lock().unwrap().alive_at_reply.push(alive);
         }
         let reply = respond(&msg, &config, &mut locked, &record_in);
         channel.send(reply).unwrap();
@@ -285,7 +308,15 @@ fn respond(
         {
           if value == DUMMY_PASSWORD {
             *locked = false;
-            msg.method_return()
+            if config.error_on_unlock {
+              error_reply(
+                msg,
+                "org.example.Fake.Failed",
+                "unlocked, but the call failed",
+              )
+            } else {
+              msg.method_return()
+            }
           } else {
             error_reply(
               msg,
@@ -515,4 +546,55 @@ fn binary_rejects_unknown_arguments() {
   let output = bus.run_binary(&["--bogus"]);
   assert_eq!(output.status.code(), Some(EXIT_ERROR.into()), "{output:?}");
   assert!(String::from_utf8_lossy(&output.stderr).contains("使い方"));
+}
+
+#[test]
+fn unlock_call_error_with_unlocked_after_is_a_success_with_a_warning() {
+  // 例: 利用者が同じ時に画面の窓で解除した。成否は解除の後の Locked で決める
+  // e.g. the user unlocked it in the GUI meanwhile; success follows the Locked read afterwards
+  let config = FakeConfig {
+    error_on_unlock: true,
+    ..FakeConfig::locked()
+  };
+  let o = run_flow(config, Mode::Unlock, DUMMY_PASSWORD, NO_WARN);
+  assert_eq!(o.code, EXIT_UNLOCKED, "err: {}", o.err);
+  assert!(o.out.contains("Locked(解除の後): false"), "{}", o.out);
+  assert!(o.out.contains("解除した"), "{}", o.out);
+  assert_eq!(o.err.lines().count(), 1, "{}", o.err);
+  assert!(
+    o.err.contains("警告") && o.err.contains("org.example.Fake.Failed"),
+    "{}",
+    o.err
+  );
+}
+
+#[test]
+fn sighup_while_waiting_keeps_the_process_until_the_reply() {
+  // SSH の切断(SIGHUP)が返事を待つ間に届いても、本体は返事を受け取ってから止まる
+  // A hang-up while waiting does not kill the process before the reply arrives
+  let bus = TestBus::start();
+  let config = FakeConfig {
+    delay: Duration::from_millis(1500),
+    ..FakeConfig::locked()
+  };
+  let fake = FakeKeyring::start(&bus, config);
+  let child = Command::new(env!("CARGO_BIN_EXE_keyring-unlock-dbus"))
+    .arg("--check")
+    .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+    .env("XDG_RUNTIME_DIR", &bus.dir)
+    .env_remove("DBUS_STARTER_ADDRESS")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  thread::sleep(Duration::from_millis(500));
+  // 送り先は、このテストが起動した子の PID だけ / Signals only the child this test started
+  unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+  let output = child.wait_with_output().unwrap();
+  let record = fake.finish();
+  assert_eq!(record.alive_at_reply, [true], "{record:?}");
+  assert_eq!(members(&record), ["Get"]);
+  assert_eq!(output.status.code(), Some(EXIT_ERROR.into()), "{output:?}");
+  assert!(String::from_utf8_lossy(&output.stderr).contains("SIGHUP"));
 }
