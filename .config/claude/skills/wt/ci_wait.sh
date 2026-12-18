@@ -125,12 +125,40 @@
 #     waiting: passed=<n> failed=<n> pending=<n>
 #     head moved: <old sha> -> <new sha>
 #   At the end: the failed checks' names, when there are any; the pending
-#   checks' names, on timeout; and last, the result line.
+#   checks' names, on timeout; one meaning line; one checks line; and last, the
+#   result line.
 #   最後に、失敗した check があればその名前、時間切れなら未完の check の名前、
-#   そして最後の行に結果の行を出す。
+#   意味の行、数えた check の行、そして最後の行に結果の行を出す。
 #     failed: <name>, <name>
 #     pending: <name>, <name>
+#     meaning: <what the result means / 結果の意味>
+#     checks: <name>=<conclusion>, <name>=<conclusion>
 #     result=<pass|fail|no_checks|timeout|api_error|head_changed> passed=<n> failed=<n> pending=<n> head=<sha>
+#   meaning: and checks: are always written, just before the result line, so a
+#   worker that reads only the end of the output sees what the result means
+#   and which checks were counted (#963). meaning: is a fixed sentence for each
+#   result (head_changed says it is not a CI failure; timeout, no_checks and
+#   api_error say that pass or fail is not decided). checks: lists every
+#   check counted in the counts of the result line, in name order, as
+#   <name>=<conclusion> joined by ", ": the conclusion of a check run
+#   (success, failure, skipped, ...), the state of a status, or "pending" for
+#   a check that has not finished; a skipped check is listed as <name>=skipped.
+#   When no check was counted (no poll succeeded, nothing was registered, or
+#   the base commit's checks could not be read) the line is "checks: (none)",
+#   not omitted, so a reader can tell "none" from "not written". The last line
+#   and the exit code are the contract; the lines before them are for reading.
+#   meaning: と checks: は、結果の行の直前に必ず出す。出力の終わりだけを読む
+#   worker が、結果の意味と数えた check を読めるようにするためである(#963)。
+#   meaning: は結果ごとに決まった文で、head_changed は CI の失敗でないことを、
+#   timeout・no_checks・api_error は成否が決まっていないことを言う。checks: は
+#   結果の行の数に数えた check をすべて、名前の順に <名前>=<結論> を ", " で
+#   つないで並べる。結論は check run の conclusion(success・failure・skipped
+#   など)、status の state、または未完の check の "pending" で、skipped の check
+#   も <名前>=skipped で並べる。数えた check が 1 つも無いとき(問い合わせが
+#   1 度も成功していない、何も登録されていない、基準のコミットの check を
+#   読めなかった)は "checks: (none)" とし、行は省かない。読み手が「無い」と
+#   「書かれなかった」を区別できるようにするためである。最後の 1 行と終了コード
+#   が契約で、その前の行は読むためのものである。
 #   head= is the first 7 digits of the commit the result is about, so a reader
 #   can tell when an old commit was judged ("unknown" when no poll succeeded).
 #   On api_error and timeout the counts and head are those of the last poll
@@ -245,11 +273,15 @@ tick() {
 
 # 3. One poll / 1 回の問い合わせ
 # Sorts every check of the PR's latest commit into pass / fail / pending and
-# writes "<bucket>\t<name>" lines. Check runs are named "<workflow>/<job>" when
-# they belong to a workflow run, as gh pr checks shows them.
+# writes "<bucket>\t<name>\t<conclusion>" lines, ordered by name. The
+# conclusion is the check run's conclusion, the status's state, or "pending"
+# for a check that has not finished. Check runs are named "<workflow>/<job>"
+# when they belong to a workflow run, as gh pr checks shows them.
 # PR の最新のコミットの check を pass・fail・pending に分け、
-# "<bucket>\t<name>" の行を書く。ワークフローの run に属する check run は、
-# gh pr checks の表示と同じ "<ワークフロー>/<ジョブ>" の名前にする。
+# "<bucket>\t<name>\t<conclusion>" の行を名前の順に書く。conclusion は check run
+# の結論か status の state で、未完の check は "pending" にする。ワークフローの
+# run に属する check run は、gh pr checks の表示と同じ
+# "<ワークフロー>/<ジョブ>" の名前にする。
 # shellcheck disable=SC2016 # $cr, $st and $wr are jq variables / jq の変数
 classify='
 def passing: . == "success" or . == "neutral" or . == "skipped";
@@ -261,21 +293,26 @@ def passing: . == "success" or . == "neutral" or . == "skipped";
        name: ((if $workflow[$suite] then $workflow[$suite] + "/" else "" end) + .name),
        bucket: (if .status != "completed" then "pending"
                 elif (.conclusion | passing) then "pass"
-                else "fail" end)}] as $checks
-| ($checks[],
+                else "fail" end),
+       conclusion: (if .status != "completed" then "pending"
+                    else (.conclusion // "unknown") end)}] as $checks
+| [$checks[],
    ($st[].statuses[]?
     | {name: .context,
        bucket: (if .state == "success" then "pass"
                 elif .state == "pending" then "pending"
-                else "fail" end)}),
+                else "fail" end),
+       conclusion: (.state // "unknown")}),
    ($runs[]
     | (.check_suite_id | tostring) as $suite
     | [$checks[] | select(.suite == $suite) | .bucket] as $mine
     | if .status != "completed" then
-        (if ($mine | any(. == "pending")) then empty else {name, bucket: "pending"} end)
+        (if ($mine | any(. == "pending")) then empty
+         else {name, bucket: "pending", conclusion: "pending"} end)
       elif (.conclusion | passing) or ($mine | any(. == "fail")) then empty
-      else {name, bucket: "fail"} end))
-| [.bucket, .name] | @tsv
+      else {name, bucket: "fail", conclusion: (.conclusion // "unknown")} end)]
+| sort_by(.name)[]
+| [.bucket, .name, .conclusion] | @tsv
 '
 
 api_reason=''
@@ -359,12 +396,17 @@ failed=0
 pending=0
 failed_names=''
 pending_names=''
+# checks_list: every counted check as "<name>=<conclusion>", in name order
+# checks_list: 数えた check をすべて "<名前>=<結論>" で、名前の順に並べたもの
+checks_list=''
 
-# count: reads $work/items.tsv into the counts / $work/items.tsv を数える
+# count: reads $work/items.tsv into the counts and checks_list
+# count: $work/items.tsv を数えて、数と checks_list にする
 count() {
-  local bucket name
-  passed=0 failed=0 pending=0 failed_names='' pending_names=''
-  while IFS=$'\t' read -r bucket name; do
+  local bucket name conclusion
+  passed=0 failed=0 pending=0 failed_names='' pending_names='' checks_list=''
+  while IFS=$'\t' read -r bucket name conclusion; do
+    checks_list+="${checks_list:+, }$name=$conclusion"
     case "$bucket" in
       pass)
         passed=$((passed + 1))
@@ -381,10 +423,30 @@ count() {
   done <"$work/items.tsv"
 }
 
+# meaning <result>: what the result means, in one line, for a reader who has
+# not read the contract at the top of this file (#963)
+# meaning <result>: 結果の意味を 1 行で。先頭の契約を読んでいない読み手のため(#963)
+meaning() {
+  case "$1" in
+    pass) echo "基準のコミットの check が全部完了し、失敗は無い" ;;
+    fail) echo "基準のコミットの check に失敗が在る。failed: の行を読む" ;;
+    head_changed) echo "CI の失敗ではない。PR の最新のコミットが基準のコミットから動いた。新しいコミットを待つなら呼び直す" ;;
+    timeout) echo "成否は決まっていない。上限までに check が終わらなかった" ;;
+    no_checks) echo "成否は決まっていない。check が 1 つも登録されなかった" ;;
+    api_error) echo "成否は決まっていない。GitHub の API を読めなかった" ;;
+  esac
+}
+
 # finish <result> <exit code>
+# The last stdout line and the exit code are the contract; the lines before
+# them (failed:, pending:, meaning:, checks:) are for the reader.
+# stdout の最後の 1 行と終了コードが契約で、その前の行(failed:・pending:・
+# meaning:・checks:)は読み手のためにある。
 finish() {
   [ "$failed" -eq 0 ] || echo "failed: $failed_names"
   [ "$1" != timeout ] || [ "$pending" -eq 0 ] || echo "pending: $pending_names"
+  echo "meaning: $(meaning "$1")"
+  echo "checks: ${checks_list:-(none)}"
   echo "result=$1 passed=$passed failed=$failed pending=$pending head=${sha:0:7}"
   exit "$2"
 }
