@@ -90,7 +90,7 @@
   },
 
   "hyprland/window": {
-    "format": " {}",
+    "format": "\uf2d0 {}", // nf-fa-window_maximize
     "max-length": 50,
     "separate-outputs": true,
   },
@@ -110,7 +110,7 @@
   },
 
   "hyprland/language": {
-    "format": " {}",
+    "format": "\uf11c {}", // nf-fa-keyboard
     "format-en": "US",
     "format-ja": "JP",
     "keyboard-name": "at-translated-set-2-keyboard",
@@ -123,8 +123,8 @@
   },
 
   "clock": {
-    "format": " {:%H:%M}",
-    "format-alt": " {:%Y-%m-%d}",
+    "format": "\uf017 {:%H:%M}", // nf-fa-clock
+    "format-alt": "\uf073 {:%Y-%m-%d}", // nf-fa-calendar
     "tooltip-format": "<tt><small>{calendar}</small></tt>",
     "calendar": {
       "mode": "year",
@@ -194,7 +194,7 @@
     "return-type": "json",
     "max-length": 40,
     "format-icons": {
-      "spotify": "",
+      "spotify": "\uf1bc", // nf-fa-spotify
       "default": "🎜",
     },
     "escape": true,
@@ -203,25 +203,25 @@
   },
 
   "cpu": {
-    "format": " {usage}%",
+    "format": "\uf2db {usage}%", // nf-fa-microchip
     "tooltip": true,
     "interval": 1,
   },
 
   "memory": {
-    "format": " {}%",
+    "format": "\uf0c9 {}%", // nf-fa-bars
     "interval": 1,
   },
 
   "temperature": {
     "critical-threshold": 80,
     "format": "{icon} {temperatureC}°C",
-    "format-icons": ["", "", ""],
+    "format-icons": ["\uf2cb", "\uf2c9", "\uf2c7"], // nf-fa-thermometer_empty / _half / _full
   },
 
   "backlight": {
     "format": "{icon} {percent}%",
-    "format-icons": ["", "", "", "", "", "", "", "", ""],
+    "format-icons": ["\uf185"], // nf-fa-sun
     "on-scroll-up": "brightnessctl set +5%",
     "on-scroll-down": "brightnessctl set 5%-",
   },
@@ -233,17 +233,17 @@
       "critical": 15,
     },
     "format": "{icon} {capacity}%",
-    "format-charging": " {capacity}%",
-    "format-plugged": " {capacity}%",
+    "format-charging": "\uf0e7 {capacity}%", // nf-fa-bolt
+    "format-plugged": "\uf1e6 {capacity}%", // nf-fa-plug
     "format-alt": "{icon} {time}",
-    "format-icons": ["", "", "", "", ""],
+    "format-icons": ["\uf244", "\uf243", "\uf242", "\uf241", "\uf240"], // nf-fa-battery_empty .. _full
   },
 
   "network": {
-    "format-wifi": " {essid} ({signalStrength}%)",
-    "format-ethernet": " {ipaddr}/{cidr}",
-    "tooltip-format": " {ifname} via {gwaddr}",
-    "format-linked": " {ifname} (No IP)",
+    "format-wifi": "\uf1eb {essid} ({signalStrength}%)", // nf-fa-wifi
+    "format-ethernet": "\udb80\ude00 {ipaddr}/{cidr}", // nf-md-ethernet
+    "tooltip-format": "{ifname} via {gwaddr}",
+    "format-linked": "\udb80\ude00 {ifname} (No IP)",
     "format-disconnected": "⚠ Disconnected",
     "format-alt": "{ifname}: {ipaddr}/{cidr}",
     "on-click-right": "nm-connection-editor",
@@ -252,26 +252,26 @@
   "pulseaudio": {
     "format": "{icon} {volume}%",
     "format-bluetooth": "{icon} {volume}% {format_source}",
-    "format-bluetooth-muted": " {icon} {format_source}",
-    "format-muted": " {format_source}",
-    "format-source": " {volume}%",
-    "format-source-muted": "",
+    "format-bluetooth-muted": "\ueee8 {icon} {format_source}",
+    "format-muted": "\ueee8 {format_source}", // nf-fa-volume_xmark
+    "format-source": "\uf130 {volume}%", // nf-fa-microphone
+    "format-source-muted": "\uf131", // nf-fa-microphone_slash
     "format-icons": {
-      "headphone": "",
-      "hands-free": "",
-      "headset": "",
-      "phone": "",
-      "portable": "",
-      "car": "",
-      "default": ["", "", ""],
+      "headphone": "\uf025", // nf-fa-headphones
+      "hands-free": "\uf025",
+      "headset": "\uf025",
+      "phone": "\uf095", // nf-fa-phone
+      "portable": "\uf095",
+      "car": "\uf1b9", // nf-fa-car
+      "default": ["\uf026", "\uf027", "\uf028"], // nf-fa-volume_off / _down / _up
     },
     "on-click": "pavucontrol",
   },
 
   "pulseaudio#microphone": {
     "format": "{format_source}",
-    "format-source": " {volume}%",
-    "format-source-muted": "",
+    "format-source": "\uf130 {volume}%", // nf-fa-microphone
+    "format-source-muted": "\uf131", // nf-fa-microphone_slash
     "on-click": "pavucontrol",
     "on-scroll-up": "wpctl set-volume -l 1 @DEFAULT_AUDIO_SOURCE@ 5%+",
     "on-scroll-down": "wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 5%-",
