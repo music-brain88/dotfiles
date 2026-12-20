@@ -241,9 +241,9 @@
 
   "network": {
     "format-wifi": "\uf1eb {essid} ({signalStrength}%)", // nf-fa-wifi
-    "format-ethernet": "\uf0e8 {ipaddr}/{cidr}", // nf-fa-sitemap
-    "tooltip-format": "\uf0e8 {ifname} via {gwaddr}",
-    "format-linked": "\uf0e8 {ifname} (No IP)",
+    "format-ethernet": "\udb80\ude00 {ipaddr}/{cidr}", // nf-md-ethernet
+    "tooltip-format": "{ifname} via {gwaddr}",
+    "format-linked": "\udb80\ude00 {ifname} (No IP)",
     "format-disconnected": "⚠ Disconnected",
     "format-alt": "{ifname}: {ipaddr}/{cidr}",
     "on-click-right": "nm-connection-editor",
