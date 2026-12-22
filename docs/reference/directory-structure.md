@@ -194,7 +194,7 @@ Home Manager の設定は `nix/modules/` の下でモジュールに分けてい
 | `herdr.nix` | herdr (agent multiplexer / tmux 後継) |
 | `neovim.nix` | Neovim + LSP + formatters |
 | `dev-tools.nix` | 開発ツール (Docker, AWS CLI, etc. — kubectl は k8s-tools.nix へ移動済み) |
-| `k8s-tools.nix` | Kubernetes 関連ツール (talosctl, kubectl, k9s, helm, sops, age) と、クラスタの外側のエッジ層を管理する Pulumi。k8s のツールはこのモジュールに集約する |
+| `k8s-tools.nix` | Kubernetes 関連ツール (talosctl, kubectl, k9s, helm, fluxcd, sops, age) と、クラスタの外側のエッジ層を管理する Pulumi。k8s のツールはこのモジュールに集約する |
 | `fonts.nix` | フォント |
 | `desktop.nix` | GUI 設定群 (hypr, waybar, wezterm, alacritty, wofi, gtk-3.0 の gtk.css, mako, mpd, ncmpcpp, fontconfig) と、`tools/wallpaper/` から描いた壁紙の配置 — native profile のみ |
 | `terminal-browser.nix` | terminal-browser (device-auth の承認ページを herdr の pane で開くブラウザ) と、その既定の挙動を止める設定 — native profile のみ |
