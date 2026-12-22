@@ -212,6 +212,7 @@ nix/modules/
 ├── terminal-browser.nix # terminal-browser（承認ページを herdr の pane で開く）— native profile のみ
 ├── claudia-memory.nix # claudia-memory の HTTP の口の常駐 — native profile のみ
 ├── cloudflared.nix # HTTP の口の前段の Cloudflare Tunnel の常駐 — native profile のみ
+├── compose-service.nix # 非公開のリポジトリの compose のサービスを常駐させるテンプレートのユニット — native profile のみ
 └── wsl.nix         # WSL 固有（Obsidian vault symlink, WezTerm/Alacritty 配布）— wsl profile のみ
 ```
 
@@ -259,7 +260,7 @@ Alacritty は両マシンとも併存期間中フォールバックとして設�
 
 `flake.nix` の `homeConfigurations` は 2 profile を持ち、`mise run nix:switch` がカーネル名から自動判別する:
 
-- **`archie`**（native）: 共通モジュール + `desktop.nix`（GUI 設定群）+ `terminal-browser.nix`（kitty graphics で描くブラウザ。WSL では描画できないので native のみ）+ `paru.nix`（AUR を devtools の chroot でビルドする paru の設定。WSL では systemd-nspawn が動く保証が無いので native のみ）+ `claudia-memory.nix`（AgentMemory を読み書きさせる HTTP の口の常駐。決めた 1 台だけで動かすので native のみ） + `cloudflared.nix`（その HTTP の口の前段に置く Cloudflare Tunnel の常駐。同じ 1 台で動かすので native のみ）
+- **`archie`**（native）: 共通モジュール + `desktop.nix`（GUI 設定群）+ `terminal-browser.nix`（kitty graphics で描くブラウザ。WSL では描画できないので native のみ）+ `paru.nix`（AUR を devtools の chroot でビルドする paru の設定。WSL では systemd-nspawn が動く保証が無いので native のみ）+ `claudia-memory.nix`（AgentMemory を読み書きさせる HTTP の口の常駐。決めた 1 台だけで動かすので native のみ） + `cloudflared.nix`（その HTTP の口の前段に置く Cloudflare Tunnel の常駐。同じ 1 台で動かすので native のみ） + `compose-service.nix`（非公開のリポジトリに置いた compose のサービスを常駐させるテンプレートのユニット。サービスを動かす機械でだけ要るので native のみ）
 - **`archie-wsl`**（wsl）: 共通モジュール + `wsl.nix`
   - `~/Documents/Obsidian` → Windows 側 vault への symlink を activation で生成（Claude Cowork / Obsidian Sync が vault の実体を Windows 側に要請するため）。これによりスキル群（session-log 等）はパス変更なしで両環境動作する
   - **vault 配置規約**: Obsidian Sync が同期するのは vault の中身と名前だけで、ローカルの置き場所は各端末で選ぶもの。この dotfiles では「Windows ホストでは `%USERPROFILE%\Documents\music.brain88` に配置する」を運用規約とし、`wsl.nix` はその規約をコード化している（見つからない場合は警告して skip、activation は落ちない）

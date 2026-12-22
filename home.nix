@@ -58,6 +58,9 @@ in
     # その前段の Cloudflare Tunnel も native 機だけ (Issue #911)
     # Native only: the Cloudflare Tunnel in front of it (Issue #911)
     ./nix/modules/cloudflared.nix
+    # 非公開のリポジトリの compose のサービスを常駐させるのも native 機だけ (Issue #980)
+    # Native only: the template unit for compose services from a private repository (Issue #980)
+    ./nix/modules/compose-service.nix
   ]
   ++ lib.optionals (profile == "wsl") [ ./nix/modules/wsl.nix ];
 
