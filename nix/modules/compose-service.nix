@@ -24,9 +24,7 @@ let
   # %h は home のパスに、%i はインスタンスの名前に、systemd が置き換える。
   # systemd expands %h to the home directory and %i to the instance name.
   serviceDir = "%h/workspace/hexagon-services/%i";
-  # --ansi never が無いと、行を消す制御文字がジャーナルに残る。
-  # Without --ansi never, erase-line control sequences end up in the journal.
-  compose = "${pkgs.docker}/bin/docker compose --ansi never";
+  compose = "${pkgs.docker}/bin/docker compose";
   # tailscale は OS (pacman) が入れる。system の tailscaled と版を揃えるために、Nix の物を使わない。
   # tailscale comes from the OS (pacman); the Nix one is not used so that it matches the system tailscaled.
   tailscale = "/usr/bin/tailscale";
@@ -102,6 +100,11 @@ in
       # every stop. ExecStopPost removes the stopped containers and the network afterwards; the leading `-`
       # keeps a failed clean-up (for example when the Docker daemon is already gone) from failing the unit.
       SuccessExitStatus = 130;
+      # 130 を成功に数えると、コンテナ自身が 130 で終わったときも成功になり、Restart=on-failure が働かなかった。
+      # RestartForceExitStatus を足すと、そのときは起こし直し、`systemctl --user stop` のときは起こし直さなかった。
+      # Counting 130 as success also covers a container that itself exits 130, and Restart=on-failure did not
+      # fire then. With RestartForceExitStatus that case restarts, while `systemctl --user stop` does not.
+      RestartForceExitStatus = 130;
       ExecStopPost = "-${compose} down";
 
       Restart = "on-failure";
