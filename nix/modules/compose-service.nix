@@ -54,6 +54,17 @@ let
       ${pkgs.coreutils}/bin/sleep ${toString waitInterval}
     done
   '';
+
+  # ExecStopPost は、ExecStartPre が失敗した回にも走る。その回は up を試みていないので、片付けない。片付けると、
+  # 手で起動した同じプロジェクトのコンテナを、このユニットが何もしていないのに消してしまう。
+  # systemd は、メインのプロセス (up) が始まった回にだけ EXIT_CODE を渡した (systemd 262 で確かめた)。
+  # ExecStopPost also runs when ExecStartPre failed. `up` was never attempted then, so nothing is cleaned up:
+  # otherwise containers of the same project started by hand would be removed by a unit that did nothing.
+  # systemd passed EXIT_CODE only when the main process (`up`) had started (observed with systemd 262).
+  cleanUp = pkgs.writeShellScript "compose-service-clean-up" ''
+    [ -n "''${EXIT_CODE:-}" ] || exit 0
+    exec ${compose} down
+  '';
 in
 {
   systemd.user.services."compose-service@" = {
@@ -92,12 +103,13 @@ in
       # 130 を成功に数えないと、止めるたびにユニットが失敗の状態になる。
       # ExecStop に down を書かない。書くと、SIGTERM を無視して 137 で終わるコンテナが在るときに、上の旗が
       # 137 を up の終了コードにして、止めるたびにユニットが失敗の状態になった。
-      # 止まった後のコンテナとネットワークは、ExecStopPost の down が消す。先頭の `-` は、Docker のデーモンが
+      # 止まった後のコンテナとネットワークは、ExecStopPost の down が消す (up を試みた回だけ。cleanUp を参照)。先頭の `-` は、Docker のデーモンが
       # 先に止まった場合などに、片付けの失敗でユニットを失敗の状態にしないためである。
       # On stop, systemd sends SIGTERM to `up`, which stopped every container and then exited 130; unless 130
       # counts as success, every stop leaves the unit failed. There is deliberately no `down` in ExecStop: with
       # the flag above, a container that ignores SIGTERM and exits 137 made `up` exit 137, failing the unit on
-      # every stop. ExecStopPost removes the stopped containers and the network afterwards; the leading `-`
+      # every stop. ExecStopPost removes the stopped containers and the network afterwards (only when `up` was
+      # attempted, see cleanUp); the leading `-`
       # keeps a failed clean-up (for example when the Docker daemon is already gone) from failing the unit.
       SuccessExitStatus = 130;
       # 130 を成功に数えると、コンテナ自身が 130 で終わったときも成功になり、Restart=on-failure が働かなかった。
@@ -105,7 +117,7 @@ in
       # Counting 130 as success also covers a container that itself exits 130, and Restart=on-failure did not
       # fire then. With RestartForceExitStatus that case restarts, while `systemctl --user stop` does not.
       RestartForceExitStatus = 130;
-      ExecStopPost = "-${compose} down";
+      ExecStopPost = "-${cleanUp}";
 
       Restart = "on-failure";
       RestartSec = 10;
