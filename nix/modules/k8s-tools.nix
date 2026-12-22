@@ -10,6 +10,7 @@
     kubectl # Kubernetes CLI
     k9s # Kubernetes TUI
     helm # Kubernetes package manager / パッケージ管理
+    fluxcd # Flux CLI (GitOps bootstrap / GitOps の導入と操作)
     sops # Secrets encryption for git-committed files / コミット前の秘密暗号化
     age # Encryption backend for SOPS / SOPS の暗号化バックエンド
     # Pulumi: クラスタの外側にある SaaS のエッジ層 (DNS・トンネルなど) の IaC。言語は TypeScript なので、
