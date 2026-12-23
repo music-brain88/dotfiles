@@ -8,16 +8,16 @@
 
 ```bash
 journalctl --user -t resource-recorder -b -1 -o json --no-pager | jq -r '
-  (.__REALTIME_TIMESTAMP | tonumber / 1000000 | localtime | strftime("%H:%M:%S")) as $t
+  (.__REALTIME_TIMESTAMP | tonumber / 1000000 | localtime | strftime("%Y-%m-%d %H:%M:%S")) as $t
   | (.MESSAGE | fromjson) as $m
   | [$t, $m.mode, ($m.why // [] | join("+")), "ram=\($m.ram.used_pct)%",
      "vram=\($m.gpu[0].used_pct // "-")%", "psi=\($m.psi.some10 // "-")"] | @tsv'
 ```
 
-この出力で、どの値が先に上がったかが分かる。次に、その時刻の内訳を読む。`--since` と `--until` には、上の出力で見つけた時刻を入れる。
+この出力で、どの値が先に上がったかが分かる。次に、その時刻の内訳を読む。`--since` と `--until` には、上の出力で見つけた時刻を、記録の日付を付けて入れる。`journalctl` は、日付の無い時刻を今日の時刻として読む。`-b -1` を付けても、この読み方は変わらない。
 
 ```bash
-journalctl --user -t resource-recorder -b -1 --since 18:35 --until 18:40 -o cat --no-pager | jq '
+journalctl --user -t resource-recorder -b -1 --since "2026-12-23 18:35" --until "2026-12-23 18:40" -o cat --no-pager | jq '
   {vram: [.gpu[]?.procs[] | "\(.mb)MiB \(.name) (\(.unit))"],
    cgroup: [.cg[] | "\(.anon_mb + .shmem_mb)MiB \(.name)"],
    proc: [.procs[] | "\(.rss_mb)MiB \(.comm) (\(.unit))"]}'

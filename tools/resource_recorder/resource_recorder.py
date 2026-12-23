@@ -106,9 +106,15 @@ def parse_gpu_xml(text):
 
 
 def read_text(path):
-  """読めないファイルは空として扱う。プロセスと cgroup は、読んでいる間に消える。 / Vanished files read as empty."""
+  """読めないファイルは空として扱う。プロセスと cgroup は、読んでいる間に消える。
+
+  UTF-8 として読めないバイトは置き換える。comm は 15 バイトで切られるので、多バイトの名前は途中で切れる。
+  そこで例外を出すと、そのプロセスが上位に居る間、記録が 1 行も出なくなる。
+  Vanished files read as empty. Undecodable bytes are replaced: comm is cut at 15 bytes, which can split a
+  multibyte name, and raising there would stop every sample while that process stays in the top list.
+  """
   try:
-    return Path(path).read_text()
+    return Path(path).read_text(encoding="utf-8", errors="replace")
   except OSError:
     return ""
 

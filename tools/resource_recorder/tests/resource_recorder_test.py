@@ -156,6 +156,13 @@ class TreeTest(unittest.TestCase):
       ],
     )
 
+  def test_proc_name_that_is_not_utf8_does_not_stop_the_sample(self):
+    self.proc(7, "x", 100, "/init.scope")
+    # 15 バイトで切られて、多バイトの文字が途中で終わった comm。 / comm cut mid-character at 15 bytes.
+    (self.root / "proc" / "7" / "comm").write_bytes("記録する係の名".encode()[:14] + b"\n")
+    (row,) = rr.sample_procs(self.root / "proc", FakeNames(), top=1, page_size=4096)
+    self.assertEqual(row["comm"], "記録する\ufffd")
+
   def args(self, nvidia_smi):
     return argparse.Namespace(
       proc_root=self.root / "proc", cgroup_root=self.root / "cg", uid=1000, top=1, page_size=4096,
