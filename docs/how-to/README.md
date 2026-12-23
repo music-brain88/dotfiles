@@ -16,3 +16,4 @@
 - [verify-ca-trust-stores.md](./verify-ca-trust-stores.md) — CA の事故のときに各 TLS クライアントが問題のチェーンを拒否するか確かめる
 - [build-aur-packages-in-chroot.md](./build-aur-packages-in-chroot.md) — paru が AUR のパッケージを devtools の chroot でビルドするように設定する
 - [update-yomiyasu.md](./update-yomiyasu.md) — flake input でタグを固定して参照している yomiyasu スキルのバージョンを上げ、読み替えを見直す
+- [investigate-resource-exhaustion.md](./investigate-resource-exhaustion.md) — 機械が固まって再起動した後に、資源の記録 (`resource-recorder`) から原因のプロセスを調べる

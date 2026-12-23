@@ -61,6 +61,9 @@ in
     # 非公開のリポジトリの compose のサービスを常駐させるのも native 機だけ (Issue #980)
     # Native only: the template unit for compose services from a private repository (Issue #980)
     ./nix/modules/compose-service.nix
+    # 資源の使用量を journal に記録する係も native 機だけ (Issue #985)
+    # Native only: the recorder of resource usage in the journal (Issue #985)
+    ./nix/modules/resource-recorder.nix
   ]
   ++ lib.optionals (profile == "wsl") [ ./nix/modules/wsl.nix ];
 

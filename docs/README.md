@@ -41,6 +41,7 @@
 - [how-to/verify-ca-trust-stores.md](./how-to/verify-ca-trust-stores.md) - CA の事故のときに各 TLS クライアントが問題のチェーンを拒否するか確かめる
 - [how-to/build-aur-packages-in-chroot.md](./how-to/build-aur-packages-in-chroot.md) - paru が AUR のパッケージを devtools の chroot でビルドするように設定する
 - [how-to/update-yomiyasu.md](./how-to/update-yomiyasu.md) - flake input でタグを固定して参照している yomiyasu スキルのバージョンを上げ、読み替えを見直す
+- [how-to/investigate-resource-exhaustion.md](./how-to/investigate-resource-exhaustion.md) - 機械が固まって再起動した後に、資源の記録 (`resource-recorder`) から原因のプロセスを調べる
 
 ---
 
@@ -105,6 +106,7 @@
 | このツールはどの層で管理されてる？ | [reference/tool-management-map.md](./reference/tool-management-map.md) |
 | CA の事故が起きた。どのツールが影響を受ける？ | [how-to/verify-ca-trust-stores.md](./how-to/verify-ca-trust-stores.md) |
 | AUR のビルドが Nix や mise のツールを拾って失敗する | [how-to/build-aur-packages-in-chroot.md](./how-to/build-aur-packages-in-chroot.md) |
+| 機械が固まって再起動した。何がメモリを使っていた？ | [how-to/investigate-resource-exhaustion.md](./how-to/investigate-resource-exhaustion.md) |
 
 ---
 

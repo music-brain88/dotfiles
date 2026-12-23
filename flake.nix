@@ -394,6 +394,18 @@
         # keyring-unlock も同じ形でビルドして、偽の Secret Service を相手にするテストをサンドボックスの中で走らせる。
         # Build keyring-unlock the same way so its fake-Secret-Service tests run inside the sandbox.
         keyring-unlock = pkgs.keyring-unlock;
+        # resource_recorder.py (Issue #985) は Python の標準ライブラリだけのスクリプトで、パッケージにしていない。
+        # テストは、一時ディレクトリに作った偽の /proc と cgroup だけを読む。
+        # resource_recorder.py (Issue #985) is a stdlib-only Python script, not a package. Its tests read only a
+        # fake /proc and cgroup tree in a temporary directory.
+        resource-recorder = pkgs.runCommand "resource-recorder"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+            src = ./tools/resource_recorder;
+          } ''
+          python3 -I -B -m unittest discover -s "$src/tests" -p '*_test.py' -v
+          touch "$out"
+        '';
         # 壁紙を描けること (フォントのファイルが見つかり、resvg が通ること) を `mise run nix:check` でも確かめる。
         # Make `mise run nix:check` render the wallpaper too (font files resolve and resvg succeeds).
         mocha-arch-wallpaper = pkgs.mocha-arch-wallpaper;
