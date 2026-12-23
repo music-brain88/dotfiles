@@ -18,12 +18,12 @@ in
     Service = {
       # -I は、環境変数とカレントディレクトリからモジュールを読ませない。-B は __pycache__ を作らせない。
       # 間隔と閾値は、スクリプトの既定値を使う (ふだん 60 秒、閾値を超えている間は 5 秒)。
-      # VRAM の閾値の既定値は 97% である。モデルを GPU に載せたままのサービスが動いていると、ふだんの使用率が
-      # 94% 台になる機械で決めた。95% にすると、ふだんから短い間隔に入ったままになる。
+      # VRAM の閾値の既定値は 97% である。GPU を使うサービスが処理をしている間の使用率が 94% 台になる機械で
+      # 決めた。95% にすると、事故でない処理のたびに短い間隔に入る。
       # -I keeps Python from loading modules through the environment or the current directory; -B writes no
       # __pycache__. Intervals and thresholds are the script's defaults (60s normally, 5s over a threshold).
-      # The default VRAM threshold is 97%, chosen on a machine that idles around 94% while a service keeps its
-      # model on the GPU: at 95% the recorder would stay in the fast interval all the time.
+      # The default VRAM threshold is 97%, chosen on a machine where a GPU service sits around 94% while it is
+      # working: at 95% every ordinary job would switch the recorder to the fast interval.
       ExecStart = "${pkgs.python3}/bin/python3 -I -B ${recorder}";
       # nvidia-smi は OS (pacman) の物を /usr/bin から使う。ドライバと版を揃えるために、Nix の物を使わない。
       # 見つからない機械では、スクリプトが VRAM の値を省いて動き続ける。
