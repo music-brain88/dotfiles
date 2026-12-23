@@ -156,6 +156,15 @@ class TreeTest(unittest.TestCase):
       ],
     )
 
+  def test_unit_of_process_in_a_child_cgroup_of_a_container_is_the_container(self):
+    self.proc(5, "worker", 1, f"/system.slice/docker-{CID}.scope/system.slice/worker.service")
+    self.proc(6, "bash", 1, "/user.slice/user-1000.slice/session-2.scope")
+    write(self.root / "proc" / "8" / "cgroup", "0::/\n")
+    self.assertEqual(rr.unit_of(self.root / "proc", 5), f"docker-{CID}.scope")
+    self.assertEqual(rr.unit_of(self.root / "proc", 6), "session-2.scope")
+    self.assertEqual(rr.unit_of(self.root / "proc", 8), "")
+    self.assertEqual(rr.unit_of(self.root / "proc", 999), "")
+
   def test_proc_name_that_is_not_utf8_does_not_stop_the_sample(self):
     self.proc(7, "x", 100, "/init.scope")
     # 15 バイトで切られて、多バイトの文字が途中で終わった comm。 / comm cut mid-character at 15 bytes.

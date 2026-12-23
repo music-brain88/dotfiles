@@ -120,10 +120,19 @@ def read_text(path):
 
 
 def unit_of(proc_root, pid):
-  """プロセスが属する cgroup の末尾の名前 (ユニットの名前) を返す。 / The last cgroup path component of a process."""
+  """プロセスが属する cgroup の名前 (ユニットの名前) を返す。
+
+  パスの途中に Docker のコンテナの scope が在れば、それを返す。コンテナの中のプロセスは、scope の下の子の
+  cgroup に居ることがある。末尾の名前だけを返すと、コンテナの名前に直せない。それ以外は末尾の名前を返す。
+  The cgroup (unit) a process belongs to: the Docker container scope when one appears anywhere in the path,
+  since a process in a container can sit in a child cgroup below the scope and the last component alone
+  could not be mapped to the container name; otherwise the last path component.
+  """
   for line in read_text(Path(proc_root) / str(pid) / "cgroup").splitlines():
     if line.startswith("0::"):
-      return line[3:].rstrip("/").rsplit("/", 1)[-1]
+      parts = line[3:].rstrip("/").split("/")
+      scopes = [part for part in parts if DOCKER_SCOPE.fullmatch(part)]
+      return scopes[-1] if scopes else parts[-1]
   return ""
 
 

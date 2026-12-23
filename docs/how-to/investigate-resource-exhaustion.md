@@ -11,10 +11,11 @@ journalctl --user -t resource-recorder -b -1 -o json --no-pager | jq -r '
   (.__REALTIME_TIMESTAMP | tonumber / 1000000 | localtime | strftime("%Y-%m-%d %H:%M:%S")) as $t
   | (.MESSAGE | fromjson) as $m
   | [$t, $m.mode, ($m.why // [] | join("+")), "ram=\($m.ram.used_pct)%",
-     "vram=\($m.gpu[0].used_pct // "-")%", "psi=\($m.psi.some10 // "-")"] | @tsv'
+     "vram=\([$m.gpu[]? | "\(.idx):\(.used_pct)%"] | join(",") | if . == "" then "-" else . end)",
+     "psi=\($m.psi.some10 // "-")"] | @tsv'
 ```
 
-この出力で、どの値が先に上がったかが分かる。次に、その時刻の内訳を読む。`--since` と `--until` には、上の出力で見つけた時刻を、記録の日付を付けて入れる。`journalctl` は、日付の無い時刻を今日の時刻として読む。`-b -1` を付けても、この読み方は変わらない。
+`vram` の欄は、GPU ごとに `番号:使用率` を並べる。GPU が無い機械では `-` になる。この出力で、どの値が先に上がったかが分かる。次に、その時刻の内訳を読む。`--since` と `--until` には、上の出力で見つけた時刻を、記録の日付を付けて入れる。`journalctl` は、日付の無い時刻を今日の時刻として読む。`-b -1` を付けても、この読み方は変わらない。
 
 ```bash
 journalctl --user -t resource-recorder -b -1 --since "2026-12-23 18:35" --until "2026-12-23 18:40" -o cat --no-pager | jq '
