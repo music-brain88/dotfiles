@@ -339,6 +339,9 @@ jobs:
               nix build .#checks.x86_64-linux.herdr-claude-hook-entries --no-link --print-build-logs
               nix build .#checks.x86_64-linux.herdr-ctx --no-link --print-build-logs
               nix build .#checks.x86_64-linux.claudia-memory --no-link --print-build-logs
+              # resource_recorder.py のテスト (#985)。Python の標準ライブラリだけなので、増える依存は無い。
+              # Tests of resource_recorder.py (#985): stdlib-only Python, so no extra dependency.
+              nix build .#checks.x86_64-linux.resource-recorder --no-link --print-build-logs
               echo "=== Building WSL profile (build only; activation needs a real WSL host) ==="
               nix build .#homeConfigurations.archie-wsl.activationPackage --no-link
               echo "=== Verifying build output ==="
