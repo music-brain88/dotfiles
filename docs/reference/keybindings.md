@@ -253,7 +253,8 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | `Super + D` | Application launcher (Wofi) | アプリランチャー |
 | `Super + Space` | Application launcher (Wofi) | アプリランチャー（代替） |
 | `Super + I` | Open browser (Vivaldi) | ブラウザを開く |
-| `Super + E` | Open file manager (Nautilus) | ファイルマネージャーを開く |
+| `Super + E` | Open file manager (yazi in WezTerm) | ファイルマネージャーを開く (WezTerm の中の yazi) |
+| `Super + Shift + E` | Open GUI file manager (Nautilus) | GUI のファイルマネージャーを開く |
 | `Super + L` | Lock screen (Hyprlock) | 画面をロック |
 | `Super + M` | Logout menu (Wlogout) | ログアウトメニュー |
 

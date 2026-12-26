@@ -1,0 +1,17 @@
+# yazi の設定。書いていない項目は yazi の既定値のまま。
+# yazi settings. Anything not listed here keeps yazi's default.
+
+#:schema https://yazi-rs.github.io/schemas/yazi.json
+
+[mgr]
+# 親 : 現在 : プレビュー の幅の比。画像を大きく見るためにプレビューを広げる (既定は 1:4:3)。
+# Width ratio of parent : current : preview. Widen the preview for images (default 1:4:3).
+ratio = [ 1, 3, 4 ]
+
+[preview]
+# プレビュー用に縮小するときの上限 (px)。既定の 600x900 だと広いプレビュー欄でぼやけるので上げる。
+# Upper bound (px) when downscaling for preview. The default 600x900 looks blurry in a wide
+# preview pane, so raise it.
+max_width = 1600
+max_height = 1600
+image_quality = 85

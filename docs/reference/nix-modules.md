@@ -82,6 +82,14 @@ herdr は、server を止めて起動し直したときに、Claude Code の pan
 
 herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entries` が見つけます。スクリプトは flake の更新で自動的に新しい版になりますが、エントリは手書きなので、herdr が matcher などを変えるとずれます。ずれていれば `checks.herdr-claude-hook-entries` が生成物と手書きの差分を表示して落ちるので、表示に合わせて `.config/claude/settings.json` を直します。CI の `check` ジョブは `nix flake check --no-build` なのでこの検査を実行しませんが、`verify-docker` ジョブがコンテナの中でこの検査をビルドして実行します。そのため、週次の `flake.lock` の自動更新 PR で herdr の版が上がったときも、ずれていれば CI が落ちます。手元で `mise run nix:check` を実行すると、PR を出す前に同じ検査を走らせられます。herdr がスクリプトの形を変えて `python3` の置き換えが当たらなくなったときは、`substituteInPlace --replace-fail` が `pkgs.herdr-claude-hook` のビルドを落とします。このビルドの失敗は、CI の `verify-docker` ジョブでも起きます。
 
+### yazi.nix
+
+`yazi.nix` は、画像のプレビューが付くターミナルのファイラー yazi を入れ、`.config/yazi/` の `yazi.toml` と `keymap.toml` を `~/.config/yazi/` に symlink します (`xdg.configFile`、Issue #995)。nixpkgs の `yazi` はラッパーで、プレビューに使う道具 (ffmpeg・poppler・imagemagick・fd・ripgrep・fzf・zoxide など) を PATH に足した状態で起動します。
+
+`keymap.toml` は、パスをコピーするキーを 2 つ足します。`c s` はシェルに貼る形 (エスケープ済みで、空白区切りの 1 行) を、`c a` はエージェントに貼る形 (1 行に 1 つ、頭に `@` を付ける) をクリップボードに入れます。yazi の既定のコピーのキー (`c c` など) は変えません。
+
+`home.nix` は、このモジュールを native と WSL の両方の profile で読み込みます。yazi は画像を kitty graphics protocol で描くので、WSL 機では画像のプレビューだけが表示されません。
+
 ### neovim.nix
 
 `neovim.nix` は、Neovim の次の要素を設定します。

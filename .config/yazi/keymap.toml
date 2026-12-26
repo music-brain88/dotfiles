@@ -1,0 +1,34 @@
+# yazi のキーマップ。prepend_keymap に書いたものは既定のキーより先に評価される。
+# yazi keymap. Entries in prepend_keymap are matched before the default keys.
+#
+# 既定のコピー系 (そのまま使える) / Built-in copy keys (available as is):
+#   c c  絶対パス (複数選択は改行区切り) / absolute path (newline-separated when several)
+#   c d  親ディレクトリ / parent directory
+#   c f  ファイル名 / file name
+#   c n  拡張子なしのファイル名 / file name without extension
+#
+# shell コマンドの中で使える置き換え / Placeholders inside a shell command:
+#   %s   選択中のファイル全部 (未選択ならカーソル下)。シェル用にクオート済み、空白区切り
+#        all selected files (the hovered one when nothing is selected), shell-quoted, space-separated
+#   %h   カーソル下のファイル / the hovered file
+#   %d   選択中のファイルの親ディレクトリ / parent directories of the selected files
+#   %%   % そのもの / a literal %
+
+#:schema https://yazi-rs.github.io/schemas/keymap.json
+
+[mgr]
+prepend_keymap = [
+  # c s: シェルに貼る形。空白や記号を含むパスをエスケープして、空白区切りの 1 行にする。
+  #      末尾に空白が 1 つ残る (続けて引数を打てる)。改行は入れないので、貼っただけでは実行されない。
+  #      %q は bash の printf の機能なので、sh ではなく bash を明示して呼ぶ。
+  # c s: the form to paste into a shell. Paths are escaped and joined on one line with spaces.
+  #      One trailing space is left (ready for the next argument); no newline, so pasting never
+  #      runs anything. %q is a bash printf feature, hence the explicit bash instead of sh.
+  { on = [ "c", "s" ], run = '''shell -- bash -c 'printf "%%q " "$@"' _ %s | wl-copy''', desc = "Copy paths, shell-escaped on one line" },
+
+  # c a: Claude Code などのエージェントに貼る形。1 行に 1 つ、頭に @ を付ける。
+  #      パスはエスケープしないので、空白を含むパスは @ の参照として途中で切れる。
+  # c a: the form to paste into an agent such as Claude Code: one "@path" per line.
+  #      Paths are not escaped, so a path containing a space is cut short as an @ reference.
+  { on = [ "c", "a" ], run = '''shell -- printf "@%%s\n" %s | wl-copy''', desc = "Copy paths as @mentions, one per line" },
+]
