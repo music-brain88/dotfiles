@@ -88,7 +88,9 @@ herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entrie
 
 `keymap.toml` は、パスをコピーするキーを 2 つ足します。`c s` はシェルに貼る形 (エスケープ済みで、空白区切りの 1 行) を、`c a` はエージェントに貼る形 (1 行に 1 つ、頭に `@` を付ける) をクリップボードに入れます。yazi の既定のコピーのキー (`c c` など) は変えません。
 
-`home.nix` は、このモジュールを native と WSL の両方の profile で読み込みます。yazi は画像を kitty graphics protocol で描くので、WSL 機では画像のプレビューだけが表示されません。
+このモジュールは、画像のビューア swayimg も入れます。`yazi.toml` の `[opener]` が、画像を開く先を swayimg に固定します。swayimg は、開いた画像と同じディレクトリの画像も読み込みます。開く先を `xdg-open` の関連付けに任せないのは、関連付けが機械ごとに変わるからです。swayimg は描画に OpenGL を使わないので、Nix のパッケージのまま NixOS でない機械でも動きます。imv の Nix のパッケージは、EGL のコンテキストを作れずに落ちるので採りませんでした。
+
+`home.nix` は、このモジュールを native と WSL の両方の profile で読み込みます。yazi は画像を端末の画像プロトコルで描くので、WSL 機では画像のプレビューだけが表示されません。
 
 ### neovim.nix
 
@@ -137,6 +139,13 @@ native profile では、デスクトップの設定が名前で指名する次�
 - WezTerm (メインターミナル), Alacritty (併存期間中のフォールバック)
 - MPD, ncmpcpp, fontconfig
 - 壁紙 `~/.local/share/wallpapers/mocha_arch.png` (Issue #840)
+- 配備の後の Hyprland の設定の読み直し (Issue #995)
+
+#### 配備の後の読み直し
+
+`desktop.nix` は、配備 (activation) の最後に `hyprctl reload` を実行します (`home.activation.reloadHyprland`)。`~/.config/hypr/` の中身は Nix ストアへの symlink で、配備はその向き先を差し替えます。Hyprland はこの差し替えを設定の変更として拾わないので、読み直さないとキーバインドや窓のルールが古いまま残ります。
+
+Hyprland が動いていないとき (`HYPRLAND_INSTANCE_SIGNATURE` が空のとき。TTY や CI) は、何もしません。読み直しに失敗したときは、警告を出して配備を続けます。
 
 #### 壁紙の生成と置き場
 

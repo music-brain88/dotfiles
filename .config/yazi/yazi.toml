@@ -15,3 +15,21 @@ ratio = [ 1, 3, 4 ]
 max_width = 1600
 max_height = 1600
 image_quality = 85
+
+[opener]
+# 画像を swayimg で開く。xdg-open の関連付け (機械ごとに変わる) には頼らない。
+# imagelist.adjacent = true で、同じディレクトリの画像も読み込み、開いた画像から始める。
+# orphan = true で、yazi を閉じてもビューアは残る。
+# Open images with swayimg instead of relying on the xdg-open association (which differs per machine).
+# imagelist.adjacent = true also loads the other images in the same directory, starting at the opened one.
+# orphan = true keeps the viewer alive after yazi exits.
+view = [
+  { run = '''swayimg -e 'swayimg.imagelist.adjacent = true' %s''', desc = "swayimg", orphan = true, for = "unix" },
+]
+
+[open]
+# 画像だけ開き先を差し替える。ほかの種類は yazi の既定の rules のまま。
+# Only images get a different opener; every other type keeps yazi's default rules.
+prepend_rules = [
+  { mime = "image/*", use = [ "view", "open", "reveal" ] },
+]

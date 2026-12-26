@@ -114,6 +114,7 @@ hl.window_rule({ match = { class = "^(lutris)$" }, workspace = "6 silent" })
 -- ─── その他のアプリケーション ───────────────────────
 hl.window_rule({ match = { class = "^(mpv)$" }, float = true })
 hl.window_rule({ match = { class = "^(imv)$" }, float = true })
+hl.window_rule({ match = { class = "^(swayimg)$" }, float = true })
 hl.window_rule({ match = { class = "^(nwg-look)$" }, float = true })
 hl.window_rule({ match = { class = "^(qt5ct)$" }, float = true })
 hl.window_rule({ match = { class = "^(eog)$" }, float = true })

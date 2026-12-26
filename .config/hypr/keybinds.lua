@@ -28,12 +28,12 @@ hl.bind(mainMod .. " + SHIFT + V", hl.dsp.exec_cmd("cliphist list | wofi --dmenu
 hl.bind(mainMod .. " + RETURN", hl.dsp.exec_cmd("wezterm"))
 -- ブラウザ（Vivaldi）
 hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("vivaldi-stable"))
--- ファイルマネージャー（WezTerm の中の yazi。画像のプレビューとパスのコピーが速い）
--- File manager (yazi inside WezTerm: fast image preview and path copy)
-hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("wezterm start -- yazi"))
--- GUI のファイルマネージャー（Nautilus。ドラッグ&ドロップが要るとき用）
--- GUI file manager (Nautilus, for when drag and drop is needed)
-hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("nautilus"))
+-- ファイルマネージャー（Nautilus。ブラウザへのドラッグ&ドロップに使う）
+-- File manager (Nautilus, used for drag and drop into the browser)
+hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("nautilus"))
+-- ターミナルのファイラー（WezTerm の中の yazi。画像のプレビューとパスのコピーが速い）
+-- Terminal file manager (yazi inside WezTerm: fast image preview and path copy)
+hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("wezterm start -- yazi"))
 -- アプリケーションランチャー（Wofi）
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd("wofi --show drun"))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd("wofi --show drun"))
