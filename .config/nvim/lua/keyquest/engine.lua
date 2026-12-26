@@ -16,6 +16,7 @@ local ns = vim.api.nvim_create_namespace('keyquest')
 ---@field index integer
 ---@field view table
 ---@field cleared boolean
+---@field attempt integer counts scene openings, to drop stale timers / 場面を開いた回数。古い予約を捨てるために数える
 ---@field opts { advance_delay: integer }
 local session = nil
 
@@ -55,6 +56,7 @@ end
 local function open_scene(index)
   session.index = index
   session.cleared = false
+  session.attempt = session.attempt + 1
   local scene = session.chapter.scenes[index]
   ui.set_work(session.view, scene.setup)
   ui.set_story(session.view, story_lines(scene, 'ヒント :KeyQuest hint ／ やり直し :KeyQuest retry ／ 終了 :KeyQuest exit'))
@@ -66,11 +68,16 @@ local function finish_chapter()
     '',
     'この章の冒険はここまで。 :KeyQuest exit で閉じる。',
   })
-  vim.on_key(nil, ns)
+  -- The watcher stays until stop(), so :KeyQuest retry still works here.
+  -- 監視は stop() まで外さない。ここからの :KeyQuest retry も判定できるようにする
 end
 
-local function advance()
-  if not session then
+--- Advance only if the scene that scheduled this is still the live one.
+--- 予約した場面がいまも続いているときだけ、次へ進める
+---@param owner KeyquestSession
+---@param attempt integer
+local function advance(owner, attempt)
+  if session ~= owner or session.attempt ~= attempt then
     return
   end
   if session.index >= #session.chapter.scenes then
@@ -86,7 +93,14 @@ function M.check()
   if not session or session.cleared then
     return
   end
-  if not vim.api.nvim_win_is_valid(session.view.work_win) then
+  local view = session.view
+  -- The work buffer is wiped when another file replaces it in the window.
+  -- 作業の窓に別のファイルを開くと、作業のバッファは消える
+  if
+    not vim.api.nvim_win_is_valid(view.work_win)
+    or not vim.api.nvim_buf_is_valid(view.work_buf)
+    or vim.api.nvim_win_get_buf(view.work_win) ~= view.work_buf
+  then
     M.stop()
     return
   end
@@ -101,10 +115,13 @@ function M.check()
   if scene.goal(state) then
     session.cleared = true
     ui.set_story(session.view, story_lines(scene, '✔ クリア！'))
+    local owner, attempt = session, session.attempt
     if session.opts.advance_delay > 0 then
-      vim.defer_fn(advance, session.opts.advance_delay)
+      vim.defer_fn(function()
+        advance(owner, attempt)
+      end, session.opts.advance_delay)
     else
-      advance()
+      advance(owner, attempt)
     end
   end
 end
@@ -119,6 +136,7 @@ function M.start(chapter, opts)
     index = 1,
     view = ui.open(),
     cleared = false,
+    attempt = 0,
     opts = vim.tbl_extend('force', { advance_delay = 900 }, opts or {}),
   }
   open_scene(1)

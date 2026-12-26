@@ -41,4 +41,43 @@ for name, keys_list in pairs(solutions) do
   engine.stop()
 end
 
+-- Regression checks for interruptions in the middle of a scene.
+-- 場面の途中で割り込まれたときの回帰の確認
+local function expect(label, ok)
+  io.stdout:write(string.format('%s %s\n', ok and 'ok  ' or 'FAIL', label))
+  failed = failed or not ok
+end
+
+local chapter = require('keyquest.chapters.01_awakening')
+
+-- A retry during the delay must cancel the pending advance.
+-- 待ちの間のやり直しは、予約された進行を取り消す
+engine.start(chapter, { advance_delay = 150 })
+feed('4j10l')
+engine.retry()
+vim.wait(400)
+local status = engine.status()
+expect('待ちの間に retry しても場面 1 のまま', status.index == 1 and not status.cleared)
+engine.stop()
+
+-- A retry after the chapter is finished can be cleared again.
+-- 章を終えた後のやり直しも、もう一度クリアできる
+engine.start(chapter, { advance_delay = 0 })
+for _, keys in ipairs(solutions['01_awakening']) do
+  feed(keys)
+end
+engine.retry()
+expect('章を終えた後の retry で未クリアに戻る', engine.status().cleared == false)
+feed('G')
+expect('retry した最後の場面をもう一度クリアできる', engine.status().cleared == true)
+engine.stop()
+
+-- Replacing the work buffer ends the game instead of raising errors.
+-- 作業のバッファを別のものに替えたら、エラーを出さずにゲームを終える
+engine.start(chapter, { advance_delay = 0 })
+vim.cmd('enew')
+local ok = pcall(engine.check)
+expect('作業のバッファが替わったらエラーなく終了する', ok and engine.status() == nil)
+engine.stop()
+
 vim.cmd(failed and 'cquit 1' or 'qall!')
