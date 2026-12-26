@@ -178,6 +178,7 @@ dotfiles/
 | `mise/` | mise グローバル設定 (`config.toml`、リポジトリ横断のタスク・ツールバージョン管理) |
 | `obsidian-web-clipper/` | Obsidian Web Clipper (ブラウザ拡張) のクリップテンプレート設定 |
 | `ranger/` | ranger ファイラー設定 (`rc.conf`, `scope.sh`) |
+| `yazi/` | yazi (画像のプレビューが付くターミナルのファイラー) 設定 (`yazi.toml`, `keymap.toml`)。`nix/modules/yazi.nix` が配置する |
 | `paru/` | paru (AUR ヘルパー) 設定 (`paru.conf`)。AUR のパッケージを devtools の chroot の中でビルドし、Nix と mise の PATH をビルドに持ち込まない。`nix/modules/paru.nix` が配置する — native profile のみ (Issue #743) |
 
 ---
@@ -194,6 +195,7 @@ Home Manager の設定は `nix/modules/` の下でモジュールに分けてい
 | `git.nix` | Git 設定 (aliases, delta, gh) |
 | `tmux.nix` | Tmux 設定とプラグイン (herdr 移行完了後に削除予定) |
 | `herdr.nix` | herdr (agent multiplexer / tmux 後継) |
+| `yazi.nix` | yazi (画像のプレビューが付くターミナルのファイラー)、yazi が画像を開くビューア swayimg、`.config/yazi/` の配置 |
 | `neovim.nix` | Neovim + LSP + formatters |
 | `dev-tools.nix` | 開発ツール (Docker, AWS CLI, etc. — kubectl は k8s-tools.nix へ移動済み) |
 | `k8s-tools.nix` | Kubernetes 関連ツール (talosctl, kubectl, k9s, helm, fluxcd, sops, age) と、クラスタの外側のエッジ層を管理する Pulumi。k8s のツールはこのモジュールに集約する |

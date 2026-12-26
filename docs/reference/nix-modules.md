@@ -82,6 +82,23 @@ herdr は、server を止めて起動し直したときに、Claude Code の pan
 
 herdr の版が上がったときのずれは、`checks.herdr-claude-hook-entries` が見つけます。スクリプトは flake の更新で自動的に新しい版になりますが、エントリは手書きなので、herdr が matcher などを変えるとずれます。ずれていれば `checks.herdr-claude-hook-entries` が生成物と手書きの差分を表示して落ちるので、表示に合わせて `.config/claude/settings.json` を直します。CI の `check` ジョブは `nix flake check --no-build` なのでこの検査を実行しませんが、`verify-docker` ジョブがコンテナの中でこの検査をビルドして実行します。そのため、週次の `flake.lock` の自動更新 PR で herdr の版が上がったときも、ずれていれば CI が落ちます。手元で `mise run nix:check` を実行すると、PR を出す前に同じ検査を走らせられます。herdr がスクリプトの形を変えて `python3` の置き換えが当たらなくなったときは、`substituteInPlace --replace-fail` が `pkgs.herdr-claude-hook` のビルドを落とします。このビルドの失敗は、CI の `verify-docker` ジョブでも起きます。
 
+### yazi.nix
+
+`yazi.nix` は、画像のプレビューが付くターミナルのファイラー yazi を入れ、`.config/yazi/` の `yazi.toml` と `keymap.toml` を `~/.config/yazi/` に symlink します (`xdg.configFile`、Issue #995)。nixpkgs の `yazi` はラッパーで、プレビューに使う道具 (ffmpeg・poppler・imagemagick・fd・ripgrep・fzf・zoxide など) を PATH に足した状態で起動します。
+
+`keymap.toml` は、次の 4 つのキーを足します。yazi の既定のコピーのキー (`c c` など) は変えません。
+
+| キー | 動作 |
+|------|------|
+| `c s` | 選択中のファイルのパスを、fish に貼る形 (fish の `string escape` でエスケープ済みで、空白区切りの 1 行) でクリップボードに入れる |
+| `c a` | 選択中のファイルのパスを、エージェントに貼る形 (1 行に 1 つ、頭に `@` を付ける) でクリップボードに入れる。空白を含むパスには `@` を付けず、パスだけを 1 行に書く |
+| `c i` | カーソルの下の画像そのものを、PNG としてクリップボードに入れる。PNG でない画像は `magick` で変換し、変換に成功したときだけクリップボードに入れる。失敗したときは通知を出す |
+| `B` | 選択中の画像を左から横に並べた 1 枚を一時ファイルに作り、swayimg で開く |
+
+このモジュールは、画像のビューア swayimg も入れます。`yazi.toml` の `[opener]` が、画像を開く先を swayimg に固定します。1 枚を開いたとき、swayimg は同じディレクトリの画像も読み込み、開いた画像から始めます。複数を選んで開いたとき、swayimg は選んだ画像だけを読み込むので、利用者は矢印キーで切り替えて同じ位置で見比べられます。開く先を `xdg-open` の関連付けに任せないのは、関連付けが機械ごとに変わるからです。swayimg は描画に OpenGL を使わないので、Nix のパッケージのまま NixOS でない機械でも動きます。imv の Nix のパッケージは、EGL のコンテキストを作れずに落ちるので採りませんでした。
+
+`home.nix` は、このモジュールを native と WSL の両方の profile で読み込みます。yazi は、画像の描き方を端末に合わせて選びます (WezTerm では Inline images protocol、herdr の pane では kitty graphics protocol)。画像が表示されるかどうかは、端末とマルチプレクサとその版で決まります。native 機では、WezTerm の窓と herdr の pane の両方で表示を確かめました。WSL 機での表示は確かめていません。
+
 ### neovim.nix
 
 `neovim.nix` は、Neovim の次の要素を設定します。
@@ -129,6 +146,13 @@ native profile では、デスクトップの設定が名前で指名する次�
 - WezTerm (メインターミナル), Alacritty (併存期間中のフォールバック)
 - MPD, ncmpcpp, fontconfig
 - 壁紙 `~/.local/share/wallpapers/mocha_arch.png` (Issue #840)
+- 配備の後の Hyprland の設定の読み直し (Issue #995)
+
+#### 配備の後の読み直し
+
+`desktop.nix` は、配備 (activation) の最後に `hyprctl reload` を実行します (`home.activation.reloadHyprland`)。`~/.config/hypr/` の中身は Nix ストアへの symlink で、配備はその向き先を差し替えます。Hyprland はこの差し替えを設定の変更として拾わないので、読み直さないとキーバインドや窓のルールが古いまま残ります。
+
+Hyprland が動いていないとき (`HYPRLAND_INSTANCE_SIGNATURE` が空のとき。TTY や CI) は、何もしません。読み直しに失敗したときは、警告を出して配備を続けます。
 
 #### 壁紙の生成と置き場
 

@@ -28,8 +28,12 @@ hl.bind(mainMod .. " + SHIFT + V", hl.dsp.exec_cmd("cliphist list | wofi --dmenu
 hl.bind(mainMod .. " + RETURN", hl.dsp.exec_cmd("wezterm"))
 -- ブラウザ（Vivaldi）
 hl.bind(mainMod .. " + I", hl.dsp.exec_cmd("vivaldi-stable"))
--- ファイルマネージャー（Nautilus）
+-- ファイルマネージャー（Nautilus。ブラウザへのドラッグ&ドロップに使う）
+-- File manager (Nautilus, used for drag and drop into the browser)
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("nautilus"))
+-- ターミナルのファイラー（WezTerm の中の yazi。画像のプレビューとパスのコピーが速い）
+-- Terminal file manager (yazi inside WezTerm: fast image preview and path copy)
+hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("wezterm start -- yazi"))
 -- アプリケーションランチャー（Wofi）
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd("wofi --show drun"))
 hl.bind(mainMod .. " + Space", hl.dsp.exec_cmd("wofi --show drun"))
@@ -210,12 +214,10 @@ hl.bind(mainMod .. " + SHIFT + Y", hl.dsp.exec_cmd("~/.config/hypr/scripts/bring
 -- Commands mixing " and ' use Lua long-bracket strings [[...]] to avoid escaping
 -- スクリーンショット（選択領域をクリップボードにコピー）
 hl.bind("Print", hl.dsp.exec_cmd([[grim -g "$(slurp)" - | wl-copy]]))
--- hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd([[grim -g "$(slurp)" - | wl-copy]]))
-hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd([[mkdir -p ~/Pictures/Screenshots && notify-send "ディレクトリ作成" "Screenshots ディレクトリを確認" && grim -g "$(slurp)" ~/Pictures/Screenshots/$(date +'%Y%m%d_%H%M%S').png && notify-send "Screenshot" "保存完了"]]))
--- スクリーンショット（選択領域を画像として保存）
--- hl.bind("SHIFT + Print", hl.dsp.exec_cmd([[grim -g "$(slurp)" ~/Pictures/Screenshots/$(date +'%Y%m%d_%H%M%S').png]]))
--- hl.bind("SHIFT + Print", hl.dsp.exec_cmd([[mkdir -p ~/Pictures/Screenshots && grim -g "$(slurp)" ~/Pictures/Screenshots/$(date +'%Y%m%d_%H%M%S').png && notify-send "Screenshot saved"]]))
-hl.bind("SHIFT + Print", hl.dsp.exec_cmd([[mkdir -p ~/Pictures/Screenshots && notify-send "ディレクトリ作成" "Screenshots ディレクトリを確認" && grim -g "$(slurp)" ~/Pictures/Screenshots/$(date +'%Y%m%d_%H%M%S').png && notify-send "Screenshot" "保存完了"]]))
+-- スクリーンショット（選択領域をファイルに保存し、同じ画像をクリップボードにも入れる）
+-- Screenshot (save the selected region to a file and also put it on the clipboard)
+hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd("~/.config/hypr/scripts/screenshot.sh"))
+hl.bind("SHIFT + Print", hl.dsp.exec_cmd("~/.config/hypr/scripts/screenshot.sh"))
 
 ---- メディアコントロール ----
 -- 音量調整（旧 bindel: 長押しリピート + ロック中も有効 / repeat & works on lockscreen）

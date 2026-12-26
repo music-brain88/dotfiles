@@ -76,4 +76,26 @@
     # which .config/hypr/hyprpaper.conf points to instead of a store path.
     ".local/share/wallpapers/mocha_arch.png".source = "${pkgs.mocha-arch-wallpaper}/mocha_arch.png";
   };
+
+  # 配備の後に、動いている Hyprland へ設定を読み直させる。
+  # ~/.config/hypr の中身は Nix ストアへの symlink で、配備はその向き先を差し替える。
+  # Hyprland はこの差し替えを設定の変更として拾わないので、読み直さないと
+  # キーバインドや窓のルールが古いまま残る (Issue #995)。
+  # Hyprland が動いていないとき (TTY や CI) と、読み直しに失敗したときは、配備を止めない。
+  # hyprctl は OS 層 (pacman) の Hyprland のものを使う。
+  # Make the running Hyprland re-read its config after activation.
+  # ~/.config/hypr holds symlinks into the Nix store, and activation swaps their targets.
+  # Hyprland does not pick that swap up as a config change, so without a reload the old
+  # keybinds and window rules stay live (Issue #995).
+  # Activation never fails here: not when Hyprland is not running (TTY, CI), nor when the
+  # reload itself fails. hyprctl is the one from the OS layer (pacman) Hyprland.
+  home.activation.reloadHyprland = config.lib.dag.entryAfter [ "linkGeneration" ] ''
+    # activation の PATH は Nix ストアの道具だけなので、OS 層の置き場を足して hyprctl を探す。
+    # The activation PATH only holds Nix store tools, so add the OS-layer directories to find hyprctl.
+    hypr_ctl="$(PATH="$PATH:/usr/local/bin:/usr/bin" command -v hyprctl || true)"
+    if [[ -n "''${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "$hypr_ctl" ]]; then
+      run "$hypr_ctl" reload >/dev/null || warnEcho "hyprctl reload failed; run it by hand to apply the new Hyprland config"
+    fi
+    unset hypr_ctl
+  '';
 }

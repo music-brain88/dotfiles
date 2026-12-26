@@ -39,6 +39,7 @@ in
     ./nix/modules/git.nix
     ./nix/modules/tmux.nix # 併存期間中: herdr 移行完了後に削除予定 / kept during herdr migration
     ./nix/modules/herdr.nix
+    ./nix/modules/yazi.nix
     ./nix/modules/neovim.nix
     ./nix/modules/dev-tools.nix
     ./nix/modules/k8s-tools.nix
