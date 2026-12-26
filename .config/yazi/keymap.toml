@@ -31,4 +31,19 @@ prepend_keymap = [
   # c a: the form to paste into an agent such as Claude Code: one "@path" per line.
   #      Paths are not escaped, so a path containing a space is cut short as an @ reference.
   { on = [ "c", "a" ], run = '''shell -- printf "@%%s\n" %s | wl-copy''', desc = "Copy paths as @mentions, one per line" },
+
+  # c i: カーソルの下の画像そのものを、PNG としてクリップボードに入れる。パスではなく中身を渡すので、
+  #      貼る側 (ブラウザの入力欄など) が画像として受け取れる。PNG でない画像は magick で PNG に変換する。
+  #      magick と file は、nixpkgs の yazi のラッパーが PATH に足している。
+  # c i: put the hovered image itself on the clipboard as PNG. It hands over the content, not the
+  #      path, so the receiving side (a browser input, ...) takes it as an image. Non-PNG images
+  #      are converted with magick. magick and file are on PATH thanks to the nixpkgs yazi wrapper.
+  { on = [ "c", "i" ], run = '''shell -- if [ "$(file -b --mime-type %h)" = image/png ]; then wl-copy --type image/png < %h; else magick %h png:- | wl-copy --type image/png; fi''', desc = "Copy the hovered image itself as PNG" },
+
+  # B: 選択中の画像を左から横に並べた 1 枚を作り、swayimg で開く。高さが違う画像は上端をそろえる。
+  #    並べた画像は一時ファイルで、swayimg を閉じると消える。
+  # B: join the selected images left to right into one picture and open it in swayimg. Images of
+  #    different heights are aligned at the top. The joined picture is a temporary file, removed
+  #    when swayimg closes.
+  { on = "B", run = '''shell -- t="$(mktemp --suffix=.png --tmpdir yazi-side-by-side.XXXXXX)" && magick %s +append "$t" && swayimg "$t"; rm -f -- "$t"''', desc = "View selected images side by side" },
 ]

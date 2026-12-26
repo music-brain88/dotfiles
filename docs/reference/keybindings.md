@@ -357,8 +357,8 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | Keybind | Description | 説明 |
 |---------|-------------|------|
 | `Print` | Screenshot (region to clipboard) | 選択領域をクリップボードにコピー |
-| `Super + Shift + S` | Screenshot (region to file) | 選択領域をファイルに保存 |
-| `Shift + Print` | Screenshot (region to file) | 選択領域をファイルに保存 |
+| `Super + Shift + S` | Screenshot (region to file and clipboard) | 選択領域をファイルに保存し、クリップボードにも入れる |
+| `Shift + Print` | Screenshot (region to file and clipboard) | 選択領域をファイルに保存し、クリップボードにも入れる |
 
 ### Media Controls
 

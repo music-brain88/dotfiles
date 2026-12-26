@@ -18,13 +18,15 @@ image_quality = 85
 
 [opener]
 # 画像を swayimg で開く。xdg-open の関連付け (機械ごとに変わる) には頼らない。
-# imagelist.adjacent = true で、同じディレクトリの画像も読み込み、開いた画像から始める。
+# 1 枚を開いたときは、imagelist.adjacent = true で同じディレクトリの画像も読み込み、開いた画像から始める。
+# 複数を選んで開いたときは、選んだ画像だけを読み込む。矢印キーで切り替えて、同じ位置で見比べられる。
 # orphan = true で、yazi を閉じてもビューアは残る。
 # Open images with swayimg instead of relying on the xdg-open association (which differs per machine).
-# imagelist.adjacent = true also loads the other images in the same directory, starting at the opened one.
-# orphan = true keeps the viewer alive after yazi exits.
+# Opening one image also loads the other images in the same directory (imagelist.adjacent = true),
+# starting at the opened one. Opening several selected images loads only those, so the arrow keys
+# flip between them in place for comparison. orphan = true keeps the viewer alive after yazi exits.
 view = [
-  { run = '''swayimg -e 'swayimg.imagelist.adjacent = true' %s''', desc = "swayimg", orphan = true, for = "unix" },
+  { run = '''set -- %s; if [ "$#" -gt 1 ]; then exec swayimg "$@"; else exec swayimg -e 'swayimg.imagelist.adjacent = true' "$@"; fi''', desc = "swayimg", orphan = true, for = "unix" },
 ]
 
 [open]
