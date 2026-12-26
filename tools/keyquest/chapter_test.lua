@@ -80,4 +80,34 @@ local ok = pcall(engine.check)
 expect('作業のバッファが替わったらエラーなく終了する', ok and engine.status() == nil)
 engine.stop()
 
+-- The work buffer disappears during the delay: stop instead of advancing.
+-- 待ちの間に作業のバッファが消えたら、進めずに終える
+engine.start(chapter, { advance_delay = 150 })
+feed('4j10l')
+vim.cmd('enew')
+vim.wait(400)
+expect('待ちの間にバッファが替わったら終了する', engine.status() == nil and vim.v.errmsg == '')
+engine.stop()
+
+-- Automatic advance keeps the focus where the player moved it.
+-- 自動の進行は、プレイヤーが移したフォーカスを動かさない
+engine.start(chapter, { advance_delay = 150 })
+feed('4j10l')
+vim.cmd('tabnew')
+local elsewhere = vim.api.nvim_get_current_win()
+vim.wait(400)
+expect('待ちの間に移ったタブからフォーカスを奪わない', engine.status().index == 2 and vim.api.nvim_get_current_win() == elsewhere)
+engine.stop()
+
+-- Exit closes the game even when it is the only tab.
+-- ゲームが唯一のタブでも、終了でゲームの窓を閉じる
+engine.start(chapter, { advance_delay = 0 })
+vim.cmd('tabonly')
+engine.stop()
+local leftover = false
+for _, win in ipairs(vim.api.nvim_list_wins()) do
+  leftover = leftover or vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)):find('keyquest://', 1, true) ~= nil
+end
+expect('唯一のタブでも exit でゲームの窓が残らない', not leftover)
+
 vim.cmd(failed and 'cquit 1' or 'qall!')

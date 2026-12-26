@@ -31,6 +31,16 @@ local function read_state()
   }
 end
 
+--- True while the work buffer is still shown in the work window.
+--- 作業のバッファが作業の窓に表示されている間だけ真
+--- The buffer is wiped when another file replaces it in the window.
+--- 作業の窓に別のファイルを開くと、作業のバッファは消える
+local function view_alive(view)
+  return vim.api.nvim_win_is_valid(view.work_win)
+    and vim.api.nvim_buf_is_valid(view.work_buf)
+    and vim.api.nvim_win_get_buf(view.work_win) == view.work_buf
+end
+
 --- Decide whether this moment is a fair time to judge the goal.
 --- いまがゴールを判定してよい瞬間かを決める
 ---@param state { lines: string[], cursor: integer[], mode: string }
@@ -53,12 +63,14 @@ local function story_lines(scene, footer)
   return lines
 end
 
-local function open_scene(index)
+---@param index integer
+---@param focus boolean move focus to the work window / 作業の窓へフォーカスを移すか
+local function open_scene(index, focus)
   session.index = index
   session.cleared = false
   session.attempt = session.attempt + 1
   local scene = session.chapter.scenes[index]
-  ui.set_work(session.view, scene.setup)
+  ui.set_work(session.view, scene.setup, focus)
   ui.set_story(session.view, story_lines(scene, 'ヒント :KeyQuest hint ／ やり直し :KeyQuest retry ／ 終了 :KeyQuest exit'))
 end
 
@@ -80,10 +92,16 @@ local function advance(owner, attempt)
   if session ~= owner or session.attempt ~= attempt then
     return
   end
+  -- The view may have gone away during the delay. / 待ちの間に窓やバッファが消えていることがある
+  if not view_alive(session.view) then
+    M.stop()
+    return
+  end
   if session.index >= #session.chapter.scenes then
     finish_chapter()
   else
-    open_scene(session.index + 1)
+    -- Automatic advance never steals focus. / 自動の進行ではフォーカスを奪わない
+    open_scene(session.index + 1, false)
   end
 end
 
@@ -93,14 +111,7 @@ function M.check()
   if not session or session.cleared then
     return
   end
-  local view = session.view
-  -- The work buffer is wiped when another file replaces it in the window.
-  -- 作業の窓に別のファイルを開くと、作業のバッファは消える
-  if
-    not vim.api.nvim_win_is_valid(view.work_win)
-    or not vim.api.nvim_buf_is_valid(view.work_buf)
-    or vim.api.nvim_win_get_buf(view.work_win) ~= view.work_buf
-  then
+  if not view_alive(session.view) then
     M.stop()
     return
   end
@@ -139,7 +150,7 @@ function M.start(chapter, opts)
     attempt = 0,
     opts = vim.tbl_extend('force', { advance_delay = 900 }, opts or {}),
   }
-  open_scene(1)
+  open_scene(1, true)
   -- on_key fires before the key is processed, so judge on the next tick.
   -- on_key はキーが処理される前に呼ばれるので、判定は次の周回に回す
   vim.on_key(function()
@@ -149,7 +160,7 @@ end
 
 function M.retry()
   if session then
-    open_scene(session.index)
+    open_scene(session.index, true)
   end
 end
 
@@ -176,9 +187,15 @@ function M.stop()
   vim.on_key(nil, ns)
   local view = session.view
   session = nil
-  if vim.api.nvim_tabpage_is_valid(view.tab) and #vim.api.nvim_list_tabpages() > 1 then
-    vim.cmd('tabclose ' .. vim.api.nvim_tabpage_get_number(view.tab))
+  if not vim.api.nvim_tabpage_is_valid(view.tab) then
+    return
   end
+  -- Neovim cannot close its last tab, so open an empty one first.
+  -- Neovim は最後のタブを閉じられないので、先に空のタブを開く
+  if #vim.api.nvim_list_tabpages() == 1 then
+    vim.cmd('tabnew')
+  end
+  pcall(vim.cmd, 'tabclose ' .. vim.api.nvim_tabpage_get_number(view.tab))
 end
 
 return M

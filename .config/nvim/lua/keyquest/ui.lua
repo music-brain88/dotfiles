@@ -58,12 +58,15 @@ end
 --- 作業のバッファを場面の初期状態に戻す
 ---@param view table
 ---@param setup { lines: string[], cursor?: integer[], readonly?: boolean }
-function M.set_work(view, setup)
+---@param focus boolean move focus to the work window / 作業の窓へフォーカスを移すか
+function M.set_work(view, setup, focus)
   local buf = view.work_buf
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, setup.lines)
   vim.bo[buf].modifiable = not setup.readonly
-  vim.api.nvim_set_current_win(view.work_win)
+  if focus then
+    vim.api.nvim_set_current_win(view.work_win)
+  end
   vim.api.nvim_win_set_cursor(view.work_win, setup.cursor or { 1, 0 })
 end
 
