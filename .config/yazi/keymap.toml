@@ -29,18 +29,27 @@ prepend_keymap = [
   { on = [ "c", "s" ], run = '''shell -- fish -c 'printf "%%s " (string escape -- $argv)' %s | wl-copy''', desc = "Copy paths, fish-escaped on one line" },
 
   # c a: Claude Code などのエージェントに貼る形。1 行に 1 つ、頭に @ を付ける。
-  #      パスはエスケープしないので、空白を含むパスは @ の参照として途中で切れる。
+  #      空白を含むパスには @ を付けず、パスだけを 1 行に書く。@ の参照は空白で切れ、空白を含む
+  #      パスを 1 つの参照として書く方法は Claude Code の文書に無いからである。パスだけの行なら、
+  #      エージェントは行の全体をパスとして読める。
   # c a: the form to paste into an agent such as Claude Code: one "@path" per line.
-  #      Paths are not escaped, so a path containing a space is cut short as an @ reference.
-  { on = [ "c", "a" ], run = '''shell -- printf "@%%s\n" %s | wl-copy''', desc = "Copy paths as @mentions, one per line" },
+  #      A path containing whitespace gets no @ and is written as a bare path on its own line: an @
+  #      reference ends at whitespace, and the Claude Code docs give no way to write such a path as
+  #      one reference. A bare path line can still be read whole by the agent.
+  { on = [ "c", "a" ], run = '''shell -- for p in %s; do case "$p" in *[[:space:]]*) printf "%%s\n" "$p" ;; *) printf "@%%s\n" "$p" ;; esac; done | wl-copy''', desc = "Copy paths for an agent, one per line (@ unless the path has whitespace)" },
 
   # c i: カーソルの下の画像そのものを、PNG としてクリップボードに入れる。パスではなく中身を渡すので、
   #      貼る側 (ブラウザの入力欄など) が画像として受け取れる。PNG でない画像は magick で PNG に変換する。
+  #      変換は一時ファイルに書き、成功したときだけクリップボードに入れる。パイプでつなぐと、変換が
+  #      失敗しても wl-copy が成功して、空の画像が入ってしまうからである。失敗したときは通知を出す。
   #      magick と file は、nixpkgs の yazi のラッパーが PATH に足している。
   # c i: put the hovered image itself on the clipboard as PNG. It hands over the content, not the
   #      path, so the receiving side (a browser input, ...) takes it as an image. Non-PNG images
-  #      are converted with magick. magick and file are on PATH thanks to the nixpkgs yazi wrapper.
-  { on = [ "c", "i" ], run = '''shell -- if [ "$(file -b --mime-type %h)" = image/png ]; then wl-copy --type image/png < %h; else magick %h png:- | wl-copy --type image/png; fi''', desc = "Copy the hovered image itself as PNG" },
+  #      are converted with magick into a temporary file, which is copied only when the conversion
+  #      succeeds: in a pipeline a failed conversion would be masked by a successful wl-copy and
+  #      leave an empty image on the clipboard. A failure raises a notification.
+  #      magick and file are on PATH thanks to the nixpkgs yazi wrapper.
+  { on = [ "c", "i" ], run = '''shell -- if [ "$(file -b --mime-type %h)" = image/png ]; then wl-copy --type image/png < %h; rc=$?; else t="$(mktemp --suffix=.png --tmpdir yazi-copy-image.XXXXXX)" && magick %h "png:$t" && wl-copy --type image/png < "$t"; rc=$?; rm -f -- "$t"; fi; [ "$rc" -eq 0 ] || notify-send "yazi" "画像をクリップボードに入れられなかった"; exit "$rc"''', desc = "Copy the hovered image itself as PNG" },
 
   # B: 選択中の画像を左から横に並べた 1 枚を作り、swayimg で開く。高さが違う画像は上端をそろえる。
   #    並べた画像は一時ファイルで、swayimg を閉じると消える。--orphan を付けて yazi の管理から外すので、
