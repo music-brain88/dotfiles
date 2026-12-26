@@ -18,13 +18,15 @@
 
 [mgr]
 prepend_keymap = [
-  # c s: シェルに貼る形。空白や記号を含むパスをエスケープして、空白区切りの 1 行にする。
+  # c s: fish に貼る形。空白や記号を含むパスを fish の string escape でエスケープして、空白区切りの 1 行にする。
   #      末尾に空白が 1 つ残る (続けて引数を打てる)。改行は入れないので、貼っただけでは実行されない。
-  #      %q は bash の printf の機能なので、sh ではなく bash を明示して呼ぶ。
-  # c s: the form to paste into a shell. Paths are escaped and joined on one line with spaces.
-  #      One trailing space is left (ready for the next argument); no newline, so pasting never
-  #      runs anything. %q is a bash printf feature, hence the explicit bash instead of sh.
-  { on = [ "c", "s" ], run = '''shell -- bash -c 'printf "%%q " "$@"' _ %s | wl-copy''', desc = "Copy paths, shell-escaped on one line" },
+  #      bash の printf %q は使わない。%q はタブを含む名前や、ロケールが C のときの日本語の名前を
+  #      $'...' の形にするが、fish はこの書き方を解釈しない。
+  # c s: the form to paste into fish. Paths are escaped with fish's string escape and joined on one
+  #      line with spaces. One trailing space is left (ready for the next argument); no newline, so
+  #      pasting never runs anything. bash's printf %q is avoided: it turns names containing a tab,
+  #      or non-ASCII names under the C locale, into $'...', which fish does not understand.
+  { on = [ "c", "s" ], run = '''shell -- fish -c 'printf "%%s " (string escape -- $argv)' %s | wl-copy''', desc = "Copy paths, fish-escaped on one line" },
 
   # c a: Claude Code などのエージェントに貼る形。1 行に 1 つ、頭に @ を付ける。
   #      パスはエスケープしないので、空白を含むパスは @ の参照として途中で切れる。
@@ -41,9 +43,11 @@ prepend_keymap = [
   { on = [ "c", "i" ], run = '''shell -- if [ "$(file -b --mime-type %h)" = image/png ]; then wl-copy --type image/png < %h; else magick %h png:- | wl-copy --type image/png; fi''', desc = "Copy the hovered image itself as PNG" },
 
   # B: 選択中の画像を左から横に並べた 1 枚を作り、swayimg で開く。高さが違う画像は上端をそろえる。
-  #    並べた画像は一時ファイルで、swayimg を閉じると消える。
+  #    並べた画像は一時ファイルで、swayimg を閉じると消える。--orphan を付けて yazi の管理から外すので、
+  #    swayimg を開いたまま yazi を終了しても、後始末の rm まで走る。
   # B: join the selected images left to right into one picture and open it in swayimg. Images of
   #    different heights are aligned at the top. The joined picture is a temporary file, removed
-  #    when swayimg closes.
-  { on = "B", run = '''shell -- t="$(mktemp --suffix=.png --tmpdir yazi-side-by-side.XXXXXX)" && magick %s +append "$t" && swayimg "$t"; rm -f -- "$t"''', desc = "View selected images side by side" },
+  #    when swayimg closes. --orphan detaches the command from yazi, so the cleanup rm still runs
+  #    when yazi quits while swayimg is open.
+  { on = "B", run = '''shell --orphan -- t="$(mktemp --suffix=.png --tmpdir yazi-side-by-side.XXXXXX)" && magick %s +append "$t" && swayimg "$t"; rm -f -- "$t"''', desc = "View selected images side by side" },
 ]

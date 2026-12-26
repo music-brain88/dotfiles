@@ -4,12 +4,16 @@
   # yazi: 画像のプレビューが付くターミナルのファイラー。
   # nixpkgs の yazi はラッパーで、プレビューに使う道具 (ffmpeg, poppler, imagemagick,
   # fd, ripgrep, fzf, zoxide など) を PATH に足した状態で起動する。
-  # 画像は kitty graphics protocol で描くので、WSL 機では画像だけ出ない (ファイラーとしては使える)。
+  # 画像の描き方は、yazi が端末に合わせて選ぶ (WezTerm では Inline images protocol、herdr の pane では
+  # kitty graphics protocol)。画像が出るかどうかは、端末とマルチプレクサとその版で決まる。
+  # WSL 機での画像の表示は確かめていない (画像が出なくても、ファイラーとしては使える)。
   # yazi: a terminal file manager with image preview.
   # The nixpkgs yazi is a wrapper that starts with its preview helpers (ffmpeg, poppler,
   # imagemagick, fd, ripgrep, fzf, zoxide, ...) on PATH.
-  # Images are drawn with the kitty graphics protocol, so on WSL only the images are missing
-  # (it still works as a file manager).
+  # yazi picks the image protocol to match the terminal (the Inline images protocol in WezTerm, the
+  # kitty graphics protocol in a herdr pane). Whether images show depends on the terminal, the
+  # multiplexer and their versions. Image display on WSL is unverified (without images it still
+  # works as a file manager).
   home.packages = [
     pkgs.yazi
     # swayimg: yazi から画像を開くビューア (.config/yazi/yazi.toml の opener が呼ぶ)。
