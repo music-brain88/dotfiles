@@ -338,3 +338,14 @@ vim.api.nvim_set_keymap('n', 'tc', '<Cmd> tabnew <CR>', {})
 vim.api.nvim_set_keymap('n', 'tx', '<Cmd> tabclose <CR>', {})
 vim.api.nvim_set_keymap('n', 'tn', '<Cmd> tabnext <CR>', {})
 vim.api.nvim_set_keymap('n', 'tp', '<Cmd> tabprevious <CR>', {})
+
+-- KeyQuest: an adventure game for learning shortcut keys (:KeyQuest [n | hint | retry | exit])
+-- KeyQuest: ショートカットキーを覚えるアドベンチャー形式のゲーム(:KeyQuest [n | hint | retry | exit])
+-- pcall: the module is absent until `mise run nix:switch` links new files.
+-- pcall: 新しいファイルは `mise run nix:switch` で link されるまで存在しない
+do
+  local ok, keyquest = pcall(require, 'keyquest')
+  if ok then
+    keyquest.setup()
+  end
+end
