@@ -686,7 +686,16 @@ fi
 
 if [ -n "$marker" ] && [ -e "$marker" ]; then
   if [ "$retry" = 1 ]; then
-    rm -f -- "$marker"
+    # A marker that cannot be removed (a directory, or a place that cannot be
+    # written) is a problem of the place, not of the arguments: it is reported
+    # as unavailable with the reason, not as exit code 2 without a result line.
+    # 消せない印(ディレクトリになっている、置き場に書けない)は、引数の誤りでは
+    # なく置き場の問題である。結果の行の無い終了ではなく、理由を付けた
+    # unavailable で返す。
+    if ! rm -f -- "$marker" 2>/dev/null; then
+      reason "失敗の印 ${marker} を消せない(ディレクトリになっているか、置き場に書けない)。印を手で消してから呼び直す"
+      finish unavailable
+    fi
   else
     cached=1
     reason "前の呼び出しが失敗している: $(last_line "$marker")"
@@ -779,7 +788,7 @@ if tmp_json="$(mktemp "$place/.quorum_review.XXXXXX" 2>/dev/null)" \
   && mv -f -- "$tmp_json" "$target" 2>/dev/null; then
   tmp_json=''
   json_out="$target"
-  [ -z "$marker" ] || rm -f -- "$marker"
+  [ -z "$marker" ] || rm -f -- "$marker" 2>/dev/null || true
 else
   # Without the JSON nobody can read why the models voted as they did, so the
   # votes are not passed on as a result. The marker keeps the next gate check

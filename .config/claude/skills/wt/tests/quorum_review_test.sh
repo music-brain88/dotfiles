@@ -555,6 +555,19 @@ check "--retry: the marker is gone" [ ! -e "$json.failed" ]
 check "--retry: only the JSON and the lock file are left" \
   left_in "$store" "quorum-pr12-$sha_a.json" quorum-pr12.lock
 
+# 7b. A marker that --retry cannot remove (a directory here) is unavailable
+#     with a reason and a result line. The review is not called.
+#     --retry で消せない印(ここではディレクトリ)は、理由と結果の行を付けた
+#     unavailable になる。審査は呼ばない。
+new_case
+all_approve 12 | put review.1
+mkdir -p "$json.failed"
+run_review "pr: a marker that cannot be removed is unavailable" 0 "$(empty_line unavailable - 0 "$sha_a")" \
+  "$repo" --retry pr 12 "$out"
+check "stuck marker: the review is not called" [ "$(calls quorum)" = 0 ]
+check "stuck marker: the reason names the marker" has_reason '失敗の印'
+check "stuck marker: the reason says how to go on" has_reason '印を手で消してから呼び直す'
+
 # 8. A started review that leaves no usable JSON is unavailable, with a marker.
 #    始めた審査から使える JSON が残らなければ unavailable で、印を残す。
 # no_json <name> <review exit code> <reason text>: the scenario was put by the caller
