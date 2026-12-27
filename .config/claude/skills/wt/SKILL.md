@@ -91,7 +91,7 @@ pane を割る:
 ```bash
 herdr pane split --pane <root-pane-id> --direction down --cwd <worktree-path>
 ```
-作業指示を書き、`result.pane.pane_id` に起動プロンプトなしで起動する(1 段目):
+作業指示を書く:
 ```bash
 cat > "$wb/<YYYYMMDD>-brief-<branch-slug>.md" <<'PROMPT'
 ---
@@ -103,7 +103,9 @@ created: <YYYY-MM-DD>
 
 <作業指示プロンプト（複数行可）>
 PROMPT
-
+```
+`--no-quorum` が無ければ、ここで指示書を合議に流す(下記「計画の審査(合議)」)。その後、別の Bash で `result.pane.pane_id` に起動プロンプトなしで起動する(1 段目):
+```bash
 herdr agent start claude-<branch-name 由来のユニーク名> --kind claude --pane <new-pane-id> -- --model <model> --effort <effort> --permission-mode auto --autocompact 400k
 ```
 起動プロンプトを名前宛てに送る(2 段目):
