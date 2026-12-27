@@ -10,6 +10,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 
 ## Parameters
 - タスク説明(必須): `/wt` に続く自然文
+- `--no-quorum`(任意): 合議の審査(`copilot-quorum review`)を外す。既定は付ける
 
 ## Steps
 末尾の `[W-nnn]` は `~/.claude/skills/wt/references/constraints.md` の同じ番号の全文を指す。根拠は同じ場所の `rationale.md` に在る。
@@ -90,7 +91,7 @@ pane を割る:
 ```bash
 herdr pane split --pane <root-pane-id> --direction down --cwd <worktree-path>
 ```
-作業指示を書き、`result.pane.pane_id` に起動プロンプトなしで起動する(1 段目):
+作業指示を書く:
 ```bash
 cat > "$wb/<YYYYMMDD>-brief-<branch-slug>.md" <<'PROMPT'
 ---
@@ -102,7 +103,9 @@ created: <YYYY-MM-DD>
 
 <作業指示プロンプト（複数行可）>
 PROMPT
-
+```
+`--no-quorum` が無ければ、ここで指示書を合議に流す(下記「計画の審査(合議)」)。その後、別の Bash で `result.pane.pane_id` に起動プロンプトなしで起動する(1 段目):
+```bash
 herdr agent start claude-<branch-name 由来のユニーク名> --kind claude --pane <new-pane-id> -- --model <model> --effort <effort> --permission-mode auto --autocompact 400k
 ```
 起動プロンプトを名前宛てに送る(2 段目):
@@ -166,6 +169,9 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - MUST: 指示書は `templates/worker-brief.md` の前書きの file:line の決まりに沿って書き、読む量の上限の数字だけで済ませない[W-080]
 - MUST: テンプレートの差出人 `<sender>`(2 箇所)には worker の herdr の名前を、名前が無ければブランチ名の `/` を `-` にした名前を埋める[W-128]
 
+#### 計画の審査(合議)
+- MUST: `--no-quorum` が無ければ、指示書を書いた後、`herdr agent start` の前に `references/quorum.md` を Read し、指示書を合議に流す。結果は関門にしない[W-133][W-134][W-135][W-136][W-137][W-138]
+
 ### 5. 対話プロトコル(委任後の監視と対話)
 
 #### (1) 下り=指示
@@ -215,6 +221,7 @@ bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 ### 6. PR のマージ世話
 PR 作成の報告を受けたらマージ可否を判断する(関所とマージの正は `~/.claude/agents/secretary.md` の定型 2・3 と「罠」)。
 - MUST: 関所の確認とマージは `subagent_type: secretary` に委ね、マージは決定者の OK が在るときだけ(PR の一覧と OK を書いて)委ねる[W-109]
+- MUST: 関所を委ねる前に `references/quorum.md` を Read し、合議を呼ぶかどうかと JSON の置き場を secretary に渡す。マージの可否を聞くときは投票の内訳を添え、合議の結果を関所の条件に足さない[W-139][W-140][W-141][W-142]
 - MUST: 関所を通らずに返った PR は、未解決の review thread が 1 件以上なら CI を待たずに即エスカレーションし(差し戻すか報告する)、0 件なら required checks の完了を待ち、`DIRTY` なら rebase/merge を差し戻すかエスカレーションする[W-110][W-111][W-112]
 
 #### 差し戻しの渡し方
