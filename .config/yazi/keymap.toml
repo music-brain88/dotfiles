@@ -1,0 +1,62 @@
+# yazi のキーマップ。prepend_keymap に書いたものは既定のキーより先に評価される。
+# yazi keymap. Entries in prepend_keymap are matched before the default keys.
+#
+# 既定のコピー系 (そのまま使える) / Built-in copy keys (available as is):
+#   c c  絶対パス (複数選択は改行区切り) / absolute path (newline-separated when several)
+#   c d  親ディレクトリ / parent directory
+#   c f  ファイル名 / file name
+#   c n  拡張子なしのファイル名 / file name without extension
+#
+# shell コマンドの中で使える置き換え / Placeholders inside a shell command:
+#   %s   選択中のファイル全部 (未選択ならカーソル下)。シェル用にクオート済み、空白区切り
+#        all selected files (the hovered one when nothing is selected), shell-quoted, space-separated
+#   %h   カーソル下のファイル / the hovered file
+#   %d   選択中のファイルの親ディレクトリ / parent directories of the selected files
+#   %%   % そのもの / a literal %
+
+#:schema https://yazi-rs.github.io/schemas/keymap.json
+
+[mgr]
+prepend_keymap = [
+  # c s: fish に貼る形。空白や記号を含むパスを fish の string escape でエスケープして、空白区切りの 1 行にする。
+  #      末尾に空白が 1 つ残る (続けて引数を打てる)。改行は入れないので、貼っただけでは実行されない。
+  #      bash の printf %q は使わない。%q はタブを含む名前や、ロケールが C のときの日本語の名前を
+  #      $'...' の形にするが、fish はこの書き方を解釈しない。
+  # c s: the form to paste into fish. Paths are escaped with fish's string escape and joined on one
+  #      line with spaces. One trailing space is left (ready for the next argument); no newline, so
+  #      pasting never runs anything. bash's printf %q is avoided: it turns names containing a tab,
+  #      or non-ASCII names under the C locale, into $'...', which fish does not understand.
+  { on = [ "c", "s" ], run = '''shell -- fish -c 'printf "%%s " (string escape -- $argv)' %s | wl-copy''', desc = "Copy paths, fish-escaped on one line" },
+
+  # c a: Claude Code などのエージェントに貼る形。1 行に 1 つ、頭に @ を付ける。
+  #      空白を含むパスには @ を付けず、パスだけを 1 行に書く。@ の参照は空白で切れ、空白を含む
+  #      パスを 1 つの参照として書く方法は Claude Code の文書に無いからである。パスだけの行なら、
+  #      エージェントは行の全体をパスとして読める。
+  # c a: the form to paste into an agent such as Claude Code: one "@path" per line.
+  #      A path containing whitespace gets no @ and is written as a bare path on its own line: an @
+  #      reference ends at whitespace, and the Claude Code docs give no way to write such a path as
+  #      one reference. A bare path line can still be read whole by the agent.
+  { on = [ "c", "a" ], run = '''shell -- for p in %s; do case "$p" in *[[:space:]]*) printf "%%s\n" "$p" ;; *) printf "@%%s\n" "$p" ;; esac; done | wl-copy''', desc = "Copy paths for an agent, one per line (@ unless the path has whitespace)" },
+
+  # c i: カーソルの下の画像そのものを、PNG としてクリップボードに入れる。パスではなく中身を渡すので、
+  #      貼る側 (ブラウザの入力欄など) が画像として受け取れる。PNG でない画像は magick で PNG に変換する。
+  #      変換は一時ファイルに書き、成功したときだけクリップボードに入れる。パイプでつなぐと、変換が
+  #      失敗しても wl-copy が成功して、空の画像が入ってしまうからである。失敗したときは通知を出す。
+  #      magick と file は、nixpkgs の yazi のラッパーが PATH に足している。
+  # c i: put the hovered image itself on the clipboard as PNG. It hands over the content, not the
+  #      path, so the receiving side (a browser input, ...) takes it as an image. Non-PNG images
+  #      are converted with magick into a temporary file, which is copied only when the conversion
+  #      succeeds: in a pipeline a failed conversion would be masked by a successful wl-copy and
+  #      leave an empty image on the clipboard. A failure raises a notification.
+  #      magick and file are on PATH thanks to the nixpkgs yazi wrapper.
+  { on = [ "c", "i" ], run = '''shell -- if [ "$(file -b --mime-type %h)" = image/png ]; then wl-copy --type image/png < %h; rc=$?; else t="$(mktemp --suffix=.png --tmpdir yazi-copy-image.XXXXXX)" && magick %h "png:$t" && wl-copy --type image/png < "$t"; rc=$?; rm -f -- "$t"; fi; [ "$rc" -eq 0 ] || notify-send "yazi" "画像をクリップボードに入れられなかった"; exit "$rc"''', desc = "Copy the hovered image itself as PNG" },
+
+  # B: 選択中の画像を左から横に並べた 1 枚を作り、swayimg で開く。高さが違う画像は上端をそろえる。
+  #    並べた画像は一時ファイルで、swayimg を閉じると消える。--orphan を付けて yazi の管理から外すので、
+  #    swayimg を開いたまま yazi を終了しても、後始末の rm まで走る。
+  # B: join the selected images left to right into one picture and open it in swayimg. Images of
+  #    different heights are aligned at the top. The joined picture is a temporary file, removed
+  #    when swayimg closes. --orphan detaches the command from yazi, so the cleanup rm still runs
+  #    when yazi quits while swayimg is open.
+  { on = "B", run = '''shell --orphan -- t="$(mktemp --suffix=.png --tmpdir yazi-side-by-side.XXXXXX)" && magick %s +append "$t" && swayimg "$t"; rm -f -- "$t"''', desc = "View selected images side by side" },
+]
