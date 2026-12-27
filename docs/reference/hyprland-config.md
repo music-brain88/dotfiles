@@ -27,6 +27,7 @@
 | `hyprpaper.conf` | 静止画の壁紙 (hyprpaper) の設定 |
 | `hypridle.conf` / `hyprlock.conf` | 画面の消灯とロックの設定 |
 | `scripts/animated_wallpaper.sh` | 動く壁紙の起動・停止・絵柄の切り替え |
+| `scripts/screenshot.sh` | 選択した領域のスクリーンショットを `~/Pictures/Screenshots/` に保存し、同じ画像をクリップボードにも入れる |
 | `animated_wallpaper/kitty.conf` | 動く壁紙の kitty の設定 (配色・地の透明・文字の大きさ・描画の頻度・入力) |
 | `animated_wallpaper/cava.conf` | 絵柄 `cava` の設定 (音の入力・色・フレームレート・バーの高さ) |
 

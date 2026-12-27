@@ -254,6 +254,7 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | `Super + Space` | Application launcher (Wofi) | アプリランチャー（代替） |
 | `Super + I` | Open browser (Vivaldi) | ブラウザを開く |
 | `Super + E` | Open file manager (Nautilus) | ファイルマネージャーを開く |
+| `Super + Shift + E` | Open terminal file manager (yazi in WezTerm) | ターミナルのファイラーを開く (WezTerm の中の yazi) |
 | `Super + L` | Lock screen (Hyprlock) | 画面をロック |
 | `Super + M` | Logout menu (Wlogout) | ログアウトメニュー |
 
@@ -356,8 +357,8 @@ Hyprlandのキーバインドは `.config/hypr/keybinds.lua` で定義されて�
 | Keybind | Description | 説明 |
 |---------|-------------|------|
 | `Print` | Screenshot (region to clipboard) | 選択領域をクリップボードにコピー |
-| `Super + Shift + S` | Screenshot (region to file) | 選択領域をファイルに保存 |
-| `Shift + Print` | Screenshot (region to file) | 選択領域をファイルに保存 |
+| `Super + Shift + S` | Screenshot (region to file and clipboard) | 選択領域をファイルに保存し、クリップボードにも入れる |
+| `Shift + Print` | Screenshot (region to file and clipboard) | 選択領域をファイルに保存し、クリップボードにも入れる |
 
 ### Media Controls
 

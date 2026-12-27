@@ -22,6 +22,8 @@
   home.file.".config/fish/functions/keyring-unlock.fish".source = ../../.config/fish/functions/keyring-unlock.fish;
   # The unread mail of every /wt commander (#946) / 全部の /wt の司令塔あての未読(#946)
   home.file.".config/fish/functions/mailbox.fish".source = ../../.config/fish/functions/mailbox.fish;
+  # Open yazi and cd to where it exited / yazi を開き、終了した場所へ cd する
+  home.file.".config/fish/functions/y.fish".source = ../../.config/fish/functions/y.fish;
   home.file.".config/fish/completions" = {
     source = ../../.config/fish/completions;
     recursive = true;
