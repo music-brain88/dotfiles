@@ -38,59 +38,98 @@
 #    一覧の中身は出力しない。
 #
 # 2. One review per head commit / 同じ先頭のコミットを 2 回審査しない
-#    For a PR the JSON is saved as <directory>/quorum-pr<n>-<full sha>.json,
-#    written to a temporary file first and then renamed. When that file is
-#    already there and usable, the review is not called and the file is used
-#    (cached=1), whatever its result is: a model that is down does not come
-#    back in minutes, so calling again on every gate check would only cost
-#    more. "Reviewed already" is read from the file itself, not from a ledger.
-#    A file is usable when it is one JSON value, its type is "quorum_result",
-#    votes is an array, approved is a boolean and, for a PR, target.pr is the
-#    PR number. A file that is not usable is not reused, and a reason: line
-#    says why. For a plan the same holds for the given JSON file: to review a
-#    revised plan again, give another file name.
-#    PR の JSON は <ディレクトリ>/quorum-pr<n>-<完全な sha>.json に、一時ファイル
-#    に書いてから名前を変えて保存する。使えるファイルが既に在れば、結果が何で
-#    あっても審査を呼ばずにそれを使う(cached=1)。使えないモデルは数分では戻ら
-#    ないので、関所の取り直しのたびに呼ぶと費用だけが増えるためである。「審査が
-#    済んだか」は、台帳ではなくファイルの現物から読む。使えるファイルとは、JSON
-#    の値が 1 つで、type が "quorum_result"、votes が配列、approved が真偽値で、
-#    PR のときは target.pr が PR 番号と合うものである。使えないファイルは再利用
-#    せず、理由を reason: の行に出す。計画でも、渡された JSON のファイルについて
-#    同じである。直した計画を審査し直すときは、別のファイル名を渡す。
+#    For a PR the JSON is saved as
+#    <directory>/<repository>/quorum-pr<n>-<full sha>.json, written to a
+#    temporary file first and then renamed. <repository> is a directory the
+#    script makes for the repository of the call: the base name of the root of
+#    its main checkout (characters other than letters, digits, ".", "_" and
+#    "-" become "_"; at most 40 characters), "-", and the first 12 hex digits
+#    of the SHA-256 of that root's absolute path. Repositories that are given
+#    the same directory therefore never read each other's JSON, marker or
+#    lock, even when a PR number and a head commit are the same (a fork).
+#    When the file is already there and usable, the review is not called and
+#    the file is used (cached=1), whatever its result is: a model that is down
+#    does not come back in minutes, so calling again on every gate check would
+#    only cost more. "Reviewed already" is read from the file itself, not from
+#    a ledger. A file is usable when it is one JSON value, its type is
+#    "quorum_result", votes is an array, approved is a boolean and, for a PR,
+#    target.pr is the PR number. A file that is not usable is not reused, and
+#    a reason: line says why. For a plan the same holds for the given JSON
+#    file, which is used as it is given: to review a revised plan again, give
+#    another file name.
+#    LIMIT: the key of a saved JSON is the repository, the PR number and the
+#    head commit. Changing the base branch of a PR changes its diff but not
+#    its head, and this script does not detect that: the JSON of the old base
+#    is reused, and a base that changes during a review goes unnoticed.
+#    Detecting it would take saving and comparing an identifier of the diff.
+#    That is left out because the outcome is never a gate and a base change is
+#    rare. To review again after a base change, delete the file json= names.
+#    PR の JSON は <ディレクトリ>/<リポジトリ>/quorum-pr<n>-<完全な sha>.json に、
+#    一時ファイルに書いてから名前を変えて保存する。<リポジトリ> は、呼び出しの
+#    リポジトリのためにスクリプトが作るディレクトリで、名前は、本体のルートの
+#    basename(英数字と "."・"_"・"-" のほかの字は "_" にし、40 字までにする)、
+#    "-"、そのルートの絶対パスの SHA-256 の先頭 12 桁をつないだものである。
+#    そのため、同じディレクトリを渡された別のリポジトリは、PR 番号と先頭の
+#    コミットが同じでも(fork)、互いの JSON・印・lock を読まない。
+#    使えるファイルが既に在れば、結果が何であっても審査を呼ばずにそれを使う
+#    (cached=1)。使えないモデルは数分では戻らないので、関所の取り直しのたびに
+#    呼ぶと費用だけが増えるためである。「審査が済んだか」は、台帳ではなく
+#    ファイルの現物から読む。使えるファイルとは、JSON の値が 1 つで、type が
+#    "quorum_result"、votes が配列、approved が真偽値で、PR のときは target.pr
+#    が PR 番号と合うものである。使えないファイルは再利用せず、理由を reason:
+#    の行に出す。計画でも、渡された JSON のファイル(渡されたパスのまま使う)に
+#    ついて同じである。直した計画を審査し直すときは、別のファイル名を渡す。
+#    限界: 保存した JSON の鍵は、リポジトリ・PR 番号・先頭のコミットである。
+#    PR の base のブランチを付け替えると、先頭のコミットは変わらずに差分が
+#    変わるが、このスクリプトはそれを検知しない。前の base の JSON を再利用し、
+#    審査の間の base の付け替えにも気づかない。検知するには、差分の識別子を
+#    保存して照らすことが要る。結果は関門ではなく、base の付け替えは稀なので、
+#    実装していない。base を付け替えた後に審査し直すときは、json= のファイルを
+#    消す。
 #
 # 3. A failed call is not repeated / 失敗した呼び出しを繰り返さない
 #    When a review for a PR was started and left no usable JSON (a timeout,
 #    exit code 2 or another unexpected exit code, stdout that is not a usable
-#    result, a head that could not be read afterwards), the reason is written
-#    as one line to <the JSON name>.failed. While that marker is there, the
-#    review is not called and the result is unavailable with cached=1. Only
-#    --retry removes the marker and calls again. Failures before the review
-#    starts (a missing command, gh failing, the lock) leave no marker, because
-#    calling again costs nothing. A plan has no marker: it is reviewed once.
+#    result, a head that could not be read afterwards, a JSON that could not
+#    be saved), the reason is written as one line to <the JSON name>.failed.
+#    While that marker is there, the review is not called and the result is
+#    unavailable with cached=1. Only --retry removes the marker and calls
+#    again. Failures before the review starts (a missing command, gh failing,
+#    the lock, too little time left before the deadline) leave no marker,
+#    because calling again costs nothing. A plan has no marker: it is reviewed
+#    once.
 #    PR の審査を始めたのに使える JSON が残らなかったとき(時間切れ、終了コード 2
 #    やほかの想定外の終了コード、結果として読めない stdout、審査の後に先頭の
-#    コミットを読めない)は、理由を 1 行、<JSON の名前>.failed に書く。この印が
-#    在るあいだは審査を呼ばず、unavailable(cached=1)を返す。印を消して呼び直す
-#    のは --retry を付けたときだけである。審査を始める前の失敗(コマンドが無い、
-#    gh の失敗、排他)は、呼び直しても費用がかからないので印を残さない。計画は
-#    1 回だけ審査するものなので、印を持たない。
+#    コミットを読めない、JSON を保存できない)は、理由を 1 行、
+#    <JSON の名前>.failed に書く。この印が在るあいだは審査を呼ばず、
+#    unavailable(cached=1)を返す。印を消して呼び直すのは --retry を付けたとき
+#    だけである。審査を始める前の失敗(コマンドが無い、gh の失敗、排他、締切
+#    までの残り時間が足りない)は、呼び直しても費用がかからないので印を残さ
+#    ない。計画は 1 回だけ審査するものなので、印を持たない。
 #
 # 4. The head must not move during the review / 審査の間に先頭が動いたら捨てる
-#    For a PR the head commit is read before and after the review. When the
-#    two differ, nothing is saved and the result is head_changed with the new
-#    commit in head=: it would not be known which commit the review was about.
-#    From the check for a usable file to the saving, the script holds a flock
-#    on <directory>/quorum-pr<n>.lock, so two calls never review the same PR at
-#    once; the second one waits and then reuses what the first one saved. The
-#    lock file stays. A plan takes no lock: one commander reviews it once.
-#    PR では、審査の前と後に先頭のコミットを読む。前後で違えば、何も保存せず、
-#    head= に新しいコミットを入れて head_changed を返す。審査した差分がどの
-#    コミットのものか決まらないためである。使えるファイルを確かめてから保存
-#    するまでは、<ディレクトリ>/quorum-pr<n>.lock に flock を掛けるので、2 つの
-#    呼び出しが同じ PR を同時に審査することは無い。後の呼び出しは待ってから、
-#    先の呼び出しが保存したものを再利用する。lock のファイルは残る。計画は、
-#    1 人の司令塔が 1 回審査するものなので、排他を掛けない。
+#    For a PR the script holds a flock on
+#    <directory>/<repository>/quorum-pr<n>.lock from before it reads the head
+#    commit until it has saved, so two calls never review the same PR at once;
+#    the second one waits and then reuses what the first one saved. The head
+#    commit is read only after the lock is taken, and the names of the JSON
+#    and of the marker are made from that value: a push made while the call
+#    waited is then seen, so the files of the commit before it are not reused
+#    and the review of the new diff is not compared with the old head. The
+#    head is read again after the review. When the two differ, nothing is
+#    saved and the result is head_changed with the new commit in head=: it
+#    would not be known which commit the review was about. The lock file
+#    stays. A plan takes no lock: one commander reviews it once.
+#    PR では、先頭のコミットを読む前から保存するまで、
+#    <ディレクトリ>/<リポジトリ>/quorum-pr<n>.lock に flock を掛けるので、2 つ
+#    の呼び出しが同じ PR を同時に審査することは無い。後の呼び出しは待ってから、
+#    先の呼び出しが保存したものを再利用する。先頭のコミットは排他を取った後に
+#    読み、JSON と印の名前はその値から作る。排他を待つあいだの push が見える
+#    ので、前のコミットのファイルを再利用せず、新しい差分の審査を古い先頭と
+#    比べることも無い。審査の後に、先頭のコミットをもう一度読む。前後で違えば、
+#    何も保存せず、head= に新しいコミットを入れて head_changed を返す。審査
+#    した差分がどのコミットのものか決まらないためである。lock のファイルは
+#    残る。計画は、1 人の司令塔が 1 回審査するものなので、排他を掛けない。
 #
 # 5. Counting the votes / 票を数える
 #    configured is the length of votes. approve and reject are the votes with
@@ -122,36 +161,69 @@
 #   --focus sentence (review has no input made for plans, so this is a trial).
 #   --retry only matters for a PR: it calls again after a failed call. A
 #   usable JSON is reused with --retry too.
-#   Without waiting for a lock, one call ends within QUORUM_REVIEW_TIMEOUT + 10
-#   + 2 x QUORUM_REVIEW_GH_TIMEOUT seconds: 550 by default. Give the call at
-#   least that long (the Bash tool: timeout 600000). A call that is stopped
-#   from outside leaves neither a JSON nor a marker, so the next one pays again.
+#   One call ends within QUORUM_REVIEW_DEADLINE seconds, the wait for the lock
+#   included: 590 by default, which is the 600 seconds a foreground Bash tool
+#   call may take minus 10 for starting the call (the Bash tool: timeout
+#   600000). A call that is stopped from outside leaves neither a JSON nor a
+#   marker, so the next one pays again; the deadline is there to end the call
+#   by itself before that. It is kept in two places.
+#   - The wait for the lock ends QUORUM_REVIEW_GH_TIMEOUT + 5 + 5 seconds
+#     before the deadline (70 by default), which is the time to read the head
+#     and to reuse a saved JSON. By default the wait is at most 520 seconds.
+#   - A review is started only while the time left covers the review and what
+#     follows it: QUORUM_REVIEW_TIMEOUT + 10 (the review, and stopping it) +
+#     QUORUM_REVIEW_GH_TIMEOUT + 5 (reading the head again, and stopping gh)
+#     + 5 (saving) seconds, 420 + 10 + 60 + 5 + 5 = 500 by default. With less
+#     left, the review is not started: the result is unavailable, no marker is
+#     left, and the next call reviews. By default 590 - 500 = 90 seconds may
+#     pass before the review (the wait for the lock and the first gh call).
+#   For a plan the time after the review is the 5 seconds of saving alone.
 #   リポジトリの中で呼ぶ。PR では `copilot-quorum review --pr <n>` を --focus
 #   なしで呼ぶ(実装した側の見立てを審査する側に渡さないため)。計画では、
 #   指示書を review の標準入力に流し、決まった 1 文だけを --focus に渡す
 #   (review には計画を渡す専用の口が無いので、これは試しである)。--retry は
 #   PR のときだけ意味を持ち、失敗した呼び出しの後に呼び直す。使える JSON が
 #   在れば、--retry を付けても再利用する。
-#   排他を待たなければ、1 回の呼び出しは QUORUM_REVIEW_TIMEOUT + 10 +
-#   2 x QUORUM_REVIEW_GH_TIMEOUT 秒(既定で 550 秒)の内に終わる。呼ぶ側は、
-#   それより長く待つ(Bash ツールなら timeout 600000)。外から止められた
-#   呼び出しは JSON も印も残さないので、次の呼び出しがもう一度費用を払う。
+#   1 回の呼び出しは、排他の待ちを含めて、QUORUM_REVIEW_DEADLINE 秒の内に
+#   終わる。既定は 590 秒で、Bash ツールの前面の呼び出しの上限 600 秒から、
+#   呼び出しの起動の 10 秒を引いた値である(Bash ツールなら timeout 600000)。
+#   外から止められた呼び出しは JSON も印も残さず、次の呼び出しがもう一度費用を
+#   払う。締切は、その前にスクリプトが自分で終わるために在り、2 か所で守る。
+#   - 排他の待ちは、締切の QUORUM_REVIEW_GH_TIMEOUT + 5 + 5 秒前(既定で 70 秒
+#     前)に打ち切る。これは、先頭のコミットを読み、保存した JSON を再利用する
+#     ための時間である。既定では、待つのは最大 520 秒である。
+#   - 審査は、残り時間が審査とその後始末に足りるときだけ始める。要る時間は、
+#     QUORUM_REVIEW_TIMEOUT + 10(審査と、その打ち切り)+
+#     QUORUM_REVIEW_GH_TIMEOUT + 5(先頭のコミットの読み直しと、gh の打ち切り)
+#     + 5(保存)秒で、既定では 420 + 10 + 60 + 5 + 5 = 500 秒である。足りな
+#     ければ審査を始めず、unavailable を返す。印は残さないので、次の呼び出しが
+#     審査する。既定では、審査の前に使えるのは 590 - 500 = 90 秒(排他の待ちと
+#     最初の gh)である。
+#   計画では、審査の後に要る時間は、保存の 5 秒だけである。
 #
 # Environment / 環境変数:
 #   QUORUM_REVIEW_TIMEOUT       seconds one review may take before it is
 #                               stopped (default 420, at least 1). The default
-#                               keeps a whole call under the 600 seconds a
-#                               foreground Bash tool call may take.
-#                               審査を打ち切るまでの秒数。既定は、1 回の
-#                               呼び出しの全体が、Bash ツールの前面の呼び出し
-#                               の上限 600 秒に収まる値である
+#                               leaves room for the rest of a call under the
+#                               deadline (see Usage).
+#                               審査を打ち切るまでの秒数。既定は、締切の内に
+#                               呼び出しの残りの手順が収まる値である(使い方)
 #   QUORUM_REVIEW_GH_TIMEOUT    seconds one gh call may take (default 60, at
 #                               least 1)
 #                               gh の 1 回の呼び出しを打ち切るまでの秒数
-#   QUORUM_REVIEW_LOCK_TIMEOUT  seconds to wait for the lock of the PR
-#                               (default QUORUM_REVIEW_TIMEOUT + 120, at
-#                               least 0)
-#                               PR の排他を待つ秒数
+#   QUORUM_REVIEW_DEADLINE      seconds the whole call may take, the wait for
+#                               the lock included (default 590). It must be at
+#                               least the time one review and what follows it
+#                               need (see Usage); a smaller value is a wrong
+#                               setting (exit 2).
+#                               1 回の呼び出しの全体(排他の待ちを含む)の締切
+#                               の秒数。審査とその後始末に要る時間(使い方)
+#                               より短い値は、設定の誤り(終了コード 2)である
+#   QUORUM_REVIEW_LOCK_TIMEOUT  seconds to wait for the lock of the PR at
+#                               most (default: as long as the deadline allows,
+#                               at least 0). The deadline cuts a longer wait.
+#                               PR の排他を待つ秒数の上限。既定は、締切が許す
+#                               かぎり待つ。締切より長い待ちは、締切が打ち切る
 #   QUORUM_REVIEW_ALLOW         the allow list file
 #                               (default ~/.claude/quorum_allow)
 #                               許可の一覧のファイル
@@ -166,12 +238,18 @@
 #   124 or 137 stopped by the timeout), or "-" when it was not called. head=
 #   is the full head commit of the PR, or "-". json= is the saved or reused
 #   file, or "-"; it is the last field, so it runs to the end of the line.
+#   When the votes were read but the JSON could not be saved, the result is
+#   unavailable with json=-, and the counts and votes: still show what was
+#   read: the reasons of the votes and the synthesis are lost with the JSON.
 #   stdout の終わりは、いつも上の行がこの順で並ぶ。reason: は 0 行以上で、結果
 #   の理由。meaning: は結果の意味で、結果ごとに決まった文。votes: は読めた票で、
 #   無ければ "votes: -"。exit= は review の終了コード(0 が承認、1 が否認、2 が
 #   実行の失敗、124 か 137 が時間切れ)で、呼ばなかったときは "-"。head= は PR の
 #   先頭のコミットの完全な sha か "-"。json= は保存したか再利用したファイルか
 #   "-" で、最後の欄なので行末までがパスである。
+#   票を読めたのに JSON を保存できなかったときは、unavailable(json=-)を返し、
+#   票の数と votes: の行には読めた票を出す。票の理由と統合の結論は、JSON と
+#   一緒に失われる。
 #
 # Results / 結果:
 #   | result       | meaning / 意味                                          |
@@ -264,11 +342,30 @@ setting() {
   printf -v "$1" '%d' "$((10#$value))"
 }
 # Declared here, since setting assigns them by name / setting が名前で代入するので、ここで宣言する
-review_timeout='' gh_timeout='' lock_timeout=''
+review_timeout='' gh_timeout='' lock_timeout='' deadline=''
 setting review_timeout QUORUM_REVIEW_TIMEOUT 420 1
 setting gh_timeout QUORUM_REVIEW_GH_TIMEOUT 60 1
-setting lock_timeout QUORUM_REVIEW_LOCK_TIMEOUT "$((review_timeout + 120))" 0
+setting deadline QUORUM_REVIEW_DEADLINE 590 1
+setting lock_timeout QUORUM_REVIEW_LOCK_TIMEOUT "$deadline" 0
 allow_file="${QUORUM_REVIEW_ALLOW:-${HOME:-}/.claude/quorum_allow}"
+
+# The deadline is measured on SECONDS, which counts from the start of this
+# shell. The budgets below are the seconds a step may take at most, the time
+# to stop a command that does not end included (timeout -k).
+# 締切は、このシェルが始まってからの秒数 SECONDS で測る。下の値は、各手順に
+# かかる秒数の上限で、終わらないコマンドを止める時間(timeout -k)を含む。
+readonly review_grace=10 gh_grace=5 save_margin=5
+# head_budget: reading the head commit once / 先頭のコミットを 1 回読む
+readonly head_budget=$((gh_timeout + gh_grace))
+# review_budget: one review and everything after it / 審査 1 回と、その後の全部
+if [ "$mode" = pr ]; then
+  readonly review_budget=$((review_timeout + review_grace + head_budget + save_margin))
+else
+  readonly review_budget=$((review_timeout + review_grace + save_margin))
+fi
+if [ "$deadline" -lt "$review_budget" ]; then
+  die "QUORUM_REVIEW_DEADLINE must be at least $review_budget, the time one review and what follows it need, got '$deadline'"
+fi
 
 # 3. The result line / 結果の行
 configured=0 cast=0 approve=0 reject=0 errors=0
@@ -386,7 +483,7 @@ fi
 
 # 5. Tools and places / 道具と置き場
 need jq timeout flock mktemp
-[ "$mode" != pr ] || need gh
+[ "$mode" != pr ] || need gh sha256sum
 if ! work="$(mktemp -d 2>/dev/null)"; then
   work=''
   reason '作業用のディレクトリを作れない(mktemp -d の失敗)'
@@ -397,7 +494,45 @@ if ! { mkdir -p -- "$out_dir" 2>/dev/null && abs_dir="$(cd -- "$out_dir" 2>/dev/
   finish unavailable
 fi
 out_dir="$abs_dir"
-[ "$mode" != plan ] || target="$out_dir/$(basename -- "$target")"
+
+# repo_key: the name of the directory of this repository under the given one:
+# the base name of the root, "-", and the first 12 hex digits of the SHA-256 of
+# the root's absolute path. The base name is only there for a reader; the
+# digits tell two roots with the same base name apart. LC_ALL=C makes the
+# pattern mean the same bytes under every locale.
+# repo_key: 渡されたディレクトリの下の、このリポジトリのディレクトリの名前。
+# ルートの basename、"-"、ルートの絶対パスの SHA-256 の先頭 12 桁をつなぐ。
+# basename は人が読むためのもので、同じ basename の 2 つのルートは桁で分かれる。
+# LC_ALL=C は、パターンがどのロケールでも同じバイトを指すようにする。
+repo_key() {
+  local LC_ALL=C name sum
+  name="$(basename -- "$repo_root")"
+  name="${name//[!A-Za-z0-9._-]/_}"
+  sum="$(printf '%s' "$repo_root" | sha256sum 2>/dev/null)" || return 1
+  sum="${sum%% *}"
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s-%s' "${name:0:40}" "${sum:0:12}"
+}
+
+# place: the directory the JSON goes to. For a PR it is the directory of the
+# repository, which also holds the marker and the lock; for a plan it is the
+# directory of the given file.
+# place: JSON を置くディレクトリ。PR ではリポジトリごとのディレクトリで、印と
+# lock もここに置く。計画では、渡されたファイルのディレクトリである。
+if [ "$mode" = plan ]; then
+  place="$out_dir"
+  target="$place/$(basename -- "$target")"
+else
+  if ! key="$(repo_key)"; then
+    reason "リポジトリ ${repo_root} のディレクトリの名前を作れない(sha256sum の失敗)"
+    finish unavailable
+  fi
+  place="$out_dir/$key"
+  if ! mkdir -p -- "$place" 2>/dev/null; then
+    reason "リポジトリごとのディレクトリ ${place} を作れない"
+    finish unavailable
+  fi
+fi
 
 # 6. Reading a result / 結果を読む
 # Both filters read the file slurped, so that an empty file is "no value" and
@@ -484,7 +619,7 @@ judge() {
 # head_of_pr: 先頭のコミットを出す。失敗の理由は $work/gh.err に残す
 head_of_pr() {
   local out
-  out="$(timeout -k 5 "$gh_timeout" gh pr view "$pr" --json headRefOid --jq .headRefOid 2>"$work/gh.err")" || return 1
+  out="$(timeout -k "$gh_grace" "$gh_timeout" gh pr view "$pr" --json headRefOid --jq .headRefOid 2>"$work/gh.err")" || return 1
   if ! [[ "$out" =~ ^[0-9a-f]{40,64}$ ]]; then
     echo 'headRefOid がコミットの形でない' >"$work/gh.err"
     return 1
@@ -492,36 +627,48 @@ head_of_pr() {
   printf '%s' "$out"
 }
 
-before=''
-if [ "$mode" = pr ]; then
-  if ! before="$(head_of_pr)"; then
-    reason "gh pr view ${pr} が失敗した: $(last_line "$work/gh.err")"
-    finish unavailable
-  fi
-  head_sha="$before"
-  target="$out_dir/quorum-pr${pr}-${before}.json"
-  marker="$target.failed"
-fi
-
-# 8. Lock, then reuse / 排他してから、再利用を確かめる
-# One lock per PR, so that calls for other PRs in the same directory do not
+# 8. Lock, then the head commit, then reuse / 排他、先頭のコミット、再利用の順
+# One lock per PR, so that calls for other PRs of the same repository do not
 # wait for each other. A plan takes no lock, which also keeps lock files out of
 # the directory the plan's JSON goes to.
-# 排他は PR ごとに 1 つ。同じディレクトリのほかの PR の呼び出しを待たせない。
+# 排他は PR ごとに 1 つ。同じリポジトリのほかの PR の呼び出しを待たせない。
 # 計画は排他を掛けない。計画の JSON を置くディレクトリに lock のファイルを
 # 残さないためでもある。
 lock_fd=''
+before=''
 if [ "$mode" = pr ]; then
-  lock="$out_dir/quorum-pr${pr}.lock"
+  lock="$place/quorum-pr${pr}.lock"
   if ! : 2>/dev/null >>"$lock"; then
     reason "排他のファイル ${lock} を作れない"
     finish unavailable
   fi
   exec {lock_fd}>>"$lock"
-  if ! flock -w "$lock_timeout" "$lock_fd"; then
-    reason "PR ${pr} の排他(flock)を ${lock_timeout} 秒待っても取れなかった"
+  # The wait ends early enough to still read the head and reuse a saved JSON
+  # before the deadline. flock reads a wait of 0 as "do not wait".
+  # 待ちは、締切までに先頭のコミットを読んで、保存した JSON を再利用できる
+  # ところで打ち切る。flock は、待ちが 0 なら待たずに試す。
+  lock_wait=$((deadline - SECONDS - head_budget - save_margin))
+  [ "$lock_wait" -ge 0 ] || lock_wait=0
+  [ "$lock_wait" -le "$lock_timeout" ] || lock_wait="$lock_timeout"
+  if ! flock -w "$lock_wait" "$lock_fd"; then
+    reason "PR ${pr} の排他(flock)を ${lock_wait} 秒待っても取れなかった"
     finish unavailable
   fi
+  # The head is read under the lock, and the names of the JSON and of the
+  # marker are made from it. Read before the lock, the value would be stale
+  # after a push made during the wait: the files of the commit before it would
+  # be reused, or the review of the new diff would be compared with the old
+  # head and dropped.
+  # 先頭のコミットは排他を取った後に読み、JSON と印の名前はその値から作る。
+  # 排他の前に読むと、待つあいだの push で値が古くなる。前のコミットのファイル
+  # を再利用するか、新しい差分の審査を古い先頭と比べて捨てることになる。
+  if ! before="$(head_of_pr)"; then
+    reason "gh pr view ${pr} が失敗した: $(last_line "$work/gh.err")"
+    finish unavailable
+  fi
+  head_sha="$before"
+  target="$place/quorum-pr${pr}-${before}.json"
+  marker="$target.failed"
 fi
 
 if [ -e "$target" ]; then
@@ -561,16 +708,28 @@ failed() {
   finish unavailable
 }
 
+# A review that could not end before the deadline is not started. Stopped from
+# outside, it would leave neither a JSON nor a marker, and the next call would
+# pay for the same review again. Nothing was paid here, so no marker is left.
+# 締切までに終われない審査は始めない。外から止められた審査は JSON も印も残さず、
+# 次の呼び出しが同じ審査の費用をもう一度払うためである。ここでは費用を払って
+# いないので、印は残さない。
+left=$((deadline - SECONDS))
+if [ "$left" -lt "$review_budget" ]; then
+  reason "全体の締切 ${deadline} 秒までの残りは ${left} 秒で、審査とその後始末に要る ${review_budget} 秒に足りないので、審査を始めなかった(呼び直すと審査する)"
+  finish unavailable
+fi
+
 # The review does not inherit the lock: a process it leaves behind must not
 # keep the PR locked.
 # review には排他を渡さない。review が残したプロセスが、PR の排他を握り続け
 # ないようにする。
 code=0
 if [ "$mode" = pr ]; then
-  timeout -k 10 "$review_timeout" copilot-quorum review --pr "$pr" --output json \
+  timeout -k "$review_grace" "$review_timeout" copilot-quorum review --pr "$pr" --output json \
     </dev/null >"$work/out" 2>"$work/err" {lock_fd}>&- || code=$?
 else
-  timeout -k 10 "$review_timeout" copilot-quorum review --focus "$plan_focus" --output json \
+  timeout -k "$review_grace" "$review_timeout" copilot-quorum review --focus "$plan_focus" --output json \
     <"$plan" >"$work/out" 2>"$work/err" || code=$?
 fi
 review_exit="$code"
@@ -611,13 +770,22 @@ fi
 # Written next to the final name first, then renamed, so that a reader never
 # sees a half-written file. / 最後の名前の隣に書いてから名前を変えるので、
 # 読む側が書きかけのファイルを見ることは無い。
-if tmp_json="$(mktemp "$out_dir/.quorum_review.XXXXXX" 2>/dev/null)" \
+# A directory at the final name is a failure too: mv would move the file into
+# it and report success. / 最後の名前がディレクトリのときも失敗にする。mv は
+# ファイルをその中に入れて、成功を返すためである。
+if tmp_json="$(mktemp "$place/.quorum_review.XXXXXX" 2>/dev/null)" \
   && cp -- "$work/out" "$tmp_json" 2>/dev/null \
+  && [ ! -d "$target" ] \
   && mv -f -- "$tmp_json" "$target" 2>/dev/null; then
   tmp_json=''
   json_out="$target"
   [ -z "$marker" ] || rm -f -- "$marker"
 else
-  reason "結果を ${target} に保存できなかった(次の呼び出しは、審査を呼び直す)"
+  # Without the JSON nobody can read why the models voted as they did, so the
+  # votes are not passed on as a result. The marker keeps the next gate check
+  # from paying for the same review again.
+  # JSON が無いと、票の理由も統合の結論も読めないので、票を結果として返さない。
+  # 印は、次の関所の取り直しが同じ審査の費用をもう一度払わないために残す。
+  failed "結果を ${target} に保存できなかった(票の数と votes: の行は読めた票だが、JSON が無いので票の理由と統合の結論は読めない)"
 fi
 judge
