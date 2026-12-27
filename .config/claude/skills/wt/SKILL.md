@@ -219,6 +219,7 @@ bash ~/.claude/skills/wt/worker_wait.sh <agent-name>
 ### 6. PR のマージ世話
 PR 作成の報告を受けたらマージ可否を判断する(関所とマージの正は `~/.claude/agents/secretary.md` の定型 2・3 と「罠」)。
 - MUST: 関所の確認とマージは `subagent_type: secretary` に委ね、マージは決定者の OK が在るときだけ(PR の一覧と OK を書いて)委ねる[W-109]
+- MUST: 関所を委ねる前に `references/quorum.md` を Read し、合議を呼ぶかどうかと JSON の置き場を secretary に渡す。マージの可否を聞くときは投票の内訳を添え、合議の結果を関所の条件に足さない[W-139][W-140][W-141][W-142]
 - MUST: 関所を通らずに返った PR は、未解決の review thread が 1 件以上なら CI を待たずに即エスカレーションし(差し戻すか報告する)、0 件なら required checks の完了を待ち、`DIRTY` なら rebase/merge を差し戻すかエスカレーションする[W-110][W-111][W-112]
 
 #### 差し戻しの渡し方
