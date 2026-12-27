@@ -164,8 +164,8 @@ dpp.vimは起動時に`state.vim`/`startup.vim`を読み込むだけで、dein�
 
 ### KeyQuest (shortcut-key adventure game / ショートカットキーを覚えるゲーム)
 
-`.config/nvim/lua/keyquest/` is a local Lua module, loaded by `init.lua` without dpp. Each scene is cleared when the buffer or the cursor reaches the goal state in Normal mode.
-`.config/nvim/lua/keyquest/` は、`init.lua` が dpp を通さずに読み込むローカルの Lua モジュールです。各場面は、Normal モードでバッファかカーソルがゴールの状態になるとクリアになります。
+[keyquest.nvim](https://github.com/music-brain88/keyquest.nvim) is loaded lazily by dpp (`dpp_lazy.toml`, `on_cmd`). Each scene is cleared when the buffer or the cursor reaches the goal state in Normal mode.
+[keyquest.nvim](https://github.com/music-brain88/keyquest.nvim) は、dpp が遅延で読み込みます(`dpp_lazy.toml`、`on_cmd`)。各場面は、Normal モードでバッファかカーソルがゴールの状態になるとクリアになります。
 
 | Command | Description | 説明 |
 |---------|-------------|------|
@@ -174,8 +174,6 @@ dpp.vimは起動時に`state.vim`/`startup.vim`を読み込むだけで、dein�
 | `:KeyQuest hint` | Show a hint | ヒントを出す |
 | `:KeyQuest retry` | Retry the scene | 場面をやり直す |
 | `:KeyQuest exit` | Quit the game | 終了する |
-
-Headless check / headless の確認: `nvim --headless -u NONE -l tools/keyquest/chapter_test.lua "$PWD"`
 
 ### Terminal (neoterm)
 

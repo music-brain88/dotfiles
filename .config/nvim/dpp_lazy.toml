@@ -6,6 +6,12 @@ on_ft = ['md', 'markdown']
 repo = 'thinca/vim-quickrun'
 on_cmd = ['QuickRun']
 
+# ショートカットキーを覚えるアドベンチャー形式のゲーム / An adventure game for learning shortcut keys.
+# plugin/keyquest.lua が :KeyQuest を登録するので、設定は要らない / plugin/keyquest.lua registers :KeyQuest, so no config is needed.
+[[plugins]]
+repo = 'music-brain88/keyquest.nvim'
+on_cmd = ['KeyQuest']
+
 [[plugins]]
 repo = 'kat0h/bufpreview.vim'
 # コマンドはftpluginがバッファローカルに定義するのでon_ftで読む / Commands are defined buffer-locally by the ftplugin, so load via on_ft.
