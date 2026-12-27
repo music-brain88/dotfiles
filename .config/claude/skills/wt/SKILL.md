@@ -10,6 +10,7 @@ description: "タスクの説明からブランチ名を自動生成し、herdr 
 
 ## Parameters
 - タスク説明(必須): `/wt` に続く自然文
+- `--no-quorum`(任意): 合議の審査(`copilot-quorum review`)を外す。既定は付ける
 
 ## Steps
 末尾の `[W-nnn]` は `~/.claude/skills/wt/references/constraints.md` の同じ番号の全文を指す。根拠は同じ場所の `rationale.md` に在る。
@@ -165,6 +166,9 @@ worker の窓は 400k、追加の作業ラウンドを止める閾値は 300,000
 - MUST: `## 制約` の context の閾値(300,000 トークン)と要約の後の読み直しの 2 行を削らない。値を下げるときはその行に理由を 1 行足す[W-079]
 - MUST: 指示書は `templates/worker-brief.md` の前書きの file:line の決まりに沿って書き、読む量の上限の数字だけで済ませない[W-080]
 - MUST: テンプレートの差出人 `<sender>`(2 箇所)には worker の herdr の名前を、名前が無ければブランチ名の `/` を `-` にした名前を埋める[W-128]
+
+#### 計画の審査(合議)
+- MUST: `--no-quorum` が無ければ、指示書を書いた後、`herdr agent start` の前に `references/quorum.md` を Read し、指示書を合議に流す。結果は関門にしない[W-133][W-134][W-135][W-136][W-137][W-138]
 
 ### 5. 対話プロトコル(委任後の監視と対話)
 

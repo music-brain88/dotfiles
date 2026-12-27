@@ -21,6 +21,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 - 司令塔は対象のリポジトリと checkout のパスを渡す。
 - 司令塔は PR の番号、task の id、スタックの名前、worktree の一覧のような対象リストを渡す。
 - 司令塔は大きい生データを置くスクラッチパッドのパスを渡す。
+- 司令塔は、定型 2 を頼むときに、PR ごとに「合議を呼ぶ」か「合議は呼ばない」かと、合議の JSON を置くディレクトリを渡す。
 
 ## やること
 
@@ -58,12 +59,22 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
    `review.no_open_issues` が、本文に「No open issues」の行があるかどうかを表す。行の全体で照合するので、`No open issues were resolved.` のような文は数えない。
 6. 同じ出力の `review.commit` で、そのレビューがどのコミットに付いたかを読む。`review.commit` が `head` と違うことは、レビューの後に push があったという事実として返すだけにする。関所を通すかどうかの条件には使わない(下記「罠」の「最新コミットへのレビュー着弾」の項)。
 
+7. 司令塔が「合議を呼ぶ」と渡した PR では、checkout のパスの中で次のコマンドを実行する。Bash の timeout は 600000 にする(1 回の呼び出しは、長いと 9 分かかる)。司令塔が「合議は呼ばない」と渡した PR では実行しない。どちらも渡されていない PR では、実行せずに、足りない値として戻りに書く。
+
+   ```bash
+   bash ~/.claude/skills/wt/quorum_review.sh pr <n> <合議の JSON を置くディレクトリ>
+   ```
+
+   このスクリプトは、複数のモデルの合議による審査 `copilot-quorum review --pr <n>` を呼び、票を数える。stdout の終わりに、理由の `reason:` の行(0 行以上)、結果の意味の `meaning:` の行、モデルごとの票の `votes:` の行、結果の行 `result=…` をこの順で出す。同じ先頭のコミットの審査が済んでいれば、スクリプトは審査を呼ばずに保存した JSON を使う(`cached=1`)。そのため、あなたは関所を取り直すたびにこのコマンドを実行してよい。あなたは `--focus` を足さず、`copilot-quorum` を直接呼ばない。`--retry` は、司令塔がプロンプトで「`--retry` を付ける」と渡した PR でだけ付ける。スクリプトの終了コードは、結果が否認でも不成立でも 0 である。終了コードが 2 のときは、スクリプトが引数か設定の誤りで動けなかったので、stderr の行を戻りに書く。
+
 マージ可能なのは以下の3条件が揃った(AND)ときだけ:
 - required checks がすべて通過している
 - base ブランチに追随できている(BEHIND でない)
 - conversation がすべて解決している(未解決の review thread がない)
 
-返す値は PR ごとの番号、渡された worker の名前、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、PR の作者を除いた最新のレビューに「No open issues」の行が在るかどうか、そのレビューが付いたコミットと、それが先頭のコミットと同じかどうかである。レビューが 1 件も無いときは「レビューなし」と返す。
+合議の結果は、この 3 条件に足さない。手順 7 の `result=` が `rejected`・`no_quorum`・`unavailable`・`not_allowed`・`head_changed` のどれであっても、あなたは 3 条件が揃った PR を関所に通し、合議の行を返すだけにする。
+
+返す値は PR ごとの番号、渡された worker の名前、`mergeStateStatus`、`headRefOid`、未解決の thread の数、失敗した check の数、PR の作者を除いた最新のレビューに「No open issues」の行が在るかどうか、そのレビューが付いたコミットと、それが先頭のコミットと同じかどうかである。レビューが 1 件も無いときは「レビューなし」と返す。合議を呼んだ PR では、スクリプトの `reason:` の行・`votes:` の行・`result=` の行を、言い換えず、欄を省かずにそのまま返す。合議を呼ばなかった PR では、「合議は呼ばない(司令塔の指示)」と返す。
 
 あなたは worker の手紙を待たず、郵便受けの手紙を読むことも `ack` することもしない。手紙は司令塔が扱う。
 
@@ -119,6 +130,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 - あなたは対象リストの外に作用しない。ClickUp のコメントと状態の変更、`gh pr update-branch`、worktree の削除も、渡された一覧の対象にだけ行う。
 - あなたは vault を読まず、書かない。vault は司令塔が状態ファイル、判定表、供養を書くノートの保管庫で、中身は判断の産物である。要る値は司令塔がプロンプトで渡す。
 - あなたは diff を読んでレビューしない。
+- あなたは合議の JSON の中身を判断しない。どのモデルの指摘が正しいか、否認に理があるかは司令塔が読んで決める。あなたは、スクリプトが出した行を返すだけにする。
 - あなたは決定者に直接聞かない。迷ったら司令塔に返す。
 - あなたは Chrome を触らない。
 - あなたは `git push`、`git reset --hard`、`git clean`、`git rebase`、`rm -rf` を実行しない。
@@ -159,3 +171,5 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 - `gh pr ready` は auto mode の分類器に止められることがある。止められたら再試行せず、「利用者が `! gh pr ready <n>` を打つ」と司令塔に返す。
 - commit、push、`gh api graphql` を 1 本の Bash に束ねない。束ねると分類器が「External System Writes」で止める。1 コマンドで 1 操作を行う。
 - 待ち受けのループには必ず `timeout` を付ける。時間切れになったら、そこまでの状態を司令塔に返す。
+- `copilot-quorum review` の終了コード(`result=` の行の `exit=`)と、統合の結論(JSON の `synthesis.conclusion`)は食い違うことがある。終了コードが否認で、統合の結論が承認の回を確認した。あなたはどちらが正しいかを決めず、定型 2 の手順 7 の行をそのまま返す。
+- `copilot-quorum review` は、使えないモデルが在って票が足りなくても、終了コードを 2(実行の失敗)にしない。使えないモデルの票は `model_error` として残り、残りの票で 0(承認)か 1(否認)が決まる。そのため、`exit=` で合議が成立したかどうかを読まない。成立したかどうかは `result=`(`no_quorum` が不成立)で読む。
