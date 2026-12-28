@@ -10,6 +10,7 @@
 
 - [Fish Shell](#-fish-shell)
 - [herdr](#-herdr)
+- [herdr-app](#-herdr-app)
 - [Tmux](#%EF%B8%8F-tmux-deprecated-herdrへ移行中) *(deprecated)*
 - [Hyprland](#-hyprland)
 - [Neovim](#-neovim) *(separate document)*
@@ -167,6 +168,105 @@ NAVIGATE モードに入ると、画面下部にバーが表示されます。�
 | `q` / `Esc` | Exit copy mode | コピーモードを抜ける |
 
 herdr はマウス操作にネイティブに対応しています (クリック・ドラッグ選択・境界ドラッグでリサイズ)。
+
+---
+
+## 🪟 herdr-app
+
+herdr-app(GUI の Herdr アプリ)のキーは `.config/herdr-app/keys.json` と、自作の mod の `.config/herdr-app/mods/prefix/`・`.config/herdr-app/mods/navigator/` で定義されています。キーは、上の herdr(TUI)の割り当てを継承しています。
+
+herdr-app の `keys.json` は、1 つのキーに 1 つの動作しか書けません。prefix キーの後に 1 キーを押す 2 段押しは、`prefix` の mod が実現しています。`Ctrl+g` を押すと `prefix` の mod が小さい popup を開き、次の 1 キーを読んで、元の pane にコマンドを流して閉じます。
+
+このリポジトリのファイルは、まだ自動では配られません。配るタスクは Issue #1014 が作ります。それまでは、`mods/prefix/` と `mods/navigator/` を `~/.config/herdr-app/mods/` へ写し、`keys.json` の `global` の `ctrl-g` と `mod:prefix` の節を、実機の `~/.config/herdr-app/keys.json` へ手で足します。
+
+### Prefix Key
+
+| Key | Description |
+|-----|-------------|
+| `Ctrl+g` | Prefix key (prefixキー)。popup が開く |
+| `Ctrl+g` `Ctrl+g` | Send `Ctrl+g` to the terminal (tmux の `send-prefix` 相当)。中で動く herdr や tmux に prefix を届ける |
+
+app が `Ctrl+g` を取るので、端末の中のプログラムに `Ctrl+g` を届けるには 2 回押します。
+
+### Prefix の後のキー
+
+| Keybind | Description | 説明 |
+|---------|-------------|------|
+| `prefix + -` | Split pane horizontally | ペインを横に分割 (下に新しい pane) |
+| `prefix + \|` / `prefix + v` | Split pane vertically | ペインを縦に分割 (右に新しい pane) |
+| `prefix + h/j/k/l` | Move between panes (Vim-style) | ペイン間を移動 (Vim風) |
+| `prefix + z` | Zoom focused pane | ペインをズーム |
+| `prefix + x` | Close pane | ペインを閉じる |
+| `prefix + r` | Resize mode | リサイズモードへ入る |
+| `prefix + w` | NAVIGATE mode | NAVIGATE モードへ入る |
+| `prefix + g` | Open navigator | ナビゲーターを開く |
+| `prefix + o` | Jump to the agent that needs you | 呼んでいる agent へジャンプ |
+| `prefix + c` | New tab | 新規タブ |
+| `prefix + Shift+c` | New space | 新規 space (herdr の workspace に当たる) |
+| `prefix + Ctrl+h` / `prefix + p` | Previous tab | 前のタブへ |
+| `prefix + Ctrl+l` / `prefix + n` | Next tab | 次のタブへ |
+| `prefix + 1..9` | Jump to tab | タブへ直行 |
+| `prefix + Shift+1..9` | Jump to space | space へ直行 |
+| `prefix + Alt+1..9` | Jump to agent | エージェントへ直行 |
+| `prefix + b` | Toggle sidebar | サイドバー表示切替 |
+| `prefix + ?` | Show all keybindings | 全keybind一覧を表示 |
+
+割り当ての無いキーを押すと、popup は閉じずに、届いたキーの名前を出します。`Esc` で閉じます。
+
+`prefix + o` は、状態が blocked の agent を done の agent より先に選び、同じ状態の中では最後に状態が変わった agent を選びます。今居る agent は選びません。当てはまる agent が居ないときは、通知を 1 つ出します。
+
+### リサイズモード (`prefix + r`)
+
+| Keybind | Description | 説明 |
+|---------|-------------|------|
+| `h/j/k/l` / `←/↓/↑/→` | Move the border by 40px | 境界を 40px ずつ動かす |
+| `Esc` / `Enter` / `q` | Leave | 抜ける |
+
+### NAVIGATE モード (`prefix + w`)
+
+| Keybind | Description | 説明 |
+|---------|-------------|------|
+| `↑ / ↓` | Switch space | space 切替 (モードに留まる) |
+| `→` / `Enter` | Move to pane | ペインへ移動 |
+| `g` | Open navigator | ナビゲーターを開く |
+| `c` | New tab | 新規タブ |
+| `v` / `\|` / `-` | Split pane | ペイン分割 |
+| `z` | Zoom | ズーム |
+| `r` | Resize mode | リサイズモード |
+| `x` | Close | 閉じる |
+| `esc` | Back | 戻る |
+
+herdr の NAVIGATE モードと違い、`↑ / ↓` と `r` のほかのキーは、1 回押すと popup が閉じます。
+
+### ナビゲーター (`prefix + g`)
+
+ナビゲーターは、全部の space × tab × pane を、畳まずにツリー表示します。見出しに、状態ごとの pane の数が出ます。
+
+| Keybind | Description | 説明 |
+|---------|-------------|------|
+| `/` | Search | 検索 (`Enter` で絞ったまま移動に戻る) |
+| `j/k` / `↑/↓` | Move | 上下移動 |
+| `enter` | Switch to selected | 選択先へ切替 |
+| `b` | Filter: blocked | 状態フィルタ: ブロック中 |
+| `w` | Filter: working | 状態フィルタ: 作業中 |
+| `i` | Filter: idle | 状態フィルタ: 待機中 |
+| `d` | Filter: done | 状態フィルタ: 完了 |
+| `a` | Filter: all | 全表示 |
+| `esc` | Close | 閉じる |
+
+ナビゲーターが出すのは、herdr-app の space だけです。herdr-app の端末の中で動かしている herdr(TUI)の workspace は、1 つの pane として出ます。
+
+### herdr から継承していないキー
+
+| herdr のキー | 役 | 理由 |
+|---|---|---|
+| `prefix + [` | Copy mode | herdr-app にコピーモードが無い |
+| `prefix + q` | Detach | herdr-app は、窓を閉じても端末が動き続ける |
+| `prefix + Shift+r` | Reload config | `keys.json` は、保存した時点で効く |
+
+### Prefix を使わないキー
+
+`keys.json` の `global` と `terminal` の節には、herdr-app の既定に近い同時押しのキーも残しています(`Alt+h/j/k/l` でペイン移動、`Ctrl+Shift+o` / `Ctrl+Shift+e` で分割、`Ctrl+Shift+k` で picker など)。全部の一覧は `prefix + ?` で出ます。
 
 ---
 
