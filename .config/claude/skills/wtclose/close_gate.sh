@@ -225,6 +225,18 @@ days_since() {
 fail_ids=()
 fail_msgs=()
 notes=()
+# The record of each background task and session cron that P5 looked at, one JSON
+# object per item: {"id","kind","type","has_command","status","verdict"}. kind is
+# "task" or "cron". verdict is "stop" or "bare" (these block), "covered" (passes) or
+# "done" (a finished task, which is not judged). It stays empty when P5 returns
+# before reading the items. The bodies (description, command, prompt, schedule) are
+# never written here.
+# P5 が見た裏タスクと予約の 1 個ごとの記録。1 個が 1 つの JSON のオブジェクト
+# {"id","kind","type","has_command","status","verdict"} である。kind は "task" か
+# "cron"。verdict は "stop" と "bare"(この 2 つは止める)、"covered"(通す)、"done"
+# (終わった裏タスク。判定には使わない)のどれか。P5 が裏タスクを見ずに返ったときは
+# 空のままである。本文(description・command・prompt・schedule)はここに書かない。
+p5_items=()
 
 # fail <id> <what is missing> <what to write to pass>
 # fail <番号> <何がそろっていないか> <何を書けば通るか>
@@ -800,8 +812,17 @@ note_workers_without_rearm() {
   done <<<"$1"
 }
 
+# p5_item <kind> <has_command> <verdict> <id> <type> <status>: add one item to the
+# record. id, type and status arrive as JSON strings that jq already encoded.
+# p5_item <kind> <has_command> <verdict> <id> <type> <status>: 記録に 1 個足す。
+# id・type・status は、jq が JSON の文字列にした後の形で受け取る。
+p5_item() {
+  p5_items+=("{\"id\":$4,\"kind\":\"$1\",\"type\":$5,\"has_command\":$2,\"status\":$6,\"verdict\":\"$3\"}")
+}
+
 check_p5() {
   local src="${own_state:-/dev/null}" workers records line value kind raw command label known covered
+  local j_id j_type j_status has_command
   local -a rearm_values=() stop_items=() bare_items=() bare_forms=()
   local n_covered=0
   workers="$(section_body "$src" "$sec_workers")"
@@ -820,16 +841,27 @@ check_p5() {
   fi
   # Records end with \036 and fields with \037, because a command may hold newlines.
   # レコードの区切りは \036、欄の区切りは \037 にする。command が改行を含むためである。
+  # The first field is "task", "done" (a finished task: recorded, never judged) or
+  # "cron". The last three fields are id, type and status for the record, already
+  # encoded as JSON strings (tojson escapes every control character, so they cannot
+  # hold a separator): only null and a missing key take the default.
+  # 最初の欄は "task"・"done"(終わった裏タスク。記録には書くが、判定には使わない)・
+  # "cron" のどれか。最後の 3 欄は記録に書く id・type・status で、JSON の文字列にして
+  # 渡す(tojson は制御文字を全部エスケープするので、区切りの文字を含まない)。既定の値に
+  # するのは、null のときとキーが無いときだけである。
   records="$(printf '%s' "$input_json" | jq -j '
     def done_status: (.status // "running") | test("^(completed|failed|killed|stopped|done)$");
     def field: gsub("[\u001e\u001f]"; " ");
     def oneline: gsub("[\\n\\r\\t]+"; " ");
-    ((.background_tasks // [])[] | select(done_status | not)
-      | ["task", ((.command // "") | tostring | field),
-         ("裏タスク \(.id // "?")(\(.type // "?")): \(.description // "")\(if .command then " — " + (.command | tostring) else "" end)" | oneline | field)]
+    def json_text(default): (if . == null then default else tostring end) | tojson;
+    ((.background_tasks // [])[]
+      | [(if done_status then "done" else "task" end), ((.command // "") | tostring | field),
+         ("裏タスク \(.id // "?")(\(.type // "?")): \(.description // "")\(if .command then " — " + (.command | tostring) else "" end)" | oneline | field),
+         (.id | json_text("?")), (.type | json_text("?")), (.status | json_text("running"))]
       | join("\u001f") + "\u001e"),
     ((.session_crons // [])[]
-      | ["cron", "", ("予約 \(.id // "?")(\(.schedule // "?")): \(.prompt // "")" | oneline | field)]
+      | ["cron", "", ("予約 \(.id // "?")(\(.schedule // "?")): \(.prompt // "")" | oneline | field),
+         (.id | json_text("?")), ("cron" | tojson), ("scheduled" | tojson)]
       | join("\u001f") + "\u001e")' 2>/dev/null)" || {
     note "P5: hook 入力の background_tasks を読めなかったので、未確認として通した"
     return
@@ -837,10 +869,19 @@ check_p5() {
   while IFS= read -r line; do
     if value="$(rearm_value "$line")"; then rearm_values+=("$value"); fi
   done <<<"$workers"
-  while IFS=$'\037' read -r -d $'\036' kind raw label; do
+  while IFS=$'\037' read -r -d $'\036' kind raw label j_id j_type j_status; do
     command="$(normalize_command "$raw")"
+    has_command=true
+    [ -n "$command" ] || has_command=false
+    # A finished task is decided first: it is only recorded and never judged.
+    # 終わった裏タスクは最初に決める。記録に書くだけで、判定には使わない。
+    if [ "$kind" = 'done' ]; then
+      p5_item task "$has_command" 'done' "$j_id" "$j_type" "$j_status"
+      continue
+    fi
     if [ "$kind" = 'cron' ] || [ -z "$command" ]; then
       stop_items+=("$label")
+      p5_item "$kind" "$has_command" stop "$j_id" "$j_type" "$j_status"
       continue
     fi
     covered=0
@@ -849,8 +890,10 @@ check_p5() {
     done
     if [ "$covered" -eq 1 ]; then
       n_covered=$((n_covered + 1))
+      p5_item task true covered "$j_id" "$j_type" "$j_status"
     else
       bare_items+=("$label")
+      p5_item task true bare "$j_id" "$j_type" "$j_status"
       bare_forms+=("- <worker の名前>(pane <pane_id>、worktree <path>、指示書 <path>、待っているもの: <何>、${rearm_tag} \`$(rearm_form "$raw")\`)")
     fi
   done <<<"$records"
@@ -1280,8 +1323,19 @@ unique_ids() {
   printf '%s' "$out"
 }
 
-# Append one line per run to _gate_log.jsonl (never blocks on failure).
-# 1 回の判定を _gate_log.jsonl に 1 行追記する(失敗しても止めない)。
+# Join JSON values that are already encoded into a JSON array (json_array only
+# takes plain strings) / JSON にした後の値を並べて配列にする(json_array は素の文字列しか受けない)
+json_raw_array() {
+  local IFS=','
+  printf '[%s]' "$*"
+}
+
+# Append one line per run to _gate_log.jsonl (never blocks on failure). The last
+# key, p5_items, holds what P5 looked at, one object per background task and
+# session cron, on a pass as well as on a block (see p5_items above for the shape).
+# 1 回の判定を _gate_log.jsonl に 1 行追記する(失敗しても止めない)。最後のキー
+# p5_items は、P5 が見た裏タスクと予約の 1 個ごとの記録で、止めた回にも通した回にも
+# 書く(形は、上の p5_items の説明のとおり)。
 write_log() {
   [ -d "$wb_dir" ] || return 0
   local result='pass' ids msg
@@ -1292,19 +1346,22 @@ write_log() {
   done
   ids="$(unique_ids)"
   [ -z "$ids" ] || IFS=',' read -r -a idlist <<<"$ids"
-  printf '{"ts":%s,"project":%s,"session_id":%s,"mode":%s,"result":%s,"failed":%s,"reasons":%s,"notes":%s,"stop_hook_active":%s,"candidates":%d,"elapsed_ms":%d}\n' \
+  printf '{"ts":%s,"project":%s,"session_id":%s,"mode":%s,"result":%s,"failed":%s,"reasons":%s,"notes":%s,"stop_hook_active":%s,"candidates":%d,"elapsed_ms":%d,"p5_items":%s}\n' \
     "$(json_str "$ts")" "$(json_str "$project")" "$(json_str "$session_id")" "$(json_str "$mode")" \
     "$(json_str "$result")" "$(json_array "${idlist[@]}")" "$(json_array "${reasons[@]}")" \
     "$(json_array "${notes[@]}")" "$stop_hook_active" "$candidate_count" "$(elapsed_ms)" \
+    "$(json_raw_array "${p5_items[@]}")" \
     >>"$wb_dir/$log_name" 2>/dev/null || note "記録 ${wb_dir}/${log_name} に書けなかった"
 }
 
 # Record an unexpected failure (called from on_exit; only when the workbench exists).
+# p5_items is always [] here, like failed, so that every line has the key.
 # 想定外の失敗を記録する(on_exit から呼ぶ。作業記憶があるときだけ書く)。
+# どの行にもキーが在るように、p5_items は failed と同じく、いつも [] で書く。
 # shellcheck disable=SC2329 # invoked from on_exit / on_exit から呼ばれる
 write_error_log() {
   if [ -z "$wb_dir" ] || [ ! -d "$wb_dir" ]; then return 0; fi
-  printf '{"ts":%s,"project":%s,"session_id":%s,"mode":%s,"result":"error","failed":[],"reasons":%s,"notes":%s,"stop_hook_active":%s,"candidates":0,"elapsed_ms":%d}\n' \
+  printf '{"ts":%s,"project":%s,"session_id":%s,"mode":%s,"result":"error","failed":[],"reasons":%s,"notes":%s,"stop_hook_active":%s,"candidates":0,"elapsed_ms":%d,"p5_items":[]}\n' \
     "$(json_str "${ts:-}")" "$(json_str "${project:-}")" "$(json_str "${session_id:-}")" "$(json_str "$mode")" \
     "$(json_array "$1")" "$(json_array "${notes[@]}")" "${stop_hook_active:-false}" "$(elapsed_ms)" \
     >>"$wb_dir/$log_name"
