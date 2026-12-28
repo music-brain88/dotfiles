@@ -79,10 +79,11 @@ export default class Navigator extends View {
     } else if (k === "down") move(1);
     else if (k === "up") move(-1);
     else if (this.searching) {
-      if (k === "backspace") {
-        this.query = this.query.slice(0, -1);
-        if (!this.query) this.searching = false;
-      } else if (!m.control && !m.alt && e.key_char?.length === 1) this.query += e.key_char;
+      // An empty query keeps the search mode: only Enter and Esc leave it, so a
+      // letter typed after clearing is still part of the query, never a filter.
+      // 検索語が空でも検索モードに留まる。抜けるのは Enter と Esc だけ。
+      if (k === "backspace") this.query = this.query.slice(0, -1);
+      else if (!m.control && !m.alt && e.key_char?.length === 1) this.query += e.key_char;
       else return;
       this.at = 0;
     } else if (m.control || m.alt) return;
@@ -171,7 +172,7 @@ export default class Navigator extends View {
           .border_color(this.searching ? t.accent : t.border)
           .child(div().text_color(t.dim).child("/"))
           .child(div().flex_1().text_color(this.query ? t.foreground : t.dim)
-            .child(this.query || (this.searching ? "type to search, Enter to keep, Backspace to clear" : "j/k move   Enter go   / search   Esc close")))
+            .child(this.query || (this.searching ? "type to search, Enter to keep, Esc to close" : "j/k move   Enter go   / search   Esc close")))
           .child(div().text_size(11).text_color(t.dim).child(rows.length ? `${this.at + 1}/${rows.length}` : "0")),
       )
       .child(v_flex().children(shown.map(line)))

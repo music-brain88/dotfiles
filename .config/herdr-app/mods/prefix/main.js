@@ -65,12 +65,14 @@ function waitingAgent() {
 }
 
 // The name a key press is looked up by: the typed character when it types one
-// ("|", "C", "?"), else the key name; ctrl, and shift or alt on a digit, are spelled out.
+// ("|", "C", "?"), else the key name; ctrl and alt are always spelled out, and so
+// is shift on a digit. A modified key never falls back to its bare key.
 // 引く名前は、打たれる文字が在ればその文字、無ければキーの名前。
 function nameOf(e) {
   const m = e.modifiers ?? {};
-  if (m.control) return `ctrl-${e.key}`;
-  if (/^[1-9]$/.test(e.key)) return `${m.alt ? "alt-" : m.shift ? "shift-" : ""}${e.key}`;
+  if (m.control) return `ctrl-${m.alt ? "alt-" : ""}${e.key}`;
+  if (m.alt) return `alt-${e.key}`;
+  if (/^[1-9]$/.test(e.key)) return `${m.shift ? "shift-" : ""}${e.key}`;
   return e.key_char ?? e.key;
 }
 
