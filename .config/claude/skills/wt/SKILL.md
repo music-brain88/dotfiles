@@ -89,7 +89,7 @@ wb="$(bash ~/.claude/skills/wtclose/close_gate.sh --where workbench_dir)" && mkd
 #### pane の用意とエージェント起動
 pane を割る:
 ```bash
-herdr pane split --pane <root-pane-id> --direction down --cwd <worktree-path>
+herdr pane split --pane <split 元の pane-id> --direction down --cwd <worktree-path>
 ```
 作業指示を書く:
 ```bash
@@ -115,7 +115,8 @@ herdr agent read claude-<branch-name 由来のユニーク名> --source visible
 
 herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶のディレクトリ>/<YYYYMMDD>-brief-<branch-slug>.md をあなた自身が読み(サブエージェントに委任しない)、その内容全体をあなたへの作業指示として忠実に実行してください。" --wait --until working --until blocked
 ```
-- MUST: split 元の `--pane` は手順3の `result.root_pane.pane_id` にし、`$HERDR_PANE_ID` にしない[W-045]
+- MUST: split 元の `--pane` は、1 人目は手順3の `result.root_pane.pane_id`、同じ worktree の 2 人目からは直前の担当の pane(`herdr agent get` の `result.agent.pane_id`)にし、`$HERDR_PANE_ID` にしない[W-045]
+- MUST: 2 人目からは、割った後に、終わった担当(`idle`・`done`)を `bash ~/.claude/skills/wt/worker_shelve.sh <名前>...` で `done` の tab へ移し、最後の 1 行 `result=…` と終了コードで読む。`herdr pane move` を自分で組み立てず、`skipped:` の担当(動いている)は移さない[W-143][W-144][W-145]
 - MUST: `pane split` には `--cwd` と `--direction down` を付ける[W-046][W-047]
 - MUST: split 直後に起動せず、`herdr pane process-info --pane <new-pane-id>` の `result.process_info.foreground_processes[].name` がシェルになってから起動する(数秒待って再試行)[W-048]
 - MUST NOT: `agent start` に `--workspace` / `--cwd` / `--split` / `--focus` と、`--` の後の起動プロンプトを渡さない(pane は `--pane`)[W-049][W-051]
