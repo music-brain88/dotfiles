@@ -1268,6 +1268,207 @@ test_log_records_blocks_and_passes() {
 }
 
 # ---------------------------------------------------------------------------
+# Record of what P5 looked at (p5_items) / P5 が見た物の記録(p5_items)
+# ---------------------------------------------------------------------------
+# assert_last_log <jq filter> [jq args...]: the filter holds on the last log line.
+# 記録の最後の行が jq のフィルタを満たすことを確かめる。
+assert_last_log() {
+  local filter="$1"
+  shift
+  tail -n 1 "$wb/_gate_log.jsonl" | jq -e "$@" "$filter" >/dev/null ||
+    flunk "last log line fails: $filter"$'\n'"  line: $(tail -n 1 "$wb/_gate_log.jsonl")"
+}
+
+test_log_p5_items_task_without_command_is_stop() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[{"id":"t1","type":"teammate","status":"running","description":"review"}]')"
+  assert_exit 2
+  assert_last_log '.result == "block" and .p5_items == [{"id":"t1","kind":"task","type":"teammate","has_command":false,"status":"running","verdict":"stop"}]'
+  assert_last_log '.p5_items[0].has_command | type == "boolean"'
+}
+
+test_log_p5_items_cron_is_stop() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[]' '[{"id":"c1","schedule":"*/5 * * * *","recurring":true,"prompt":"check CI"}]')"
+  assert_exit 2
+  assert_last_log '.result == "block" and .p5_items == [{"id":"c1","kind":"cron","type":"cron","has_command":false,"status":"scheduled","verdict":"stop"}]'
+}
+
+test_log_p5_items_covered_and_bare() {
+  new_case
+  write_workers "$(p5_line 'herdr agent wait claude-x')"
+  run_gate "$(hook_input "[$(p5_task b1 'herdr agent wait claude-x'),$(p5_task b2 'herdr agent wait claude-y')]")"
+  assert_exit 2
+  assert_last_log '.result == "block" and (.p5_items | map([.id, .kind, .type, .has_command, .status, .verdict]) == [["b1","task","shell",true,"running","covered"],["b2","task","shell",true,"running","bare"]])'
+}
+
+test_log_p5_items_are_written_on_a_pass() {
+  new_case
+  write_workers "$(p5_line "$p5_cmd")"
+  run_gate "$(hook_input "[$(p5_task b1 "$p5_cmd")]")"
+  assert_exit 0
+  assert_last_log '.result == "pass" and .p5_items == [{"id":"b1","kind":"task","type":"shell","has_command":true,"status":"running","verdict":"covered"}]'
+}
+
+test_log_p5_items_finished_task_is_done() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[{"id":"b1","type":"teammate","status":"completed","description":"review"}]')"
+  assert_exit 0
+  assert_last_log '.result == "pass" and .p5_items == [{"id":"b1","kind":"task","type":"teammate","has_command":false,"status":"completed","verdict":"done"}]'
+}
+
+# A finished task is "done" whatever its command is: it is decided before the others.
+# 終わった裏タスクは、command が何であっても "done" にする。ほかの 3 つより先に決める。
+test_log_p5_items_finished_task_with_uncovered_command_is_done() {
+  new_case
+  write_workers "$(p5_line 'herdr agent wait claude-x')"
+  local status
+  for status in completed failed killed stopped 'done'; do
+    run_gate "$(hook_input "[$(p5_task b1 'herdr agent wait claude-y' | jq -c --arg s "$status" '.status = $s')]")"
+    assert_exit 0
+    assert_last_log '.result == "pass" and .p5_items == [{"id":"b1","kind":"task","type":"shell","has_command":true,"status":$s,"verdict":"done"}]' --arg s "$status"
+  done
+}
+
+test_log_p5_items_empty_without_tasks_and_crons() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[]' '[]')"
+  assert_exit 0
+  assert_last_log '.result == "pass" and has("p5_items") and .p5_items == []'
+}
+
+test_log_p5_items_empty_in_check_mode() {
+  new_case
+  write_workers "$(p5_line 'herdr agent wait claude-x')"
+  run_check
+  assert_last_log '.mode == "check" and has("p5_items") and .p5_items == []'
+}
+
+# Without the background_tasks key the gate does not look at the crons either.
+# background_tasks のキーが無いと、検問は予約も見ない。
+test_log_p5_items_empty_without_background_tasks_key() {
+  new_case
+  write_state </dev/null
+  run_gate "$(printf '{"session_id":"%s","cwd":"%s","hook_event_name":"Stop","session_crons":[{"id":"c1","schedule":"* * * * *","prompt":"p"}]}' "$session" "$repo")"
+  assert_exit 0
+  assert_out_has 'background_tasks が無い'
+  assert_last_log '.result == "pass" and has("p5_items") and .p5_items == []'
+}
+
+test_log_p5_items_empty_when_the_tasks_cannot_be_read() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[{"id":"b1","type":"shell","status":7,"command":"sleep 9"}]')"
+  assert_exit 0
+  assert_out_has 'background_tasks を読めなかった'
+  assert_last_log '.result == "pass" and has("p5_items") and .p5_items == []'
+}
+
+test_log_p5_items_empty_without_jq() {
+  new_case
+  write_state </dev/null
+  local input
+  input="$(hook_input '[{"id":"b1","type":"shell","status":"running","description":"x","command":"sleep 9"}]')"
+  rc=0
+  PATH="$root/nojq-bin" WTCLOSE_VAULT="$vault" WTCLOSE_NOW="$now" WTCLOSE_GH="$root/bin/fake_gh" \
+    "$root/nojq-bin/bash" "$gate" <<<"$input" >"$case_dir/out" 2>"$case_dir/err" || rc=$?
+  out="$(cat "$case_dir/out")"
+  err="$(cat "$case_dir/err")"
+  assert_exit 0
+  assert_out_has 'jq が無い'
+  assert_last_log '.result == "pass" and has("p5_items") and .p5_items == []'
+}
+
+test_log_p5_items_empty_on_the_error_line() {
+  new_case
+  write_state </dev/null
+  WTCLOSE_FAULT=2 run_gate "$(hook_input '[{"id":"t1","type":"teammate","status":"running","description":"review"}]')"
+  assert_exit 1
+  assert_last_log '.result == "error" and has("p5_items") and .p5_items == []'
+}
+
+# The bodies of the instructions must not reach the log / 指示文の本文を記録に残さない
+test_log_p5_items_leave_the_bodies_out() {
+  new_case
+  write_workers "$(p5_line 'body-covered-command')"
+  local tasks crons word
+  tasks='[{"id":"t1","type":"teammate","status":"running","description":"body-stop-description"},
+    {"id":"b1","type":"shell","status":"running","description":"body-covered-description","command":"body-covered-command"},
+    {"id":"b2","type":"shell","status":"running","description":"body-bare-description","command":"body-bare-command"},
+    {"id":"b3","type":"shell","status":"completed","description":"body-done-description","command":"body-done-command"}]'
+  crons='[{"id":"c1","schedule":"body-schedule 5 * * *","recurring":true,"prompt":"body-prompt"}]'
+  run_gate "$(hook_input "$tasks" "$crons")"
+  assert_exit 2
+  assert_err_has 'body-stop-description'
+  assert_err_has 'body-bare-command'
+  assert_err_has 'body-prompt'
+  assert_last_log '.p5_items | map(.verdict) == ["stop","covered","bare","done","stop"]'
+  assert_last_log '.p5_items | all(keys == ["has_command","id","kind","status","type","verdict"])'
+  for word in body-stop-description body-covered-description body-covered-command body-bare-description \
+    body-bare-command body-done-description body-done-command body-schedule body-prompt; do
+    assert_file_lacks "$wb/_gate_log.jsonl" "$word"
+  done
+}
+
+# Read the values back, because "valid JSON" alone does not show a changed value.
+# 値を読み戻して比べる。「JSON として読める」だけでは、値が変わっても見つけられない。
+test_log_p5_items_keep_control_characters_and_quotes() {
+  new_case
+  write_state </dev/null
+  local id type status
+  id=$'i\td"1\nx\\y\r\037z\036'
+  type=$'ty\t"pe\n\'q\'\\'
+  status=$'run\t"ning\n2'
+  run_gate "$(hook_input "[$(jq -cn --arg id "$id" --arg type "$type" --arg status "$status" \
+    '{id: $id, type: $type, status: $status, description: "d"}')]" \
+    "[$(jq -cn --arg id "$id" '{id: $id, schedule: "* * * * *", prompt: "p"}')]")"
+  assert_exit 2
+  jq -e . "$wb/_gate_log.jsonl" >/dev/null || flunk 'log line is not valid JSON'
+  [ "$(wc -l <"$wb/_gate_log.jsonl")" -eq 1 ] || flunk 'want 1 log line'
+  assert_last_log '.p5_items == [{"id":$id,"kind":"task","type":$type,"has_command":false,"status":$status,"verdict":"stop"},
+    {"id":$id,"kind":"cron","type":"cron","has_command":false,"status":"scheduled","verdict":"stop"}]' \
+    --arg id "$id" --arg type "$type" --arg status "$status"
+}
+
+# Only null and a missing key take the default; other values become strings.
+# 既定の値にするのは null とキーが無いときだけ。ほかの値は文字列にする。
+test_log_p5_items_defaults_and_non_string_values() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input '[{"description":"no keys"},{"id":null,"type":null,"status":null},{"id":"","type":"","status":""},{"id":7,"type":true,"status":false}]' \
+    '[{"prompt":"p"},{"id":8,"prompt":"p"}]')"
+  assert_exit 2
+  assert_last_log '.p5_items | map([.id, .type, .status]) == [["?","?","running"],["?","?","running"],["","",""],["7","true","false"],["?","cron","scheduled"],["8","cron","scheduled"]]'
+  assert_last_log '.p5_items | all(.verdict == "stop" and .has_command == false)'
+}
+
+# A command of spaces only is empty after the normalization / 空白だけの command は、正規化の後は空である
+test_log_p5_items_has_command_follows_the_normalized_command() {
+  new_case
+  write_state </dev/null
+  run_gate "$(hook_input "[$(p5_task b1 $' \n\t ')]")"
+  assert_exit 2
+  assert_last_log '.p5_items | map([.has_command, .verdict]) == [[false,"stop"]]'
+}
+
+# p5_items is added at the end: the names and the order of the other keys stay.
+# p5_items は最後に足す。ほかのキーの名前と順は変えない。
+test_log_keys_keep_their_order() {
+  new_case
+  run_gate "$(hook_input)"                  # block / 停止
+  write_state </dev/null
+  run_gate "$(hook_input)"                  # pass / 通過
+  WTCLOSE_FAULT=2 run_gate "$(hook_input)"  # error / 想定外の失敗
+  [ "$(jq -r '.result' "$wb/_gate_log.jsonl" | paste -sd, -)" = 'block,pass,error' ] || flunk 'results'
+  [ "$(jq -c 'keys_unsorted' "$wb/_gate_log.jsonl" | sort -u)" = '["ts","project","session_id","mode","result","failed","reasons","notes","stop_hook_active","candidates","elapsed_ms","p5_items"]' ] ||
+    flunk "keys: $(jq -c 'keys_unsorted' "$wb/_gate_log.jsonl" | sort -u)"
+}
+
+# ---------------------------------------------------------------------------
 # Places / 置き場
 # ---------------------------------------------------------------------------
 test_places_from_linked_worktree_use_main_name() {
