@@ -83,10 +83,10 @@ export default class Navigator extends View {
       // letter typed after clearing is still part of the query, never a filter.
       // 検索語が空でも検索モードに留まる。抜けるのは Enter と Esc だけ。
       if (k === "backspace") this.query = this.query.slice(0, -1);
-      else if (!m.control && !m.alt && e.key_char?.length === 1) this.query += e.key_char;
+      else if (!m.control && !m.alt && !m.platform && e.key_char?.length === 1) this.query += e.key_char;
       else return;
       this.at = 0;
-    } else if (m.control || m.alt) return;
+    } else if (m.control || m.alt || m.platform) return;
     else if (k === "j") move(1);
     else if (k === "k") move(-1);
     else if (e.key_char === "/") { this.searching = true; this.query = ""; this.at = 0; }

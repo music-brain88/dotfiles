@@ -64,15 +64,18 @@ function waitingAgent() {
     .sort((x, y) => rank[x.status] - rank[y.status] || y.seq - x.seq)[0] ?? null;
 }
 
-// The name a key press is looked up by: the typed character when it types one
-// ("|", "C", "?"), else the key name; ctrl and alt are always spelled out, and so
-// is shift on a digit. A modified key never falls back to its bare key.
-// 引く名前は、打たれる文字が在ればその文字、無ければキーの名前。
+// The name a key press is looked up by. Shift alone only changes which character
+// a key types, so the typed character carries it ("|", "C", "?"). With ctrl, alt
+// or super held, or with shift on a digit, every held modifier is spelled out in
+// a fixed order, so a key with an extra modifier never matches a binding that
+// lacks it ("ctrl-shift-h" is not "ctrl-h").
+// 引く名前。Shift だけのときは、打たれる文字で引く。Ctrl・Alt・Super が付くときと、
+// 数字に Shift が付くときは、押している修飾キーを全部、決まった順で名前に入れる。
 function nameOf(e) {
   const m = e.modifiers ?? {};
-  if (m.control) return `ctrl-${m.alt ? "alt-" : ""}${e.key}`;
-  if (m.alt) return `alt-${e.key}`;
-  if (/^[1-9]$/.test(e.key)) return `${m.shift ? "shift-" : ""}${e.key}`;
+  if (m.control || m.alt || m.platform || (m.shift && /^[1-9]$/.test(e.key))) {
+    return [m.control && "ctrl", m.alt && "alt", m.shift && "shift", m.platform && "super"].filter(Boolean).concat(e.key).join("-");
+  }
   return e.key_char ?? e.key;
 }
 
