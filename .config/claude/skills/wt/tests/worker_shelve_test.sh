@@ -32,6 +32,8 @@ mkdir -p "$root/bin"
 # FAKE_FAIL           "<start of the arguments>=<error code>": the calls that
 #                     start so fail with the code
 #                     「<引数の先頭>=<誤りの種類>」。そう始まる呼び出しが、その誤りで失敗する
+# FAKE_NO_PANE_COUNT  when set, `tab list` answers without pane_count
+#                     在れば、tab list が pane_count の無い応答を返す
 # A tab is 160 by 80. The workspace of a pane or a tab is the part of its ID
 # before the colon. Arguments the script is not meant to send end with 99; so
 # does a `pane move` without --no-focus. `--tab-label` ends with 2 and moves
@@ -79,7 +81,9 @@ case "$1 ${2:-}" in
       {result: {tabs: [inputs | split("\t") | . as [$id, $label]
         | select(($id | split(":")[0]) == $ws)
         | {tab_id: $id, label: $label, workspace_id: $ws,
-           pane_count: ([$panes[] | select(.tab_id == $id)] | length)}]}}' "$FAKE_DIR/tabs"
+           pane_count: ([$panes[] | select(.tab_id == $id)] | length)}]}}
+      | if $bare == "" then . else del(.result.tabs[].pane_count) end' \
+      --arg bare "${FAKE_NO_PANE_COUNT:-}" "$FAKE_DIR/tabs"
     ;;
   'pane list')
     [ "$#" -eq 4 ] && [ "$3" = --workspace ] || odd "$@"
@@ -159,7 +163,7 @@ export PATH="$root/bin:$PATH"
 new_case() {
   FAKE_DIR="$(mktemp -d "$root/case.XXXXXX")"
   export FAKE_DIR
-  unset FAKE_FAIL
+  unset FAKE_FAIL FAKE_NO_PANE_COUNT
   : >"$FAKE_DIR/agents"
   : >"$FAKE_DIR/panes"
   : >"$FAKE_DIR/tabs"
@@ -598,6 +602,19 @@ test_answer_without_a_state_stops() {
   worker claude-a none w1:p2
   run claude-a
   stops 'herdr agent get claude-a gave no agent_status'
+  at w1:p2 w1:t1
+}
+
+# A "done" tab without a numeric pane_count is not read as a tab with room
+# pane_count が数でない done の tab を、空きの在る tab と読まない
+test_done_tab_without_a_pane_count_stops() {
+  new_case
+  worker claude-a idle w1:p2
+  filled w1:t2 'done' "${eight[@]}"
+  export FAKE_NO_PANE_COUNT=1
+  run claude-a
+  stops 'herdr tab list --workspace w1 answered in an unknown shape'
+  [ -z "$out" ] || flunk 'stdout is not empty'
   at w1:p2 w1:t1
 }
 

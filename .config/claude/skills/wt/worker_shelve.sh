@@ -205,9 +205,14 @@ shelve() {
   # has. The label is the first of "done", "done 2", ... that no tab carries.
   # here: 担当は done の tab に居る。tab: 空きの在る done の tab が在る。new: 無い。
   # label は、done、done 2、… のうち、どの tab も使っていない最初の名前である。
+  # A "done" tab whose pane_count is not a number stops the script: in jq
+  # null < 8 is true, so such a tab would count as one with room.
+  # pane_count が数でない done の tab が在れば、スクリプトは止まる。jq では null < 8 が
+  # 真になるので、止めないと、その tab を空きの在る tab と数えてしまう。
   must "tab list --workspace $workspace" tab list --workspace "$workspace"
   answer "tab list --workspace $workspace" '
     [.result.tabs[] | select((.label // "") | startswith($prefix))] as $done
+    | (if all($done[]; (.pane_count | type) == "number") then . else error("pane_count") end)
     | [.result.tabs[] | .label // ""] as $labels
     | first(range(1; 100000) | (if . == 1 then $prefix else "\($prefix) \(.)" end)
             | select(. as $label | any($labels[]; . == $label) | not)) as $free
