@@ -84,6 +84,7 @@ dotfiles/
 | `alacritty/` | Alacritty ターミナル設定 (併存期間中のフォールバック) |
 | `starship/` | Starship プロンプト設定 |
 | `herdr/` | herdr (agent multiplexer、tmux の後継) 設定 (`config.toml`) |
+| `herdr-app/` | herdr-app (GUI の Herdr アプリ) の設定。キーの割り当て (`keys.json`) と、自作の mod の `mods/prefix/` (prefix キーの後の 1 キーでコマンドを流す popup)・`mods/navigator/` (space・tab・pane のツリー)。Nix は配らない。配るタスクは Issue #1014 が作る |
 
 ### Editor
 
