@@ -162,7 +162,7 @@ created: <YYYY-MM-DD>
 herdr pane split --pane <root-pane-id> --direction down --cwd <worktree-path>
 ```
 
-新しい pane-id は応答 JSON の `result.pane.pane_id` から取得する。続けて作業指示をファイルに書く:
+新しい pane-id は応答 JSON の `result.pane.pane_id` から取得する。同じ worktree の 2 人目からの担当では、司令塔は split 元を直前の担当の pane にし、割った後に、終わった担当を `worker_shelve.sh` で「終わった担当」用の tab へ移す(下記 Constraints の W-045 と W-143〜W-145)。続けて作業指示をファイルに書く:
 
 ```bash
 cat > "$wb/<YYYYMMDD>-brief-<branch-slug>.md" <<'PROMPT'
@@ -198,7 +198,7 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 - どちらでもなければ、司令塔は `herdr agent read` でメニューが出ていないことを確かめたうえで、`herdr pane send-keys <pane-id> Enter` で追撃する(詳細: 手順5「(1) 下り=指示」の Constraints 参照)
 
 **Constraints:**
-- [W-045] **MUST**: pane の用意は `herdr pane split` で行う。split 元の `--pane` には手順3の `result.root_pane.pane_id`(worktree 専用 workspace のルート pane)を使う。司令塔自身の pane(`$HERDR_PANE_ID`)を split 元にすると、worker pane が司令塔の workspace 側に作られてしまい、worker を worktree 専用 workspace に置く設計(旧構文の `--workspace` 指定が担っていた部分)が壊れる
+- [W-045] **MUST**: pane の用意は `herdr pane split` で行う。split 元の `--pane` には、その worktree の 1 人目の担当では、手順3の `result.root_pane.pane_id`(worktree 専用 workspace のルート pane)を使う。同じ worktree の 2 人目からの担当(手順8の引き継ぎの後任と、前の担当が終わった後に続けて起こす担当)では、直前の担当の pane(`herdr agent get <直前の担当の名前>` の `result.agent.pane_id`)を使う。2 人目からもルートの pane から割る形にしないのは、前のセッションの司令塔が作った worktree では、後のセッションの司令塔がルートの pane の ID を持っておらず、ルートの pane が閉じられていることも在るためである(#1010)。直前の担当の pane が、名前が `done` で始まる tab に既に居るとき(割る前に移してしまったとき)は、司令塔はその pane を split 元にしない。次の担当の pane が「終わった担当」用の tab に出来るためである。そのときは、司令塔は `herdr tab list --workspace <workspace-id>` と `herdr pane list --workspace <workspace-id>` で、名前が `done` で始まらない tab に在る pane を選び、split 元にする(`<workspace-id>` は `herdr agent get` の `result.agent.workspace_id`)。司令塔自身の pane(`$HERDR_PANE_ID`)を split 元にすると、worker pane が司令塔の workspace 側に作られてしまい、worker を worktree 専用 workspace に置く設計(旧構文の `--workspace` 指定が担っていた部分)が壊れる
 - [W-046] **MUST**: `--cwd` は必須。省略すると split 元 pane の cwd を引き継ぎ、worktree 外で作業が始まってしまう
 - [W-047] **MUST**: `pane split` の `--direction down` で pane を上下分割にする(省略時はデフォルトの `right` で左右分割になってしまう)
 - [W-048] **MUST**: pane split 直後に `herdr agent start` を投げない。split 直後は pane 内のシェルがまだ使える状態になっておらず、`agent_pane_busy`(`agent target pane <pane-id> is not an available shell`)で拒否されうる。`herdr pane process-info --pane <new-pane-id>` の `result.process_info.foreground_processes[].name` で前面プロセスがシェルになったことを確認してから起動し、確認できなければ数秒待って再試行する(詳細: Troubleshooting「pane split 直後の agent start が agent_pane_busy で拒否される」参照)
@@ -218,6 +218,12 @@ herdr agent prompt claude-<branch-name 由来のユニーク名> "<作業記憶�
 - [W-062] **MUST**: それでも blocked が発生した場合、司令塔は代理承認できない(Claude Code が禁止している)。司令塔の責務は「即検知して人間に知らせる」まで(#332 の対話プロトコル参照)
 - [W-063] **MUST**: auto mode 起動がハーネス(auto mode 分類器)に拒否された場合、AskUserQuestion 等でユーザーに auto mode 起動の許可を明示的に確認してから再実行する(詳細: Troubleshooting「auto mode 起動の拒否」参照)
 - [W-064] **MUST NOT**: タスクが曖昧な場合は起動しない。**MUST**: その場合は workspace の準備完了だけ報告して終わる
+
+W-143〜W-145 は、同じ worktree で担当を続けて起こすときに、終わった担当の pane を「終わった担当」用の tab へ移す決まりである(#1010)。理由・採らなかった案・herdr 0.9.5 の実測・見直すきっかけは、`references/rationale.md` の「終わった担当を「終わった担当」用の tab へ移す」にある。
+
+- [W-143] **MUST**: 司令塔は、同じ worktree で次の担当の pane を割るとき(この節の pane の用意と、手順8の引き継ぎの後任の起動)に、その workspace の終わった担当を、`bash ~/.claude/skills/wt/worker_shelve.sh <終わった担当の名前>...` でまとめて移す。終わった担当は、herdr の状態が `idle` か `done` で、司令塔がもう指示を送らない担当である。スクリプトは、担当の pane を、同じ workspace の、名前が `done` で始まる tab へ移す。tab が無ければ作り(名前は `done`、`done 2`、…)、1 つの tab の pane が 8 個に達していたら次の tab を作り、どの移動にも `--no-focus` を付けて、利用者のフォーカスを動かさない。司令塔は、`herdr pane move` を自分で組み立てない。自分で組み立てると、tab の ID と隣に置く pane の選び方と、`--label` と `--tab-label` の取り違え(`--new-tab` に `--tab-label` を付けると、終了コード 2 で何も動かない)を、司令塔が毎回持つことになる。担当が 1 人だけの worktree には移す担当が居ないので、司令塔はスクリプトを呼ばない。移した後も、担当の pane ID・名前・会話は変わらず、司令塔は `herdr agent read <名前>` で会話を読める。`/wtclean` の `herdr worktree remove` は、「終わった担当」用の tab の pane も workspace ごと閉じるので、片付けの手順は増えない
+- [W-144] **MUST**: 司令塔は、次の担当の pane を割った後に、スクリプトを呼ぶ。割る前に移すと、split 元(直前の担当の pane)が「終わった担当」用の tab に入り、次の担当の pane がその tab に出来る。割った後なら、次の担当の pane は元の tab に残る(herdr 0.9.5 の実測: 直前の pane から割った pane は、直前の pane を別の tab へ移しても、元の tab に残った)。tab の最後の pane を別の tab へ移すと、元の tab は自動で閉じる(同じ実測)。割った後に移す順なら、動いている担当の tab には pane が 1 つ以上残る
+- [W-145] **MUST**: 司令塔は、スクリプトの成否を、stdout の最後の 1 行 `result=<all|partial|none> shelved=<n> skipped=<n> missing=<n>` と終了コード(0 が all、1 が partial か none、2 がスクリプトが動けない(結果の行なし))で読む。終了コードが 1 のときは、司令塔は結果の行の前の `skipped: <名前> status=<状態>` と `missing: <名前>` の行を読む。`skipped:` は、状態が `idle` でも `done` でもなく、スクリプトが動かさなかった担当である。司令塔は、その担当を `herdr pane move` で自分で移さず、その担当が終わった後の、次にスクリプトを呼ぶ機会に、名前をもう一度渡す。スクリプトが動いている担当(`working`・`blocked`)を移さないのは、その担当の居る tab が、決定者が会話を読む tab だからである(herdr は、動いている担当の pane も害なく移せる。実測は rationale.md)。`missing:` は、herdr に居ない名前である(名前の打ち間違いか、pane が既に閉じられた担当)。終了コードが 2 のときは、司令塔は stderr の理由を読み、herdr の様子を確かめてから、同じ呼び出しを流し直す。失敗の前に移した担当は移ったままで、流し直すと `moved=no` で数え直される。司令塔は、スクリプトの成否で、次の担当の起動を止めない。移すのは画面の整理で、次の担当の作業の前提ではないためである。契約の全文は、`worker_shelve.sh` の先頭のコメントにある
 
 #### 作業者モデルの選択基準
 
