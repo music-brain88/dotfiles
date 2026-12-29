@@ -48,7 +48,7 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
    bash ~/.claude/skills/wt/quorum_review.sh pr <n> <合議の JSON を置くディレクトリ>
    ```
 
-   このスクリプトは、複数のモデルの合議による審査 `copilot-quorum review --pr <n>` を呼び、票を数える。stdout の終わりに、理由の `reason:` の行(0 行以上)、結果の意味の `meaning:` の行、モデルごとの票の `votes:` の行、結果の行 `result=…` をこの順で出す。スクリプトは、渡されたディレクトリの下にリポジトリごとのディレクトリを作り、JSON をそこに保存する(保存した場所は、結果の行の `json=` に出る)。同じ先頭のコミットの審査が済んでいれば、スクリプトは審査を呼ばずに保存した JSON を使う(`cached=1`)。そのため、あなたは関所を取り直すたびにこのコマンドを実行してよい。あなたは `--focus` を足さず、`copilot-quorum` を直接呼ばない。`--retry` は、司令塔がプロンプトで「`--retry` を付ける」と渡した PR でだけ付ける。スクリプトの終了コードは、結果が否認でも不成立でも 0 である。終了コードが 2 のときは、スクリプトが引数か設定の誤りで動けなかったので、stderr の行を戻りに書く。
+   このスクリプトは、複数のモデルの合議による審査 `copilot-quorum review --pr <n>` を呼び、review の終了コードと JSON の `quorum_met` から結果を決める(票の数は、報告のために出す)。stdout の終わりに、理由の `reason:` の行(0 行以上)、結果の意味の `meaning:` の行、モデルごとの票の `votes:` の行、結果の行 `result=…` をこの順で出す。スクリプトは、渡されたディレクトリの下にリポジトリごとのディレクトリを作り、JSON をそこに保存する(保存した場所は、結果の行の `json=` に出る)。同じ先頭のコミットの審査が済んでいれば、スクリプトは審査を呼ばずに保存した JSON を使う(`cached=1`)。そのため、あなたは関所を取り直すたびにこのコマンドを実行してよい。あなたは `--focus` を足さず、`copilot-quorum` を直接呼ばない。`--retry` は、司令塔がプロンプトで「`--retry` を付ける」と渡した PR でだけ付ける。スクリプトの終了コードは、結果が否認でも不成立でも 0 である。終了コードが 2 のときは、スクリプトが引数か設定の誤りで動けなかったので、stderr の行を戻りに書く。`result=no_quorum` のときの `reason:` の行の 1 つは、スクリプトが不成立を記録に書いた行の ID(`id=nq-…`)を持つ。司令塔がこの ID で決定者の答えを記録に足すので、あなたは、この行も言い換えずに返す。あなたは `quorum_answer.sh` を呼ばない。
 2. `gh pr view <n> --json mergeStateStatus,mergeable,isDraft,headRefOid` で状態を取る。
 3. `mergeStateStatus` が `CLEAN` でないときは、理由ごとに分けて扱う。
    - `BEHIND` のときは、対象リストにある PR に `gh pr update-branch <n>` を実行する。
@@ -171,4 +171,4 @@ tools: Bash, Read, Grep, Glob, mcp__claude_ai_ClickUp__*
 - commit、push、`gh api graphql` を 1 本の Bash に束ねない。束ねると分類器が「External System Writes」で止める。1 コマンドで 1 操作を行う。
 - 待ち受けのループには必ず `timeout` を付ける。時間切れになったら、そこまでの状態を司令塔に返す。
 - `copilot-quorum review` の終了コード(`result=` の行の `exit=`)と、統合の結論(JSON の `synthesis.conclusion`)は食い違うことがある。終了コードが否認で、統合の結論が承認の回を確認した。あなたはどちらが正しいかを決めず、定型 2 の手順 1 の行をそのまま返す。
-- `copilot-quorum review` は、使えないモデルが在って票が足りなくても、終了コードを 2(実行の失敗)にしない。使えないモデルの票は `model_error` として残り、残りの票で 0(承認)か 1(否認)が決まる。そのため、`exit=` で合議が成立したかどうかを読まない。成立したかどうかは `result=`(`no_quorum` が不成立)で読む。
+- `copilot-quorum review` は、投じられた票が定足数(既定は、設定した審査のモデルの過半数)に満たない回に、終了コード 2 と、`quorum_met` が `false` の JSON を返す。終了コード 2 は、差分を取れないなどの実行の失敗でも返る。そのため、`exit=` だけで合議が成立したかどうかを読まない。成立したかどうかは `result=` で読む(`no_quorum` が不成立で、`unavailable` が呼べなかった)。使えないモデルが 1 つ在っても、残りの票が定足数を満たせば合議は成立し、そのモデルの票は `model_error` として `votes:` の行に残る。

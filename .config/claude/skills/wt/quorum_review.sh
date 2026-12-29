@@ -2,21 +2,21 @@
 # Quorum review for /wt / /wt の合議の審査
 #
 # Calls `copilot-quorum review`, in which several models review one input and
-# vote, for a pull request or for a work plan, counts the votes in its JSON and
-# prints the outcome as the last stdout line. The /wt commander calls it for a
-# plan (the brief written for a worker) before it starts the worker, and the
-# secretary calls it for a PR while it re-checks the merge gate.
+# vote, for a pull request or for a work plan, reads the outcome and the votes
+# from its JSON and prints them as the last stdout line. The /wt commander
+# calls it for a plan (the brief written for a worker) before it starts the
+# worker, and the secretary calls it for a PR while it re-checks the merge gate.
 # 複数のモデルが 1 つの入力を審査して投票する `copilot-quorum review` を、PR か
-# 作業の計画について呼び、JSON の票を数えて、結果を stdout の最後の 1 行に出す。
+# 作業の計画について呼び、JSON から結果と票を読んで、stdout の最後の 1 行に出す。
 # /wt の司令塔は、worker を起こす前に計画(worker に渡す指示書)について呼び、
 # secretary は、マージの関所を取り直すときに PR について呼ぶ。
 #
 # The outcome is never a gate. Every outcome ends with exit 0, a rejection
 # included: the commander only shows the votes to the decision maker when it
-# asks whether to merge. The script decides the following five things by
+# asks whether to merge. The script decides the following six things by
 # itself, so that they do not depend on a written procedure being followed.
 # 結果は関門にしない。否認を含めて、どの結果も終了コード 0 で終わる。司令塔は、
-# 決定者にマージの可否を聞くときに票の内訳を見せるだけである。次の 5 つは、
+# 決定者にマージの可否を聞くときに票の内訳を見せるだけである。次の 6 つは、
 # 手順書が守られることに頼らないように、スクリプトが自分で決める。
 #
 # 1. Allowed repositories / 送ってよいリポジトリ
@@ -29,6 +29,16 @@
 #    outside git, and a set GH_REPO (gh would then read another repository
 #    than the one that was checked) all end with result=not_allowed, and the
 #    review is not called. The list itself is never printed.
+#    The list must also be out of reach of the repository that is reviewed: a
+#    list that the repository side can rewrite would let that side decide what
+#    is sent out. The script resolves the list to its physical path (every
+#    symbolic link followed) and compares it, at directory boundaries, with
+#    the physical roots of the main checkout and of every worktree that
+#    `git worktree list` names. A list at one of them or below it ends with
+#    result=not_allowed before a line of it is read. So does a list whose
+#    physical path cannot be found (no realpath, a broken link) and a
+#    repository whose worktrees cannot be listed: what cannot be checked is
+#    not allowed. A root /a/repo does not hold /a/repo2/list.
 #    審査は差分や計画を外のモデルに送るので、許可の一覧に在るリポジトリでだけ
 #    呼ぶ。一覧はリポジトリの外のファイルで、1 行に 1 つ、リポジトリのルートの
 #    絶対パスを書く("#" で始まる行と空の行は読み飛ばす)。ルートは今居る
@@ -36,6 +46,15 @@
 #    無い・一覧に無い・git の外・GH_REPO が設定されている(gh が、確かめたのと
 #    別のリポジトリを読む)ときは、どれも result=not_allowed で、審査を呼ばない。
 #    一覧の中身は出力しない。
+#    一覧は、審査するリポジトリの手の届かない所に在ることも要る。リポジトリの側で
+#    書き換えられる一覧では、何を外へ送るかを、その側が決められるためである。
+#    スクリプトは、一覧の実体のパス(symlink を全部解いた先)を求め、本体のチェック
+#    アウトのルートと、`git worktree list` が出す全部の worktree のルートの実体の
+#    パスに、ディレクトリの境界で照らす。どれかのルートか、その下に在る一覧は、
+#    中身を 1 行も読む前に result=not_allowed で終わる。一覧の実体のパスを求め
+#    られないとき(realpath が無い、リンクが切れている)と、worktree の一覧を取れ
+#    ないときも同じである。確かめられないものは、許可しない。ルートが /a/repo の
+#    とき、/a/repo2/list は中に在るとは読まない。
 #
 # 2. One review per head commit / 同じ先頭のコミットを 2 回審査しない
 #    For a PR the JSON is saved as
@@ -52,11 +71,19 @@
 #    does not come back in minutes, so calling again on every gate check would
 #    only cost more. "Reviewed already" is read from the file itself, not from
 #    a ledger. A file is usable when it is one JSON value, its type is
-#    "quorum_result", votes is an array, approved is a boolean and, for a PR,
-#    target.pr is the PR number. A file that is not usable is not reused, and
-#    a reason: line says why. For a plan the same holds for the given JSON
-#    file, which is used as it is given: to review a revised plan again, give
-#    another file name.
+#    "quorum_result", votes is an array, approved and quorum_met are booleans
+#    and, for a PR, target.pr is the PR number. A JSON without quorum_met comes
+#    from a copilot-quorum too old to report its quorum; it is not usable, and
+#    nothing here reads it another way. A file that is not usable is not
+#    reused, and a reason: line says why. For a plan the same holds for the
+#    given JSON file, which is used as it is given: to review a revised plan
+#    again, give another file name.
+#    A saved no_quorum is reused like every other result (result=no_quorum,
+#    cached=1), and --retry does not review again for it: --retry only removes
+#    the marker of a failed call (see 3). To review the same head again after
+#    a no_quorum, rename or delete the file json= names and call again; for a
+#    plan, give another file name. The file holds the votes of the review that
+#    was handed to the decision maker (see 6), so renaming keeps more.
 #    LIMIT: the key of a saved JSON is the repository, the PR number and the
 #    head commit. Changing the base branch of a PR changes its diff but not
 #    its head, and this script does not detect that: the JSON of the old base
@@ -75,10 +102,18 @@
 #    (cached=1)。使えないモデルは数分では戻らないので、関所の取り直しのたびに
 #    呼ぶと費用だけが増えるためである。「審査が済んだか」は、台帳ではなく
 #    ファイルの現物から読む。使えるファイルとは、JSON の値が 1 つで、type が
-#    "quorum_result"、votes が配列、approved が真偽値で、PR のときは target.pr
-#    が PR 番号と合うものである。使えないファイルは再利用せず、理由を reason:
-#    の行に出す。計画でも、渡された JSON のファイル(渡されたパスのまま使う)に
-#    ついて同じである。直した計画を審査し直すときは、別のファイル名を渡す。
+#    "quorum_result"、votes が配列、approved と quorum_met が真偽値で、PR のとき
+#    は target.pr が PR 番号と合うものである。quorum_met の無い JSON は、定足数を
+#    返さない古い copilot-quorum の物である。使えない物として扱い、別の読み方は
+#    持たない。使えないファイルは再利用せず、理由を reason: の行に出す。計画でも、
+#    渡された JSON のファイル(渡されたパスのまま使う)について同じである。直した
+#    計画を審査し直すときは、別のファイル名を渡す。
+#    保存した no_quorum も、ほかの結果と同じように再利用する(result=no_quorum、
+#    cached=1)。--retry を付けても審査し直さない。--retry は、失敗した呼び出しの
+#    印を消すだけである(3)。no_quorum の後に同じ先頭のコミットを審査し直すとき
+#    は、json= のファイルの名前を変えるか消してから、呼び直す。計画では、別の
+#    ファイル名を渡す。このファイルは、決定者に渡した審査(6)の票を持つので、名前
+#    を変えるほうが多くを残せる。
 #    限界: 保存した JSON の鍵は、リポジトリ・PR 番号・先頭のコミットである。
 #    PR の base のブランチを付け替えると、先頭のコミットは変わらずに差分が
 #    変わるが、このスクリプトはそれを検知しない。前の base の JSON を再利用し、
@@ -89,23 +124,24 @@
 #
 # 3. A failed call is not repeated / 失敗した呼び出しを繰り返さない
 #    When a review for a PR was started and left no usable JSON (a timeout,
-#    exit code 2 or another unexpected exit code, stdout that is not a usable
-#    result, a head that could not be read afterwards, a JSON that could not
-#    be saved), the reason is written as one line to <the JSON name>.failed.
+#    exit code 2 without a usable JSON, an unexpected exit code, stdout that is
+#    not a usable result, an exit code and a quorum_met that contradict each
+#    other, a head that could not be read afterwards, a JSON that could not be
+#    saved), the reason is written as one line to <the JSON name>.failed.
 #    While that marker is there, the review is not called and the result is
 #    unavailable with cached=1. Only --retry removes the marker and calls
 #    again. Failures before the review starts (a missing command, gh failing,
 #    the lock, too little time left before the deadline) leave no marker,
 #    because calling again costs nothing. A plan has no marker: it is reviewed
 #    once.
-#    PR の審査を始めたのに使える JSON が残らなかったとき(時間切れ、終了コード 2
-#    やほかの想定外の終了コード、結果として読めない stdout、審査の後に先頭の
-#    コミットを読めない、JSON を保存できない)は、理由を 1 行、
-#    <JSON の名前>.failed に書く。この印が在るあいだは審査を呼ばず、
-#    unavailable(cached=1)を返す。印を消して呼び直すのは --retry を付けたとき
-#    だけである。審査を始める前の失敗(コマンドが無い、gh の失敗、排他、締切
-#    までの残り時間が足りない)は、呼び直しても費用がかからないので印を残さ
-#    ない。計画は 1 回だけ審査するものなので、印を持たない。
+#    PR の審査を始めたのに使える JSON が残らなかったとき(時間切れ、使える JSON
+#    の無い終了コード 2、想定外の終了コード、結果として読めない stdout、食い違う
+#    終了コードと quorum_met、審査の後に先頭のコミットを読めない、JSON を保存
+#    できない)は、理由を 1 行、<JSON の名前>.failed に書く。この印が在るあいだは
+#    審査を呼ばず、unavailable(cached=1)を返す。印を消して呼び直すのは --retry
+#    を付けたときだけである。審査を始める前の失敗(コマンドが無い、gh の失敗、
+#    排他、締切までの残り時間が足りない)は、呼び直しても費用がかからないので印を
+#    残さない。計画は 1 回だけ審査するものなので、印を持たない。
 #
 # 4. The head must not move during the review / 審査の間に先頭が動いたら捨てる
 #    For a PR the script holds a flock on
@@ -131,26 +167,103 @@
 #    した差分がどのコミットのものか決まらないためである。lock のファイルは
 #    残る。計画は、1 人の司令塔が 1 回審査するものなので、排他を掛けない。
 #
-# 5. Counting the votes / 票を数える
-#    configured is the length of votes. approve and reject are the votes with
-#    exactly that verdict, and cast is their sum. errors is configured - cast:
-#    the "model_error" votes and every vote with another verdict, whose values
-#    a reason: line lists. With cast < configured, or cast == 0, the result is
-#    no_quorum; otherwise it follows the JSON's approved.
-#    LIMIT: using the length of votes as "the configured number of votes" is a
-#    provisional judgement. It rests on the observation that today's review
-#    keeps the vote of a model that failed in votes, as "model_error". If a
-#    vote is missing from votes altogether, this script cannot see it. Drop
-#    the counting here once copilot-quorum reports a missing vote by itself.
-#    configured は votes の長さ。approve と reject は verdict がちょうどその値の
-#    票の数で、cast はその和。errors は configured - cast で、"model_error" の票
-#    と、ほかの verdict の票(値は reason: の行に並べる)である。cast < configured
-#    か cast == 0 なら no_quorum で、そうでなければ JSON の approved に従う。
-#    限界: 「設定した票の数」を votes の長さで代用するのは仮の判定である。今の
-#    review が、使えないモデルの票も "model_error" として votes に残す、という
-#    観測に頼っている。票の項目そのものが votes から欠けると、このスクリプトは
-#    検知できない。copilot-quorum が票の不足を自分で返すようになったら、ここで
-#    数えるのをやめる。
+# 5. The outcome comes from the review / 結果は review から読む
+#    copilot-quorum decides whether the quorum was met and says so in its JSON
+#    as quorum_met. By default the quorum is a majority of the configured
+#    review models (`review.quorum = "majority"`: 2 votes of 3 models), so a
+#    review in which one of three models cast no vote is still met. This
+#    script does not decide it again from a count of its own. It reads the
+#    exit code of the review and the JSON together:
+#      | exit   | stdout                               | result                 |
+#      |--------|--------------------------------------|------------------------|
+#      | 0 or 1 | usable, quorum_met is true           | approved or rejected,  |
+#      |        |                                      | as approved says       |
+#      | 0 or 1 | usable, quorum_met is false          | unavailable            |
+#      | 0 or 1 | quorum_met is missing or no boolean  | unavailable            |
+#      | 2      | usable, quorum_met is false          | no_quorum, JSON saved  |
+#      | 2      | anything else                        | unavailable            |
+#    Exit code 2 is also what a review returns that could not run (no diff,
+#    for example), so the exit code alone does not tell a quorum that was not
+#    met; the JSON does. In the unavailable rows the JSON is not saved.
+#    The counts are there for the report and decide nothing. configured is the
+#    length of votes (copilot-quorum keeps one vote per configured review model
+#    there, also for a model that failed). approve and reject are the votes
+#    with exactly that verdict, cast is their sum, and errors is
+#    configured - cast. Only approve and reject are ever counted as cast: the
+#    values that are not cast are not listed to be left out, so a verdict
+#    value added later is not counted as a vote. A reason: line names the
+#    votes that were not cast by their verdict, with the number of each:
+#    model_error (the model gave no answer), no_verdict (the answer had no
+#    verdict line) and abstain. These three are the values copilot-quorum
+#    defines. A vote with any other verdict gets a reason: line of its own, as
+#    an unknown value.
+#    合議が成立したかどうかは copilot-quorum が決め、JSON の quorum_met で返す。
+#    既定の定足数は、設定した審査のモデルの過半数である(`review.quorum =
+#    "majority"`。3 モデルなら 2 票)。3 つのモデルのうち 1 つが票を入れなかった
+#    回は、成立である。このスクリプトは、自分で票を数えて決め直さない。review の
+#    終了コードと JSON を、組にして読む(上の表)。
+#      - 終了コード 0 か 1 で、使える JSON の quorum_met が true: approved に従って
+#        approved か rejected
+#      - 終了コード 0 か 1 で、quorum_met が false・無い・真偽値でない: unavailable
+#      - 終了コード 2 で、使える JSON の quorum_met が false: JSON を保存して
+#        no_quorum
+#      - 終了コード 2 で、そのほか: unavailable
+#    終了コード 2 は、review が動けなかったとき(差分を取れない、など)にも返るので、
+#    終了コードだけでは不成立と見分けられない。見分けるのは JSON である。
+#    unavailable の行では、JSON を保存しない。
+#    票の数は報告のための物で、何も決めない。configured は votes の長さである
+#    (copilot-quorum は、失敗したモデルの分も含めて、設定した審査のモデルごとに
+#    1 票を votes に残す)。approve と reject は verdict がちょうどその値の票の数
+#    で、cast はその和、errors は configured - cast である。投じられた票に数える
+#    のは approve と reject だけである。数えない値を並べて除く数え方はしないので、
+#    後から増えた verdict の値を票に数えることは無い。数えなかった票は、verdict
+#    の名前と数を reason: の行に出す。名前は、model_error(モデルから応答を得られ
+#    なかった)・no_verdict(応答に判定行が無かった)・abstain で、この 3 つが
+#    copilot-quorum の決めている値である。ほかの verdict の票は、知らない値と
+#    して、別の reason: の行に出す。
+#
+# 6. A record of each no_quorum handed to a person / 不成立を人に渡した記録
+#    A no_quorum carries no verdict of the models, so a person decides what
+#    happens next. To make it readable later how often that was asked and what
+#    was answered, a new review that ends with no_quorum appends one "handed"
+#    line to <state>/quorum_review/handoffs.jsonl. <state> is $XDG_STATE_HOME
+#    when that is an absolute path, and ~/.local/state otherwise. The file is
+#    JSON Lines and append only; it is neither the state file nor in a vault,
+#    because the secretary, who calls the review of a PR, writes to neither.
+#      {"id":"nq-<12 hex digits>","kind":"handed","time":"<UTC>",
+#       "repo":"<root>","mode":"pr"|"plan","pr":<n>|null,
+#       "brief":"<file name of the brief>"|null,"head":"<sha>"|null,
+#       "configured":<n>,"cast":<n>,"approve":<n>,"reject":<n>,"errors":<n>,
+#       "json":"<the saved JSON>"}
+#    The ID is "nq-" and the first 12 hex digits of the SHA-256 of the saved
+#    JSON, so one review has one ID and a reused JSON gives the same ID again.
+#    A reason: line names it as id=<ID>. The line is one write under a lock on
+#    the file, so two calls at once never mix their lines.
+#    A reused no_quorum (cached=1) adds no line: the reason: line names the ID
+#    of the line that the saving call wrote. When that call could not write
+#    it, the reason: line says that there is no line, and none is written
+#    afterwards. A record that cannot be written never changes the result and
+#    never stops the script: it is one reason: line.
+#    The decision maker's answer is added to the same file by
+#    quorum_answer.sh <ID> <proceed|rework|rereview> [<note>], which the
+#    commander calls (see that script).
+#    不成立の回にはモデルの結論が無いので、次にどうするかは人が決める。それを
+#    何回聞いて、何と答えたかを後から読めるように、新しい審査が no_quorum で
+#    終わるときに、<state>/quorum_review/handoffs.jsonl に「渡した」の 1 行を足す。
+#    <state> は、$XDG_STATE_HOME が絶対パスならその値で、そうでなければ
+#    ~/.local/state である。JSON Lines の追記だけのファイルで、状態ファイルでも
+#    vault の中でもない。PR の審査を呼ぶ secretary は、どちらにも書かないためで
+#    ある。行のキーは上のとおりで、brief は指示書のファイル名である。
+#    ID は、"nq-" と、保存した JSON の SHA-256 の先頭 12 桁をつないだ物である。
+#    審査 1 回に ID が 1 つ決まり、再利用した JSON からは同じ ID が求まる。ID は
+#    reason: の行に id=<ID> で出す。行は、ファイルに排他を掛けて 1 回の書き込みで
+#    足すので、同時の 2 つの呼び出しの行が混ざることは無い。
+#    再利用した no_quorum(cached=1)では、行を足さない。reason: の行に、保存した
+#    呼び出しが書いた行の ID を出す。その呼び出しが行を書けていなかったときは、
+#    行が無いことを reason: の行に出し、後から補って書かない。記録を書けなくても、
+#    結果は変わらず、スクリプトも止まらない。reason: の行が 1 つ増えるだけである。
+#    決定者の答えは、司令塔が quorum_answer.sh <ID> <proceed|rework|rereview>
+#    [<メモ>] で、同じファイルに足す(そのスクリプトの説明を参照)。
 #
 # Usage / 使い方:
 #   bash ~/.claude/skills/wt/quorum_review.sh [--retry] pr <PR number> <directory>
@@ -225,8 +338,15 @@
 #                               PR の排他を待つ秒数の上限。既定は、締切が許す
 #                               かぎり待つ。締切より長い待ちは、締切が打ち切る
 #   QUORUM_REVIEW_ALLOW         the allow list file
-#                               (default ~/.claude/quorum_allow)
-#                               許可の一覧のファイル
+#                               (default ~/.claude/quorum_allow). It must not
+#                               be inside the reviewed repository (see 1).
+#                               許可の一覧のファイル。審査するリポジトリの中に
+#                               在ってはならない(1)
+#   XDG_STATE_HOME              the directory that holds
+#                               quorum_review/handoffs.jsonl (see 6), when it
+#                               is an absolute path (default ~/.local/state)
+#                               quorum_review/handoffs.jsonl(6)を置くディレク
+#                               トリ。絶対パスのときだけ使う
 #
 # Output / 出力 (stdout):
 #   The end of stdout is always these lines, in this order:
@@ -234,32 +354,38 @@
 #     meaning: <text>     what the result means, a fixed sentence per result
 #     votes: <model>=<verdict> ...   the votes that were read, or "votes: -"
 #     result=<result> configured=<n> cast=<n> approve=<n> reject=<n> errors=<n> exit=<code> cached=<0|1> head=<sha> json=<path>
-#   exit= is the exit code of the review (0 approved, 1 rejected, 2 failed,
-#   124 or 137 stopped by the timeout), or "-" when it was not called. head=
+#   exit= is the exit code of the review (0 approved, 1 rejected, 2 failed or
+#   quorum not met, 124 or 137 stopped by the timeout), or "-" when it was not
+#   called. head=
 #   is the full head commit of the PR, or "-". json= is the saved or reused
 #   file, or "-"; it is the last field, so it runs to the end of the line.
-#   When the votes were read but the JSON could not be saved, the result is
-#   unavailable with json=-, and the counts and votes: still show what was
-#   read: the reasons of the votes and the synthesis are lost with the JSON.
+#   When the votes were read but the JSON could not be saved, or the exit
+#   code and quorum_met contradict each other, the result is unavailable with
+#   json=-, and the counts and votes: still show what was read: the reasons of
+#   the votes and the synthesis are lost with the JSON.
+#   For a no_quorum, one reason: line holds id=<ID>, the ID of its line in the
+#   record of handoffs (see 6).
 #   stdout の終わりは、いつも上の行がこの順で並ぶ。reason: は 0 行以上で、結果
 #   の理由。meaning: は結果の意味で、結果ごとに決まった文。votes: は読めた票で、
 #   無ければ "votes: -"。exit= は review の終了コード(0 が承認、1 が否認、2 が
-#   実行の失敗、124 か 137 が時間切れ)で、呼ばなかったときは "-"。head= は PR の
+#   実行の失敗か不成立、124 か 137 が時間切れ)で、呼ばなかったときは "-"。head= は PR の
 #   先頭のコミットの完全な sha か "-"。json= は保存したか再利用したファイルか
 #   "-" で、最後の欄なので行末までがパスである。
-#   票を読めたのに JSON を保存できなかったときは、unavailable(json=-)を返し、
-#   票の数と votes: の行には読めた票を出す。票の理由と統合の結論は、JSON と
-#   一緒に失われる。
+#   票を読めたのに JSON を保存できなかったときと、終了コードと quorum_met が
+#   食い違うときは、unavailable(json=-)を返し、票の数と votes: の行には読めた票を
+#   出す。票の理由と統合の結論は、JSON と一緒に失われる。
+#   no_quorum では、reason: の行の 1 つが id=<ID> を持つ。不成立を人に渡した記録
+#   (6)の、その審査の行の ID である。
 #
 # Results / 結果:
 #   | result       | meaning / 意味                                          |
 #   |--------------|---------------------------------------------------------|
-#   | approved     | every configured vote was cast; the JSON says approved  |
-#   |              | 設定した票が全部数えられ、JSON が承認                   |
-#   | rejected     | every configured vote was cast; the JSON says rejected  |
-#   |              | 設定した票が全部数えられ、JSON が否認                   |
-#   | no_quorum    | fewer votes were cast than configured, or none          |
-#   |              | 数えられた票が設定した票の数より少ないか、0 である      |
+#   | approved     | the quorum was met; the JSON says approved              |
+#   |              | 合議が成立し(quorum_met が true)、JSON が承認           |
+#   | rejected     | the quorum was met; the JSON says rejected              |
+#   |              | 合議が成立し(quorum_met が true)、JSON が否認           |
+#   | no_quorum    | the review reported that the quorum was not met         |
+#   |              | review が、定足数に満たないと返した(quorum_met が false)|
 #   | unavailable  | the review could not be called or left no usable JSON   |
 #   |              | 審査を呼べなかったか、使える JSON が残らなかった        |
 #   | not_allowed  | the repository is not allowed; the review was not called|
@@ -348,6 +474,13 @@ setting gh_timeout QUORUM_REVIEW_GH_TIMEOUT 60 1
 setting deadline QUORUM_REVIEW_DEADLINE 590 1
 setting lock_timeout QUORUM_REVIEW_LOCK_TIMEOUT "$deadline" 0
 allow_file="${QUORUM_REVIEW_ALLOW:-${HOME:-}/.claude/quorum_allow}"
+# The record of the no_quorum results handed to a person (6 in the header). A
+# relative XDG_STATE_HOME is not used, as the XDG specification says.
+# 不成立を人に渡した記録(先頭の説明の 6)。相対パスの XDG_STATE_HOME は、XDG の
+# 仕様のとおり使わない。
+state_home="${XDG_STATE_HOME:-}"
+[[ "$state_home" == /* ]] || state_home="${HOME:-}/.local/state"
+readonly ledger="$state_home/quorum_review/handoffs.jsonl"
 
 # The deadline is measured on SECONDS, which counts from the start of this
 # shell. The budgets below are the seconds a step may take at most, the time
@@ -371,7 +504,7 @@ fi
 configured=0 cast=0 approve=0 reject=0 errors=0
 review_exit='-' cached=0 head_sha='-' json_out='-'
 votes_line='votes: -'
-approved_flag=''
+approved_flag='' quorum_met_flag=''
 reasons=()
 work='' tmp_json='' marker=''
 trap '[ -z "$work" ] || rm -rf "$work"; [ -z "$tmp_json" ] || rm -f "$tmp_json"' EXIT
@@ -390,7 +523,7 @@ meaning() {
   case "$1" in
     approved) echo '合議は成立し、承認だった。関門には使わない' ;;
     rejected) echo '合議は成立し、否認だった。関門には使わない(関所も worker の起動も止めない)。票の内訳を決定者に見せる' ;;
-    no_quorum) echo '合議は不成立。数えられた票が設定した票の数より少ない。関門には使わない' ;;
+    no_quorum) echo '合議は不成立。投じられた票が定足数に満たなかった。承認でも否認でもない。関門には使わない。票の内訳を決定者に見せる' ;;
     unavailable) echo '合議を呼べなかった。理由は reason: の行に在る。関門には使わない' ;;
     not_allowed) echo '未許可。このリポジトリでは合議を呼ばなかった。理由は reason: の行に在る。関門には使わない' ;;
     head_changed) echo '審査の間に PR の先頭のコミットが動いたので、結果を捨てた。関門には使わない。新しいコミットについて呼び直せる' ;;
@@ -446,7 +579,80 @@ if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$top" ]; then
   fi
 fi
 
-# listed: the repository root is a line of the allow list / ルートが一覧の行に在る
+# real_path <path>: the physical absolute path of something that exists, with
+# every symbolic link followed. It fails when realpath is missing or the path
+# does not lead anywhere.
+# real_path <path>: 在るものの実体の絶対パス。symlink を全部解く。realpath が
+# 無いときと、パスの先に何も無いときは失敗する。
+real_path() {
+  local out
+  command -v realpath >/dev/null 2>&1 || return 1
+  out="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  [[ "$out" == /* ]] || return 1
+  printf '%s' "$out"
+}
+
+# under <path> <directory>: the path is the directory or something below it.
+# The comparison ends at a directory boundary: /a/repo does not hold
+# /a/repo2/list. Both are physical paths.
+# under <path> <directory>: パスが、そのディレクトリか、その下に在る。比べるのは
+# ディレクトリの境界までで、/a/repo は /a/repo2/list を含まない。どちらも実体の
+# パスで渡す。
+under() {
+  [ "$2" != / ] || return 0
+  case "$1" in
+    "$2" | "$2"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# holding_root: sets allow_holder to the checkout that holds the allow list,
+# or to '' when none does. The checkouts are the main one and every worktree
+# `git worktree list` names. It fails when that cannot be decided: the list of
+# worktrees cannot be read, or a root that exists cannot be resolved. A root
+# that is not there (a worktree whose directory was removed) holds nothing.
+# holding_root: 許可の一覧を中に持つチェックアウトを allow_holder に入れる。
+# 無ければ空にする。チェックアウトは、本体と、`git worktree list` が出す全部の
+# worktree である。決められないとき(worktree の一覧を読めない、在るルートの実体
+# のパスを求められない)は失敗する。無いルート(ディレクトリが消された worktree)
+# は、何も中に持たない。
+allow_real='' allow_holder=''
+holding_root() {
+  local -a records roots
+  local record root real
+  allow_holder=''
+  # -z: a root may hold a newline / ルートに改行が在ってもよいように -z で読む
+  mapfile -d '' -t records < <(git worktree list --porcelain -z 2>/dev/null)
+  wait "$!" || return 1
+  roots=("$repo_root" "$top")
+  for record in ${records[@]+"${records[@]}"}; do
+    case "$record" in
+      'worktree '*) roots+=("${record#worktree }") ;;
+    esac
+  done
+  # The main checkout and this one are in the list too, so 2 entries or fewer
+  # means git printed no worktree at all.
+  # 本体と今居るチェックアウトも一覧に出るので、2 個以下なら、git は worktree を
+  # 1 つも出していない。
+  [ "${#roots[@]}" -gt 2 ] || return 1
+  for root in "${roots[@]}"; do
+    if ! real="$(real_path "$root")"; then
+      [ -e "$root" ] || continue
+      return 1
+    fi
+    if under "$allow_real" "$real"; then
+      allow_holder="$real"
+      return 0
+    fi
+  done
+  return 0
+}
+
+# listed: the repository root is a line of the allow list. It reads the
+# physical path that was checked, not the given one, so that a link changed
+# after the check is not followed.
+# listed: ルートが一覧の行に在る。渡されたパスではなく、確かめた実体のパスを読む
+# ので、確かめた後に付け替えられたリンクはたどらない。
 listed() {
   local line
   while IFS= read -r line || [ -n "$line" ]; do
@@ -460,7 +666,7 @@ listed() {
     if [ "$line" = "$repo_root" ]; then
       return 0
     fi
-  done <"$allow_file"
+  done <"$allow_real"
   return 1
 }
 
@@ -470,6 +676,22 @@ if [ -z "$repo_root" ]; then
 fi
 if ! { [ -f "$allow_file" ] && [ -r "$allow_file" ]; }; then
   reason "許可の一覧のファイル ${allow_file} が無いか、読めない"
+  finish not_allowed
+fi
+# Where the list really is, before a line of it is read. A list that the
+# repository side can rewrite must not decide what is sent out.
+# 一覧の中身を読む前に、一覧が実際に在る場所を確かめる。リポジトリの側で書き
+# 換えられる一覧に、何を外へ送るかを決めさせない。
+if ! allow_real="$(real_path "$allow_file")"; then
+  reason "許可の一覧 ${allow_file} の実体のパス(symlink を解いた先)を求められない(realpath が PATH に無いか、失敗した)。一覧がリポジトリの外に在ることを確かめられないので、審査を呼ばない"
+  finish not_allowed
+fi
+if ! holding_root; then
+  reason "リポジトリ ${repo_root} のチェックアウト(本体と worktree)を確かめられない(git worktree list --porcelain -z の失敗か、在るルートの実体のパスを求められない)。許可の一覧がその外に在ることを確かめられないので、審査を呼ばない"
+  finish not_allowed
+fi
+if [ -n "$allow_holder" ]; then
+  reason "許可の一覧 ${allow_file} の実体 ${allow_real} が、審査するリポジトリのチェックアウト ${allow_holder} の中に在る。リポジトリの側で書き換えられる一覧では、審査を呼ばない(一覧は、本体と worktree の外に置く)"
   finish not_allowed
 fi
 if ! listed; then
@@ -549,12 +771,17 @@ else .[0]
     elif .type != "quorum_result" then "type が quorum_result でない"
     elif (.votes | type) != "array" then "votes が配列でない"
     elif (.approved | type) != "boolean" then "approved が真偽値でない"
+    elif (.quorum_met | type) != "boolean"
+      then "quorum_met が真偽値でない(キーが無いか、値が真偽値でない。定足数を返さない古い copilot-quorum の JSON は使わない)"
     elif $pr != "" and ((.target | type) != "object" or (.target.pr | tostring) != $pr)
       then "target.pr が PR 番号 \($pr) と合わない"
     else "" end
 end'
 # The last line is a sentinel, so that empty fields before it survive $(...)
 # 最後の行は番兵。その前の空の欄が $(...) で消えないようにする
+# $name is a jq variable (as $name), so it must stay unexpanded by the shell.
+# $name は jq の変数(as $name)なので、シェルに展開させない。
+# shellcheck disable=SC2016
 readonly tally_filter='
 def verdict: if type == "object" then .verdict else null end;
 def word: if type == "string" then gsub("\\s+"; "_") else tojson end;
@@ -563,7 +790,14 @@ def word: if type == "string" then gsub("\\s+"; "_") else tojson end;
   ([.votes[] | select(verdict == "approve")] | length),
   ([.votes[] | select(verdict == "reject")] | length),
   .approved,
-  ([.votes[] | verdict | select(. != "approve" and . != "reject" and . != "model_error") | word]
+  .quorum_met,
+  ([("model_error", "no_verdict", "abstain") as $name
+    | {name: $name, count: ([.votes[] | select(verdict == $name)] | length)}
+    | select(.count > 0) | "\(.name)=\(.count)"]
+    | join(" ")),
+  ([.votes[] | verdict
+    | select(. != "approve" and . != "reject" and . != "model_error" and . != "no_verdict" and . != "abstain")
+    | word]
     | unique | join(" ")),
   ([.votes[] | if type == "object" then "\(.model // "?" | word)=\(.verdict // "?" | word)" else "?=?" end]
     | join(" ")),
@@ -575,37 +809,142 @@ shape_problem() {
   jq -r -s --arg pr "$pr" "$shape_filter" "$1" 2>/dev/null || echo 'JSON として読めない'
 }
 
-# tally <file>: sets the counts and the votes line from a usable file
-# tally <file>: 使えるファイルから、票の数と votes: の行を決める
+# tally <file>: sets the counts, the two flags and the votes line from a usable
+# file. Only approve and reject are counted as cast. The votes that were not
+# cast are named by their verdict in a reason: line; the three values that
+# copilot-quorum defines for them are model_error (the model gave no answer),
+# no_verdict (the answer had no verdict line) and abstain. The counts are for
+# the report: they do not decide the result.
+# tally <file>: 使えるファイルから、票の数・2 つの旗・votes: の行を決める。投じ
+# られた票に数えるのは approve と reject だけである。数えなかった票は、verdict
+# の名前で reason: の行に出す。copilot-quorum が決めている値は、model_error
+# (モデルから応答を得られなかった)・no_verdict(応答に判定行が無かった)・
+# abstain の 3 つである。票の数は報告のための物で、結果を決めない。
 tally() {
-  local out unknown
+  local out named unknown
   local -a field
   out="$(jq -r -s "$tally_filter" "$1" 2>/dev/null)" || return 1
   mapfile -t field <<<"$out"
-  [ "${#field[@]}" -eq 7 ] || return 1
+  [ "${#field[@]}" -eq 9 ] || return 1
   [[ "${field[0]}" =~ ^[0-9]+$ && "${field[1]}" =~ ^[0-9]+$ && "${field[2]}" =~ ^[0-9]+$ ]] || return 1
   configured="${field[0]}"
   approve="${field[1]}"
   reject="${field[2]}"
   approved_flag="${field[3]}"
-  unknown="${field[4]}"
-  [ -z "${field[5]}" ] || votes_line="votes: ${field[5]}"
+  quorum_met_flag="${field[4]}"
+  named="${field[5]}"
+  unknown="${field[6]}"
+  [ -z "${field[7]}" ] || votes_line="votes: ${field[7]}"
   cast=$((approve + reject))
   errors=$((configured - cast))
+  if [ -n "$named" ]; then
+    reason "投じられた票に数えなかった票(errors に数えた)は、verdict ごとに: ${named}"
+  fi
   if [ -n "$unknown" ]; then
-    reason "approve・reject・model_error のどれでもない verdict の票は、数えられた票に入れず errors に数えた: ${unknown}"
+    reason "approve・reject・model_error・no_verdict・abstain のどれでもない、知らない verdict の票は、投じられた票に入れず errors に数えた: ${unknown}"
   fi
 }
 
-# judge: finishes with the result that the counts give
-# judge: 票の数から結果を決めて終わる
-judge() {
-  if [ "$configured" -eq 0 ]; then
-    reason 'votes が空で、数えられた票が無い'
-    finish no_quorum
+# The record of a no_quorum handed to a person (6 in the header)
+# 不成立を人に渡した記録(先頭の説明の 6)
+# handoff_id <file>: the ID of the review whose JSON the file is: "nq-" and the
+# first 12 hex digits of the SHA-256 of the file. The JSON of a review holds
+# its time and every vote, so two reviews do not share an ID, and a reused
+# file gives the ID of the call that saved it without a second ledger.
+# handoff_id <file>: そのファイルが JSON である審査の ID。"nq-" と、ファイルの
+# SHA-256 の先頭 12 桁をつなぐ。審査の JSON は時刻と全部の票を持つので、2 つの
+# 審査が同じ ID になることは無い。再利用したファイルからは、保存した呼び出しの
+# ID が、別の台帳なしで求まる。
+handoff_id() {
+  local sum
+  command -v sha256sum >/dev/null 2>&1 || return 1
+  sum="$(sha256sum <"$1" 2>/dev/null)" || return 1
+  sum="${sum%% *}"
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf 'nq-%s' "${sum:0:12}"
+}
+
+# append_record <line>: adds one line to the ledger, under a lock on the ledger
+# and with one write, so that two calls at once never mix their lines.
+# append_record <行>: 記録のファイルに 1 行を足す。記録のファイルに排他を掛け、
+# 1 回の書き込みで足すので、同時の 2 つの呼び出しの行が混ざることは無い。
+append_record() {
+  local fd
+  mkdir -p -- "$(dirname -- "$ledger")" 2>/dev/null || return 1
+  : 2>/dev/null >>"$ledger" || return 1
+  exec {fd}>>"$ledger"
+  if ! flock -w 2 "$fd" 2>/dev/null || ! printf '%s\n' "$1" 1>&"$fd" 2>/dev/null; then
+    exec {fd}>&-
+    return 1
   fi
-  if [ "$cast" -lt "$configured" ]; then
-    reason "数えられた票は ${cast} で、設定した票の数 ${configured} に足りない(数えられなかった票は ${errors})"
+  exec {fd}>&-
+}
+
+# hand_over: for a new review that ends with no_quorum, writes the "handed"
+# line and names its ID in a reason: line. A record that cannot be written is
+# one more reason: line; the result does not change.
+# hand_over: 新しい審査が no_quorum で終わるときに、「渡した」の行を書き、ID を
+# reason: の行に出す。記録を書けないことは、reason: の行が 1 つ増えるだけで、
+# 結果は変わらない。
+hand_over() {
+  local id now row
+  if ! id="$(handoff_id "$json_out")"; then
+    reason "不成立を決定者に渡した記録を書けなかった(${json_out} から ID を作れない。sha256sum が無いか、失敗した)。結果は変わらない"
+    return 0
+  fi
+  TZ=UTC printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
+  if ! row="$(jq -c -n --arg id "$id" --arg time "$now" --arg repo "$repo_root" --arg mode "$mode" \
+    --arg pr "$pr" --arg brief "$plan" --arg head "$head_sha" --arg json "$json_out" \
+    --argjson configured "$configured" --argjson cast "$cast" --argjson approve "$approve" \
+    --argjson reject "$reject" --argjson errors "$errors" '
+    {id: $id, kind: "handed", time: $time, repo: $repo, mode: $mode,
+     pr: (if $pr == "" then null else ($pr | tonumber) end),
+     brief: (if $brief == "" then null else ($brief | sub(".*/"; "")) end),
+     head: (if $head == "-" then null else $head end),
+     configured: $configured, cast: $cast, approve: $approve, reject: $reject, errors: $errors,
+     json: $json}' 2>/dev/null)" || ! append_record "$row"; then
+    reason "不成立を決定者に渡した記録を ${ledger} に書けなかった(id=${id} の行は無い)。結果は変わらない"
+    return 0
+  fi
+  reason "不成立を決定者に渡した記録: id=${id}(記録は ${ledger}。決定者の答えは quorum_answer.sh ${id} <proceed|rework|rereview> で足す)"
+}
+
+# recall_handoff: for a reused no_quorum, names the ID of the line that the
+# call which saved the JSON wrote. It never writes: when that call could not
+# write its line, a reason: line says that there is no ID.
+# recall_handoff: 再利用した no_quorum について、JSON を保存した呼び出しが書いた
+# 行の ID を出す。書くことは無い。その呼び出しが行を書けていなかったときは、ID
+# が無いことを reason: の行に出す。
+recall_handoff() {
+  local id
+  if ! id="$(handoff_id "$json_out")"; then
+    reason "不成立を決定者に渡した記録の ID を求められない(${json_out} から ID を作れない。sha256sum が無いか、失敗した)"
+    return 0
+  fi
+  # Every line is parsed by itself, so that a broken line hides only itself
+  # 1 行ずつ読むので、壊れた行が隠すのはその行だけである
+  if [ -r "$ledger" ] && jq -e -n -R --arg id "$id" '
+    [inputs | (fromjson? // empty) | select(type == "object" and .kind == "handed" and .id == $id)]
+    | length > 0' "$ledger" >/dev/null 2>&1; then
+    reason "不成立を決定者に渡した記録(前の呼び出しが書いた行): id=${id}(記録は ${ledger}。決定者の答えは quorum_answer.sh ${id} <proceed|rework|rereview> で足す)"
+  else
+    reason "不成立を決定者に渡した記録に、この審査の行(id=${id})が無い(前の呼び出しが ${ledger} に書けなかった)。補って書かないので、この審査には答えを足せない"
+  fi
+}
+
+# judge: finishes with the result that the review itself reported. Whether the
+# quorum was met is read from quorum_met, never decided from the counts.
+# judge: review が自分で返した結果で終わる。合議が成立したかどうかは quorum_met
+# から読み、票の数からは決めない。
+judge() {
+  if [ "$quorum_met_flag" != true ]; then
+    reason "copilot-quorum が、投じられた票が定足数に満たないと返した(quorum_met が false)。投じられた票は ${cast}、設定した票の数は ${configured}、数えなかった票は ${errors}"
+    if [ "$cached" = 1 ]; then
+      recall_handoff
+      reason "同じ審査をやり直すときは、json= のファイルを別の名前に変えるか消してから呼び直す(--retry は、保存した JSON が在るあいだは審査を呼ばない)"
+    else
+      hand_over
+    fi
     finish no_quorum
   fi
   if [ "$approved_flag" = true ]; then
@@ -744,20 +1083,27 @@ fi
 review_exit="$code"
 
 case "$code" in
-  0 | 1) ;;
+  0 | 1 | 2) ;;
   124 | 137)
     failed "copilot-quorum review が ${review_timeout} 秒で終わらなかった(時間切れ)"
-    ;;
-  2)
-    failed "copilot-quorum review が実行の失敗(終了コード 2)で終わった: $(last_line "$work/err")"
     ;;
   *)
     failed "copilot-quorum review が想定外の終了コード ${code} で終わった: $(last_line "$work/err")"
     ;;
 esac
 
+# Exit code 2 is what the review returns both when it could not run (no diff,
+# for example) and when the quorum was not met. Only stdout tells the two
+# apart: a quorum that was not met leaves a usable JSON with quorum_met false.
+# 終了コード 2 は、review が動けなかったとき(差分を取れない、など)と、定足数に
+# 満たなかったときの両方で返る。2 つを見分けるのは stdout だけである。定足数に
+# 満たなかった回は、quorum_met が false の使える JSON を残す。
 why="$(shape_problem "$work/out")"
-[ -z "$why" ] || failed "copilot-quorum review の stdout を結果として読めない: ${why}"
+if [ "$code" = 2 ]; then
+  [ -z "$why" ] || failed "copilot-quorum review が実行の失敗(終了コード 2)で終わった: $(last_line "$work/err")"
+else
+  [ -z "$why" ] || failed "copilot-quorum review の stdout を結果として読めない: ${why}"
+fi
 
 if [ "$mode" = pr ]; then
   if ! after="$(head_of_pr)"; then
@@ -771,6 +1117,17 @@ if [ "$mode" = pr ]; then
 fi
 
 tally "$work/out" || failed 'copilot-quorum review の結果から票を数えられない'
+# The exit code and quorum_met must agree: 0 and 1 are the outcomes of a
+# quorum that was met, 2 with a JSON is the one that was not. A pair that
+# contradicts itself is not a result.
+# 終了コードと quorum_met は合っていなければならない。0 と 1 は成立した合議の
+# 結果で、JSON を伴う 2 は不成立である。食い違う組は、結果として扱わない。
+if [ "$code" = 2 ] && [ "$quorum_met_flag" != false ]; then
+  failed "copilot-quorum review が終了コード 2 で終わったが、stdout の JSON の quorum_met が false でない(${quorum_met_flag})。実行の失敗か不成立かを決められない: $(last_line "$work/err")"
+fi
+if [ "$code" != 2 ] && [ "$quorum_met_flag" != true ]; then
+  failed "review の終了コード(${code})と JSON の quorum_met(${quorum_met_flag})が合わない(定足数に満たない回の終了コードは 2 である)"
+fi
 if { [ "$code" = 0 ] && [ "$approved_flag" != true ]; } || { [ "$code" = 1 ] && [ "$approved_flag" != false ]; }; then
   reason "review の終了コード(${code})と JSON の approved(${approved_flag})が食い違う。結果は JSON の approved に従った"
 fi
