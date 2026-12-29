@@ -234,7 +234,13 @@
 #       "repo":"<root>","mode":"pr"|"plan","pr":<n>|null,
 #       "brief":"<file name of the brief>"|null,"head":"<sha>"|null,
 #       "configured":<n>,"cast":<n>,"approve":<n>,"reject":<n>,"errors":<n>,
-#       "json":"<the saved JSON>"}
+#       "json":"<the saved JSON>","copy":"<a copy that stays>"}
+#    json is the file json= names, which is renamed or replaced when the same
+#    review is run again. copy is <state>/quorum_review/handoffs/<ID>.json, a
+#    copy made before the line is added, which nothing renames. The ledger and
+#    the copies are made readable by their owner only (mode 600, whatever the
+#    umask is), and a ledger that is already there is narrowed before a line
+#    is added: they name repositories, PRs and the decision maker's words.
 #    The ID is "nq-" and the first 12 hex digits of the SHA-256 of the saved
 #    JSON, so one review has one ID and a reused JSON gives the same ID again.
 #    A reason: line names it as id=<ID>. The line is one write under a lock on
@@ -254,6 +260,11 @@
 #    ~/.local/state である。JSON Lines の追記だけのファイルで、状態ファイルでも
 #    vault の中でもない。PR の審査を呼ぶ secretary は、どちらにも書かないためで
 #    ある。行のキーは上のとおりで、brief は指示書のファイル名である。
+#    json は json= のファイルで、同じ審査をやり直すと名前が変わるか置き換わる。
+#    copy は <state>/quorum_review/handoffs/<ID>.json で、行を足す前に作る控えで
+#    あり、名前は変わらない。記録と控えは、umask に関係なく、持ち主だけが読める
+#    ようにし(600)、既に在る記録も行を足す前に絞る。リポジトリ・PR・決定者の文を
+#    持つためである。
 #    ID は、"nq-" と、保存した JSON の SHA-256 の先頭 12 桁をつないだ物である。
 #    審査 1 回に ID が 1 つ決まり、再利用した JSON からは同じ ID が求まる。ID は
 #    reason: の行に id=<ID> で出す。行は、ファイルに排他を掛けて 1 回の書き込みで
@@ -579,17 +590,29 @@ if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$top" ]; then
   fi
 fi
 
-# real_path <path>: the physical absolute path of something that exists, with
-# every symbolic link followed. It fails when realpath is missing or the path
-# does not lead anywhere.
-# real_path <path>: 在るものの実体の絶対パス。symlink を全部解く。realpath が
-# 無いときと、パスの先に何も無いときは失敗する。
+# real_path <path>: sets real_out to the physical absolute path of something
+# that exists, with every symbolic link followed. It fails when realpath is
+# missing or the path does not lead anywhere. The path comes back in a
+# variable, not on stdout: $(...) drops every newline at the end, and a
+# directory named $'linked\n' would then look like its neighbour 'linked', so
+# that a list inside it would pass as a list outside the repository.
+# real_path <path>: 在るものの実体の絶対パスを real_out に入れる。symlink を全部
+# 解く。realpath が無いときと、パスの先に何も無いときは失敗する。パスは stdout
+# ではなく変数で返す。$(...) は末尾の改行を全部落とすので、名前が改行で終わる
+# ディレクトリが、改行の無い隣のディレクトリに見えて、その中の一覧がリポジトリの
+# 外の一覧として通ってしまうためである。
+real_out=''
 real_path() {
   local out
+  real_out=''
   command -v realpath >/dev/null 2>&1 || return 1
-  out="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  # The x keeps the newlines of the name; only the one realpath adds is cut.
+  # x を足して名前の改行を残し、realpath が足した 1 つだけを落とす。
+  out="$(realpath -e -- "$1" 2>/dev/null && printf x)" || return 1
+  out="${out%x}"
+  out="${out%$'\n'}"
   [[ "$out" == /* ]] || return 1
-  printf '%s' "$out"
+  real_out="$out"
 }
 
 # under <path> <directory>: the path is the directory or something below it.
@@ -636,10 +659,11 @@ holding_root() {
   # 1 つも出していない。
   [ "${#roots[@]}" -gt 2 ] || return 1
   for root in "${roots[@]}"; do
-    if ! real="$(real_path "$root")"; then
+    if ! real_path "$root"; then
       [ -e "$root" ] || continue
       return 1
     fi
+    real="$real_out"
     if under "$allow_real" "$real"; then
       allow_holder="$real"
       return 0
@@ -682,10 +706,11 @@ fi
 # repository side can rewrite must not decide what is sent out.
 # 一覧の中身を読む前に、一覧が実際に在る場所を確かめる。リポジトリの側で書き
 # 換えられる一覧に、何を外へ送るかを決めさせない。
-if ! allow_real="$(real_path "$allow_file")"; then
+if ! real_path "$allow_file"; then
   reason "許可の一覧 ${allow_file} の実体のパス(symlink を解いた先)を求められない(realpath が PATH に無いか、失敗した)。一覧がリポジトリの外に在ることを確かめられないので、審査を呼ばない"
   finish not_allowed
 fi
+allow_real="$real_out"
 if ! holding_root; then
   reason "リポジトリ ${repo_root} のチェックアウト(本体と worktree)を確かめられない(git worktree list --porcelain -z の失敗か、在るルートの実体のパスを求められない)。許可の一覧がその外に在ることを確かめられないので、審査を呼ばない"
   finish not_allowed
@@ -870,8 +895,13 @@ handoff_id() {
 # 1 回の書き込みで足すので、同時の 2 つの呼び出しの行が混ざることは無い。
 append_record() {
   local fd
-  mkdir -p -- "$(dirname -- "$ledger")" 2>/dev/null || return 1
-  : 2>/dev/null >>"$ledger" || return 1
+  # The ledger names repositories, PRs and what the decision maker wrote, so
+  # only its owner may read it, whatever the caller's umask is. A ledger that
+  # is already there is narrowed before a line is added.
+  # 記録は、リポジトリ・PR・決定者が書いた文を持つので、呼び出し元の umask に
+  # 関係なく、持ち主だけが読めるようにする。既に在る記録も、行を足す前に絞る。
+  (umask 077 && mkdir -p -- "$(dirname -- "$ledger")" && : >>"$ledger") 2>/dev/null || return 1
+  chmod 600 -- "$ledger" 2>/dev/null || return 1
   exec {fd}>>"$ledger"
   if ! flock -w 2 "$fd" 2>/dev/null || ! printf '%s\n' "$1" 1>&"$fd" 2>/dev/null; then
     exec {fd}>&-
@@ -887,14 +917,23 @@ append_record() {
 # reason: の行に出す。記録を書けないことは、reason: の行が 1 つ増えるだけで、
 # 結果は変わらない。
 hand_over() {
-  local id now row
+  local id now row copy
   if ! id="$(handoff_id "$json_out")"; then
     reason "不成立を決定者に渡した記録を書けなかった(${json_out} から ID を作れない。sha256sum が無いか、失敗した)。結果は変わらない"
     return 0
   fi
+  # json= is renamed or replaced when the same review is run again, so the
+  # line also names a copy that stays: <the ledger's directory>/handoffs/<ID>.json
+  # json= のファイルは、同じ審査をやり直すときに名前が変わるか、置き換わる。行に
+  # は、動かない控え(記録のディレクトリの handoffs/<ID>.json)も書く。
+  copy="$(dirname -- "$ledger")/handoffs/${id}.json"
+  if ! (umask 077 && mkdir -p -- "$(dirname -- "$copy")" && cp -f -- "$json_out" "$copy") 2>/dev/null; then
+    reason "不成立を決定者に渡した記録を ${ledger} に書けなかった(id=${id} の行は無い)。結果は変わらない"
+    return 0
+  fi
   TZ=UTC printf -v now '%(%Y-%m-%dT%H:%M:%SZ)T' -1
   if ! row="$(jq -c -n --arg id "$id" --arg time "$now" --arg repo "$repo_root" --arg mode "$mode" \
-    --arg pr "$pr" --arg brief "$plan" --arg head "$head_sha" --arg json "$json_out" \
+    --arg pr "$pr" --arg brief "$plan" --arg head "$head_sha" --arg json "$json_out" --arg copy "$copy" \
     --argjson configured "$configured" --argjson cast "$cast" --argjson approve "$approve" \
     --argjson reject "$reject" --argjson errors "$errors" '
     {id: $id, kind: "handed", time: $time, repo: $repo, mode: $mode,
@@ -902,7 +941,7 @@ hand_over() {
      brief: (if $brief == "" then null else ($brief | sub(".*/"; "")) end),
      head: (if $head == "-" then null else $head end),
      configured: $configured, cast: $cast, approve: $approve, reject: $reject, errors: $errors,
-     json: $json}' 2>/dev/null)" || ! append_record "$row"; then
+     json: $json, copy: $copy}' 2>/dev/null)" || ! append_record "$row"; then
     reason "不成立を決定者に渡した記録を ${ledger} に書けなかった(id=${id} の行は無い)。結果は変わらない"
     return 0
   fi

@@ -42,7 +42,7 @@ trap '[ -z "$holder" ] || kill "$holder" 2>/dev/null || true; rm -rf "$root"' EX
 # ---------------------------------------------------------------------------
 mkdir -p "$root/bin" "$root/qbin" "$root/tools" "$root/tools_nojq" "$root/tools_norealpath" "$root/tools_nosha"
 for tool in bash env git jq timeout flock mktemp sed grep tail head cut tr wc cat cp mv rm mkdir ln chmod \
-  cmp sleep dirname basename ls sha256sum realpath sort; do
+  cmp sleep dirname basename ls sha256sum realpath sort stat; do
   real="$(command -v "$tool")" || real=''
   if [[ "$real" != /* ]]; then
     echo "quorum_review_test.sh: $tool is not found on PATH" >&2
@@ -985,6 +985,19 @@ export QUORUM_REVIEW_ALLOW="$linked/allow_inside"
 not_allowed "pr: an allow list inside a linked worktree" "$repo" \
   "の実体 ${linked}/allow_inside が、審査するリポジトリのチェックアウト ${linked} の中に在る" pr 12 "$out"
 
+# A worktree whose name ends with a newline is not taken for its neighbour:
+# $(...) would drop the newline and the list inside would look outside.
+# 名前が改行で終わる worktree を、改行の無い隣の名前と取り違えない。$(...) は
+# 改行を落とすので、中の一覧が外に見えてしまう。
+nl_tree="$root/tree_nl"$'\n'
+git -C "$repo" worktree add -q -b side_nl "$nl_tree"
+printf '%s\n' "$repo" >"$nl_tree/allow_inside"
+new_case
+all_approve 12 | put review
+export QUORUM_REVIEW_ALLOW="$nl_tree/allow_inside"
+not_allowed "pr: an allow list inside a worktree whose name ends with a newline" "$repo" \
+  "審査するリポジトリのチェックアウト ${root}/tree_nl  の中に在る" pr 12 "$out"
+
 new_case
 all_approve 12 | put review
 export QUORUM_REVIEW_ALLOW="$repo/allow_inside"
@@ -1539,7 +1552,12 @@ check "record: the line of a PR" [ "$(record 1 '[.id, .kind, .repo, .mode, .pr, 
 check "record: the counts" [ "$(record 1 '[.configured, .cast, .approve, .reject, .errors] | @tsv')" \
   = "$(printf '3\t1\t1\t0\t2')" ]
 check "record: the keys" [ "$(record 1 'keys_unsorted | join(" ")')" \
-  = 'id kind time repo mode pr brief head configured cast approve reject errors json' ]
+  = 'id kind time repo mode pr brief head configured cast approve reject errors json copy' ]
+copy="$XDG_STATE_HOME/quorum_review/handoffs/$id.json"
+check "record: the line names the copy that stays" [ "$(record 1 .copy)" = "$copy" ]
+check "record: the copy is the saved JSON" cmp -s "$json" "$copy"
+check "record: only the owner reads the ledger" [ "$(stat -c %a "$ledger")" = 600 ]
+check "record: only the owner reads the copy" [ "$(stat -c %a "$copy")" = 600 ]
 check "record: the time is UTC" \
   matches "$(record 1 .time)" '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 
@@ -1721,6 +1739,31 @@ check "at once: the eight answers are the eight calls" \
 check "at once: the last call saw seven answers before it" \
   [ "$(cat "$root"/answer.*.out | sed -n 's/.* answers=\([0-9]*\) .*/\1/p' | LC_ALL=C sort -n | tr '\n' ' ')" \
   = '1 2 3 4 5 6 7 8 ' ]
+
+# 25. Reviewing again renames the file json= names; the copy of the first
+#      review stays, and a ledger that others could read is narrowed.
+#      審査をやり直すと json= のファイルの名前が変わる。最初の審査の控えは残り、
+#      ほかの人が読めた記録は、行を足す前に絞られる。
+new_case
+{
+  echo '!exit 2'
+  no_quorum_json 12 'model-a|approve' 'model-b|model_error' 'model-c|no_verdict'
+} | put review
+run_review "record: the first review of two" 0 "$(line no_quorum 3 1 1 0 2 2 0 "$sha_a" "$json")" "$repo" pr 12 "$out"
+id="$(reason_id)"
+copy="$XDG_STATE_HOME/quorum_review/handoffs/$id.json"
+mv "$json" "$json.old"
+chmod 644 "$ledger"
+{
+  echo '!exit 2'
+  no_quorum_json 12 'model-a|reject' 'model-b|model_error' 'model-c|no_verdict'
+} | put review
+run_review "record: reviewed again after the rename" 0 "$(line no_quorum 3 1 0 1 2 2 0 "$sha_a" "$json")" "$repo" pr 12 "$out"
+check "record again: a second line" [ "$(records)" = 2 ]
+check "record again: a new ID" [ "$(record 2 .id)" != "$id" ]
+check "record again: the first copy still is the first review" cmp -s "$json.old" "$copy"
+check "record again: the first line still names it" [ "$(record 1 .copy)" = "$copy" ]
+check "record again: the ledger is narrowed" [ "$(stat -c %a "$ledger")" = 600 ]
 
 echo "passed: $pass, failed: $failed"
 [ "$failed" -eq 0 ]
