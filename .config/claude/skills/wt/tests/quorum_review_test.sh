@@ -1765,5 +1765,12 @@ check "record again: the first copy still is the first review" cmp -s "$json.old
 check "record again: the first line still names it" [ "$(record 1 .copy)" = "$copy" ]
 check "record again: the ledger is narrowed" [ "$(stat -c %a "$ledger")" = 600 ]
 
+# 26. An answer narrows a ledger that others could read, before it adds a line
+#     答えは、ほかの人が読めた記録を、行を足す前に絞る
+chmod 644 "$ledger"
+run_answer "answer: a ledger that others could read" 0 \
+  "result=answered id=$id action=proceed answers=1 ledger=$ledger" "$id" proceed
+check "answer: the ledger is narrowed" [ "$(stat -c %a "$ledger")" = 600 ]
+
 echo "passed: $pass, failed: $failed"
 [ "$failed" -eq 0 ]

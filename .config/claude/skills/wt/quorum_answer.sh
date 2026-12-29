@@ -130,6 +130,15 @@ done
 if ! { [ -f "$ledger" ] && [ -r "$ledger" ] && [ -w "$ledger" ]; }; then
   fail "記録のファイル ${ledger} が無いか、読み書きできない。行は足さなかった(「渡した」の行は、quorum_review.sh が no_quorum を返すときに書く)"
 fi
+# The ledger holds the decision maker's words, so only its owner may read it.
+# quorum_review.sh narrows it when it adds a "handed" line; an answer may come
+# to a ledger that was made before that, so it is narrowed here too, and
+# nothing is added to a ledger that cannot be narrowed.
+# 記録は決定者の文を持つので、持ち主だけが読めるようにする。quorum_review.sh は
+# 「渡した」の行を足すときに絞るが、答えは、それより前に作られた記録にも足され
+# うる。ここでも絞り、絞れない記録には何も足さない。
+chmod 600 -- "$ledger" 2>/dev/null \
+  || fail "記録のファイル ${ledger} を、持ち主だけが読める権限(600)に絞れない。行は足さなかった"
 
 # 3. Look up the ID and add the line, under one lock
 #    1 つの排他の中で、ID を探して行を足す
