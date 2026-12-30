@@ -23,6 +23,8 @@ Steps / 手順 (#842, the second comment, "5"):
      and check its auto-compact window (#865)            / 自動の要約の窓を確かめる
   2. run "atuin sync" once                               / atuin sync を 1 回実行する
   3. read the state file                                 / 状態ファイルを読む
+     and name the units whose quorum review is off      / 合議を外した作業単位を注意に出す
+     (the "--no-quorum" lines of "next entry", #1021)
   4. build the state of each unit                        / 作業単位ごとの現況を作る
   5. check GPG and ssh                                   / GPG と ssh を確かめる
   6. take the unread bells (claude_mail.sh list)         / 未読の呼び鈴を取る
@@ -733,6 +735,9 @@ class History:
 # ---------------------------------------------------------------------------
 SEC_WORKERS = "稼働中の worker"
 SEC_NEXT = "次の入口"
+# The word that marks a unit whose quorum review is off, in a line of "next
+# entry" (W-142). / 「次の入口」の行で、合議を外した作業単位を表す語(W-142)。
+NO_QUORUM_MARK = "--no-quorum"
 
 
 def unquote(value):
@@ -2189,12 +2194,43 @@ def step_mail(ctx, rep):
       rep.line(f"- {line}")
 
 
+def next_entry(ctx):
+  """The lines of "next entry", without empty and comment-only ones / 「次の入口」の行(空の行とコメントだけの行を除く)"""
+  if ctx.state.text is None:
+    return []
+  return [line for line in section_lines(ctx.state.text, SEC_NEXT)
+          if not re.match(r"^\s*(<!--.*-->)?\s*$", line)]
+
+
+def step_no_quorum(ctx, rep):
+  """3. Name the units whose quorum review is off / 合議を外した作業単位を注意に出す
+
+  The commander writes one line per such unit into "next entry" (W-142 in
+  wt/references/quorum.md), and that line is the only thing that carries
+  "--no-quorum" over to the next session. It is printed as a note before the
+  units, so that the commander reads it before it hands a merge gate to the
+  secretary. The line also stays in the copy of "next entry" (step 7). It is
+  printed however old the state file is: leaving it out would send a diff to
+  outside models against the decision maker's word, printing it needlessly
+  only skips one review.
+  司令塔は、合議を外した作業単位ごとに 1 行を「次の入口」に書く(wt/references/
+  quorum.md の W-142)。「--no-quorum」を次のセッションへ運ぶのは、この行だけで
+  ある。司令塔が関所を secretary に委ねる前に読めるように、作業単位より先に注意と
+  して出す。行は、「次の入口」の写し(手順 7)にもそのまま残る。状態ファイルが古く
+  ても出す。出さないと、決定者の指示に反して差分を外のモデルに送ることになり、
+  余計に出しても、審査を 1 回省くだけで済むためである。
+  """
+  for line in next_entry(ctx):
+    if NO_QUORUM_MARK in line:
+      rep.note(f"「{SEC_NEXT}」に {NO_QUORUM_MARK} の行が在る。この作業単位では合議を呼ばず、"
+               f"関所を委ねるときは「合議は呼ばない」と渡す: {line.strip().removeprefix('- ')}")
+
+
 def step_next(ctx, rep):
   """7. Copy "next entry" / 「次の入口」を写す"""
   if ctx.state.text is None:
     return
-  body = [line for line in section_lines(ctx.state.text, SEC_NEXT)
-          if not re.match(r"^\s*(<!--.*-->)?\s*$", line)]
+  body = next_entry(ctx)
   if not body:
     rep.line(f"## {SEC_NEXT}: 状態ファイルに無い")
     return
@@ -2232,6 +2268,7 @@ def main(argv):
   rep.guard("手順 1(窓の確認)", check_window, ctx, rep)
   rep.guard("手順 2(atuin sync)", step_sync, ctx, rep)
   rep.guard("手順 3(状態ファイル)", step_state, ctx, rep)
+  rep.guard("手順 3(合議を外した作業単位)", step_no_quorum, ctx, rep)
   rep.guard("手順 4(作業単位)", step_units, ctx, rep)
   rep.guard("手順 5(GPG と ssh)", step_keys, ctx, rep)
   rep.guard("手順 6(呼び鈴)", step_mail, ctx, rep)
