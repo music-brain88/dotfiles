@@ -131,7 +131,7 @@ write_state() {
     printf -- '---\nname: state-commander-proj\ntype: agent-memory\nkind: state\nsession_id: %s\nas_of: %s\n---\n\n' "$sid" "$asof"
     printf '# 司令塔の状態\n\n## 稼働中の worker\n\nなし\n\n## 残っているもの\n\n'
     cat
-    printf '\n## 次の入口\n\n- 新しいセッションで #700 を委任する\n'
+    printf '\n## 次の入口\n\n- [ゴール無し] 新しいセッションで #700 を委任する\n'
   } >"$mem/$file"
 }
 
@@ -150,7 +150,7 @@ write_state_nested() {
     printf '  originSessionId: 00000000-0000-0000-0000-000000000000\n  modified: 2026-10-04T11:12:36.839Z\n---\n\n'
     printf '# 司令塔の状態\n\n## 稼働中の worker\n\nなし\n\n## 残っているもの\n\n'
     cat
-    printf '\n## 次の入口\n\n- 新しいセッションで #700 を委任する\n'
+    printf '\n## 次の入口\n\n- [ゴール無し] 新しいセッションで #700 を委任する\n'
   } >"$mem/$file"
 }
 
@@ -388,7 +388,7 @@ test_nested_fm_reads_only_direct_children_of_metadata() {
   {
     printf -- '---\nname: state-commander-proj\nother:\n  session_id: %s\n  as_of: 2026-10-04 18:00\n' "$session"
     printf 'metadata:\n  deep:\n    session_id: %s\n    as_of: 2026-10-04 18:00\n---\n' "$session"
-    printf '\n## 次の入口\n\n- 新しいセッションで #700 を委任する\n'
+    printf '\n## 次の入口\n\n- [ゴール無し] 新しいセッションで #700 を委任する\n'
   } >"$mem/state_commander-proj.md"
   run_gate "$(hook_input)"
   assert_exit 2
@@ -445,11 +445,492 @@ test_p3_missing_section_blocks() {
 test_p3_empty_section_blocks() {
   new_case
   write_state </dev/null
-  sed -i '/^- 新しいセッション/d' "$mem/state_commander-proj.md"
+  sed -i '/^- \[ゴール無し\] 新しいセッション/d' "$mem/state_commander-proj.md"
   printf '<!-- 空 -->\n\n' >>"$mem/state_commander-proj.md"
   run_gate "$(hook_input)"
   assert_exit 2
   assert_err_has '「## 次の入口」の節が空'
+}
+
+# ---------------------------------------------------------------------------
+# Goal tags (#1023): items without a tag in "次の入口" and "ユーザー待ち" are
+# noted per section and never block.
+# ゴールの印(#1023): 「次の入口」と「ユーザー待ち」の、印の無い行は、節ごとに
+# 注意に出るだけで、締めを止めない。
+# ---------------------------------------------------------------------------
+readonly tag_note='ゴールの印が無い行が'
+
+# write_goal_state <next body> [waiting body]: a state file that meets P1-P8.
+# The second argument, when given (also when empty), adds "## ユーザー待ち".
+# GOALS adds the optional section "## 今やっているゴール" before the first one.
+# write_goal_state <次の入口の本文> [ユーザー待ちの本文]: P1〜P8 を満たす状態ファイル。
+# 2 番目の引数を渡すと(空でも)「## ユーザー待ち」の節を足す。GOALS を渡すと、任意の
+# 節「## 今やっているゴール」を最初の節の前に足す。
+write_goal_state() {
+  {
+    printf -- '---\nname: state-commander-proj\ntype: agent-memory\nkind: state\nsession_id: %s\nas_of: 2026-10-04 18:00\n---\n\n' "$session"
+    printf '# 司令塔の状態\n\n'
+    [ -z "${GOALS:-}" ] || printf '## 今やっているゴール\n\n%s\n\n' "$GOALS"
+    printf '## 稼働中の worker\n\nなし\n\n'
+    [ "$#" -lt 2 ] || printf '## ユーザー待ち\n\n%s\n\n' "$2"
+    printf '## 残っているもの\n\n## 次の入口\n\n%s\n' "$1"
+  } >"$mem/state_commander-proj.md"
+}
+
+# tag_note_of <section> <count>: the head of the note / 注意の文の頭
+tag_note_of() { printf '「%s」に、ゴールの印が無い行が %s 行在る' "$1" "$2"; }
+
+# assert_tag_notes <count>: the number of goal-tag notes in the last log line
+# assert_tag_notes <件数>: 記録の最後の行に在る、ゴールの印の注意の件数
+assert_tag_notes() {
+  local got
+  got="$(tail -n 1 "$wb/_gate_log.jsonl" | jq -r --arg t "$tag_note" '[.notes[] | select(contains($t))] | length')"
+  [ "$got" -eq "$1" ] || flunk "goal-tag notes in the log: want $1, got $got"
+}
+
+test_goal_tags_all_tagged_is_silent() {
+  new_case
+  GOALS=$'- 表: [wtclose の印] 状態ファイルの行をゴールに結ぶ、次の区切りは検問の注意、次の一手は PR、2026-10-04 18:00\n- 裏: [herdr の移行] tmux から移す、次の区切りは keybind、次の一手は worker の報告を読む、2026-10-03 21:00' \
+    write_goal_state \
+    $'- [wtclose の印] 新しいセッションで PR #700 のレビューを読む\n- [ゴール無し] 10-04 の夜に見つけた lint の警告を直す' \
+    $'- [herdr の移行] 古い設定を消してよいか\n- [ゴール無し] 忘れる候補 3 件を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has '検問を通過した'
+  ! grep -qF -- "$tag_note" <<<"$out" || flunk 'a state file that follows the rule got a goal-tag note'
+  ! grep -qF '記録した注意' <<<"$out" || flunk 'a state file that follows the rule got a note'
+  assert_tag_notes 0
+}
+
+test_goal_tags_untagged_are_noted_per_section_and_do_not_block() {
+  new_case
+  write_goal_state \
+    $'- [wtclose の印] PR #700 のレビューを読む\n- 12-28 の夜の件を確かめる\n- lint の警告を直す\n- docs を直す' \
+    $'- 忘れる候補 3 件を消してよいか\n- [ゴール無し] 設定を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  jq -e . "$case_dir/out" >/dev/null || flunk 'stdout is not valid JSON'
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has '検問を通過した'
+  assert_out_has '記録した注意:'
+  assert_out_has "$(tag_note_of '次の入口' 3)(行の頭に [ゴールの印] を書く。どのゴールにも入らない行は [ゴール無し])"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 1)(行の頭に [ゴールの印] を書く。どのゴールにも入らない行は [ゴール無し])"
+  [ "$(jq -r '.result' "$wb/_gate_log.jsonl")" = 'pass' ] || flunk 'the log must say pass'
+  [ "$(jq -r '.failed | length' "$wb/_gate_log.jsonl")" -eq 0 ] || flunk 'no condition may fail'
+  assert_tag_notes 2
+  run_check
+  assert_exit 0
+  assert_out_has "$(tag_note_of '次の入口' 3)"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 1)"
+}
+
+test_goal_tags_are_shown_when_the_gate_blocks_for_another_reason() {
+  new_case
+  add_pr 12 feat/x
+  write_goal_state '- PR #12 を読む'
+  run_gate "$(hook_input)"
+  assert_exit 2
+  assert_err_has 'open の PR #12(feat/x)が'
+  assert_err_has "$(tag_note_of '次の入口' 1)"
+  [ "$(jq -r '.failed | join(",")' "$wb/_gate_log.jsonl")" = 'P4' ] || flunk 'only P4 may fail'
+  ! jq -r '.reasons[]' "$wb/_gate_log.jsonl" | grep -qF -- "$tag_note" || flunk 'a goal-tag note must not be a reason to block'
+}
+
+test_goal_tags_untagged_in_one_section_only() {
+  new_case
+  write_goal_state '- [wtclose の印] PR #700 を読む' $'- 設定を消してよいか\n- 候補を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 2)"
+  ! grep -qF '「次の入口」に' <<<"$out" || flunk 'the section without an untagged item got a note'
+  assert_tag_notes 1
+  write_goal_state '- PR #700 を読む' '- [ゴール無し] 設定を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  ! grep -qF '「ユーザー待ち」に' <<<"$out" || flunk 'the section without an untagged item got a note'
+  assert_tag_notes 1
+}
+
+# Each form alone in "次の入口" must count as one untagged item.
+# どの形も、「次の入口」に 1 行だけ書くと、印の無い行 1 行に数える。
+test_goal_tags_forms_without_a_tag_are_counted() {
+  new_case
+  local form
+  local -a forms=(
+    '- 印の無い行'
+    '- [] 中身が空の印'
+    '- [ ] チェックボックス'
+    '- [  ] 空白だけの印'
+    '- [[20261004-note]] 記憶へのリンクで始まる行'
+    '- [名前](docs/path.md) を読む [注記] 後ろの角括弧は見ない'
+    '- [印]直後が空白でない'
+    '- [閉じない印 の行'
+    '- [ゴール無し]'
+    '-  [ゴール無し] 「- 」の後ろに空白が 2 つ在る'
+  )
+  for form in "${forms[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    out="$(jq -r '.systemMessage' "$case_dir/out")"
+    grep -qF -- "$(tag_note_of '次の入口' 1)" <<<"$out" || flunk "not counted as untagged: $form"
+  done
+  write_goal_state "$(printf '%s\n' "${forms[@]}" '- [wtclose の印] 印の在る行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' "${#forms[@]}")"
+}
+
+# Each form alone in "次の入口" must count as a tagged item.
+# どの形も、「次の入口」に 1 行だけ書くと、印の在る行に数える。
+test_goal_tags_forms_with_a_tag_are_not_counted() {
+  new_case
+  local form
+  local -a forms=(
+    '- [ゴール無し] 1 回で終わる確かめ'
+    '- [wtclose の印] 空白を含む印'
+    $'- [goal-1]\tタブで区切る'
+    '- [wtclose の印] 本文に [別の角括弧] と [名前](path) が在る'
+    '- [wtclose の印] 本文の後ろに <!-- 1 行のコメント --> が在る'
+  )
+  for form in "${forms[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    ! grep -qF -- "$tag_note" "$case_dir/out" || flunk "counted as untagged: $form"
+  done
+}
+
+# Continuation lines, sub-items, "### " headings, blank lines, HTML comments
+# (also one that spans several lines) and "- 無し" / "- なし" are not items.
+# 続きの行、字下げした箇条書き、「### 」の小見出し、空行、HTML のコメント(複数の
+# 行にまたがる物を含む)、「- 無し」「- なし」は、行に数えない。
+test_goal_tags_lines_that_are_not_items_are_not_counted() {
+  new_case
+  local next waiting
+  next="$(printf '%s\n' \
+    '### 先にやること' \
+    '' \
+    '- [wtclose の印] PR #700 を読む' \
+    '  続きの行には印を書かない' \
+    '  - 字下げした箇条書きにも印を書かない' \
+    '' \
+    '<!-- - 1 行のコメントの中の行 -->' \
+    '<!-- この行より下は、前のセッションから写した行' \
+    '- 複数の行にまたがるコメントの中の行' \
+    '- [] コメントの中の、中身が空の印' \
+    '-->- コメントの中で始まった行は、閉じた後ろも数えない' \
+    '### 後でやること' \
+    '印の無い、箇条書きでない行')"
+  waiting="$(printf '%s\n' '- 無し' '- なし  ')"
+  write_goal_state "$next" "$waiting"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a line that is not an item was counted'
+  assert_tag_notes 0
+}
+
+# An inline comment that closes on the line is dropped, and the item is read
+# from what is left: the text in front of the comment stays.
+# その行の中で閉じるコメントは落とし、残った字で行を読む。コメントの前の本文は残る。
+test_goal_tags_item_with_a_comment_at_the_end_is_counted() {
+  new_case
+  write_goal_state '- 印の無い行 <!-- 補足 -->'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has '検問を通過した'
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  [ "$(jq -r '.failed | length' "$wb/_gate_log.jsonl")" -eq 0 ] || flunk 'no condition may fail'
+  # The same line with a tag: the exit code is the same, the note is gone.
+  # 同じ行に印を付けると、終了コードは同じで、注意が消える。
+  write_goal_state '- [ゴール無し] 印の在る行 <!-- 補足 -->'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a tagged item with a comment at the end was counted'
+}
+
+# Each form alone in "次の入口": the comments that close on the line are
+# dropped before the tag is read, also two of them on one line.
+# どの形も「次の入口」に 1 行だけ書く。その行の中で閉じるコメントは、1 行に 2 つ
+# 在っても、印を読む前に落とす。
+test_goal_tags_inline_comments_are_dropped_before_the_tag_is_read() {
+  new_case
+  local form
+  local -a untagged=(
+    '- 印の無い行 <!-- 1 つ目 --> の続き <!-- 2 つ目 -->'
+    '- <!-- 先頭のコメント --> 印の無い行'
+    '- <!-- 中身がコメントだけの行 -->'
+    '- [印 <!-- 閉じる角括弧がコメントの中に在る ] 行 -->'
+    '- [<!-- 印の中身がコメントだけ -->] 行'
+    '- <!-- [コメントの中の印] --> 印の無い行'
+  )
+  local -a tagged=(
+    '- [wtclose の印] 行 <!-- 1 つ目 --> の続き <!-- 2 つ目 -->'
+    '- <!-- 先頭のコメント -->[wtclose の印] 行'
+    '- [wtclose <!-- 印の中のコメント -->の印] 行'
+    '- [wtclose の印]<!-- 印の直後のコメント --> 行'
+  )
+  for form in "${untagged[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    out="$(jq -r '.systemMessage' "$case_dir/out")"
+    grep -qF -- "$(tag_note_of '次の入口' 1)" <<<"$out" || flunk "not counted as untagged: $form"
+  done
+  for form in "${tagged[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    ! grep -qF -- "$tag_note" "$case_dir/out" || flunk "counted as untagged: $form"
+  done
+  write_goal_state '- [ゴール無し] 印の在る行' $'- 無し <!-- 補足 -->\n- <!-- 補足 --> なし'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk '"- 無し" with a comment was counted'
+}
+
+# "<!--" that does not close on the line of an item is plain text: it opens no
+# comment, so the items after it are still counted (a "<!--" quoted in the
+# text must not hide the rest of the file).
+# 行の中で閉じない「<!--」は、ただの字である。コメントを開かないので、後ろの行は
+# 数える(本文に書いた「<!--」が、ファイルの残りを隠してはならない)。
+test_goal_tags_inline_comment_that_does_not_close_is_text() {
+  new_case
+  write_goal_state '- 後ろの節の、印の無い行' "$(printf '%s\n' \
+    '- [wtclose の印] 本文に `<!--` と書いた行' \
+    '- 印の無い行' \
+    '- [印の中に <!-- が在る] 行' \
+    '- 閉じない <!-- を持つ、印の無い行' \
+    '- 次の行の --> の手前に在る、印の無い行' \
+    '  続きの行に --> が在る' \
+    '- [ゴール無し] 印の在る行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 3)"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+}
+
+# A heading inside a block comment does not end the section: the untagged item
+# after the comment is counted, the items inside it are not (PR #1024 review).
+# ブロックのコメントの中の見出しは、節を終わらせない。コメントの後ろの印の無い
+# 行は数え、コメントの中の行は数えない(PR #1024 のレビュー)。
+test_goal_tags_heading_inside_a_comment_does_not_end_the_section() {
+  new_case
+  write_goal_state "$(printf '%s\n' \
+    '- [wtclose の印] コメントの前の、印の在る行' \
+    '<!--' \
+    '## 古い記録' \
+    '- コメントの中の、印の無い行' \
+    '# コメントの中の、1 段目の見出し' \
+    '- [] コメントの中の、中身が空の印' \
+    '-->' \
+    '- コメントの後ろの、印の無い行' \
+    '- [ゴール無し] コメントの後ろの、印の在る行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  assert_tag_notes 1
+}
+
+# The heading of the section inside a block comment is not the section: the
+# items under it are not counted, the real section below is read instead.
+# ブロックのコメントの中に在る、対象の節の見出しは、節の始まりにならない。その下の
+# 行は数えず、後ろに在る本物の節を読む。
+test_goal_tags_section_heading_inside_a_comment_is_not_the_section() {
+  new_case
+  local commented
+  commented="$(printf '%s\n' \
+    '<!-- 前のセッションの写し' \
+    '## 次の入口' \
+    '' \
+    '- コメントの中の、印の無い行' \
+    '- コメントの中の、印の無い行の 2 行目' \
+    '## ユーザー待ち' \
+    '' \
+    '- コメントの中の、印の無い行' \
+    '-->')"
+  GOALS="$commented" write_goal_state '- [ゴール無し] 本物の節の、印の在る行' '- [ゴール無し] 本物の節の、印の在る行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'the items under a commented heading were counted'
+  assert_tag_notes 0
+  GOALS="$commented" write_goal_state $'- [ゴール無し] 本物の節の、印の在る行\n- 本物の節の、印の無い行' '- [ゴール無し] 本物の節の、印の在る行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  ! grep -qF '「ユーザー待ち」に' <<<"$out" || flunk 'the items under a commented heading were counted'
+}
+
+# A comment that opens in one section and closes in a later one hides the
+# headings between them, as a Markdown renderer does.
+# 節をまたいで閉じるコメントは、間の見出しを隠す(Markdown の表示と同じである)。
+test_goal_tags_comment_across_sections_hides_the_headings_in_it() {
+  new_case
+  write_goal_state "$(printf '%s\n' \
+    '- コメントの中の、印の無い行' \
+    '-->' \
+    '- コメントの後ろの、印の無い行')" \
+    "$(printf '%s\n' \
+    '- コメントの前の、印の無い行' \
+    '<!-- ここから、次の入口の途中まで')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 2)"
+  ! grep -qF '「次の入口」に' <<<"$out" || flunk 'a heading inside a comment started a section'
+}
+
+# A block comment that never closes is plain text, so a forgotten "-->" does
+# not hide the sections after it: their untagged items are still noted.
+# 閉じないブロックのコメントは、ただの字として読む。「-->」を書き忘れても、後ろの
+# 節は隠れず、印の無い行は注意に出る。
+test_goal_tags_block_comment_that_never_closes_hides_nothing() {
+  new_case
+  write_goal_state $'- 後ろの節の、印の無い行\n- [ゴール無し] 印の在る行' \
+    "$(printf '%s\n' \
+    '- [ゴール無し] 印の在る行' \
+    '<!-- 閉じ忘れたコメント' \
+    '- 閉じないコメントの後ろの、印の無い行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 1)"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  # With a "-->" at the very end the same comment closes and hides both.
+  # ファイルの最後に「-->」が在ると、同じコメントが閉じて、両方を隠す。
+  printf '%s\n' '-->' >>"$mem/state_commander-proj.md"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'the items inside a closed comment were counted'
+}
+
+# A line that begins with a comment is a comment line as a whole: what follows
+# the "-->" on it is not an item.
+# コメントで始まる行は、行の全体がコメントである。「-->」の後ろは、行に数えない。
+test_goal_tags_line_that_begins_with_a_comment_is_not_an_item() {
+  new_case
+  write_goal_state "$(printf '%s\n' \
+    '- [ゴール無し] 印の在る行' \
+    '<!-- 1 行のコメント -->- コメントの後ろの字' \
+    '  <!-- 字下げしたコメント -->' \
+    '<!-- 1 つ目 --> <!-- 2 つ目が閉じない' \
+    '<!-- 複数の行の' \
+    'コメント -->- 閉じた行の後ろの字')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a comment line was counted as an item'
+  # A comment line that closes on itself opens nothing, also when a later
+  # line holds "-->": the item after it is counted.
+  # その行の中で閉じるコメントの行は、後ろの行に「-->」が在っても、何も開かない。
+  # 後ろの行は数える。
+  write_goal_state "$(printf '%s\n' \
+    '<!-- 1 行のコメント -->' \
+    '- 1 行のコメントの後ろの、印の無い行' \
+    '<!-- 複数の行の' \
+    'コメント -->')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+}
+
+# The example of references/goal_tags.md is read as the document says: one
+# untagged item in "次の入口" (the example once closed its comment on the line
+# that opened it, PR #1024 review).
+# references/goal_tags.md の例は、文書の説明のとおりに読まれる。「次の入口」の
+# 印の無い行は 1 行である(前は、コメントを開く行でコメントが閉じる例を書いていた。
+# PR #1024 のレビュー)。
+test_goal_tags_example_of_the_reference_is_read_as_it_says() {
+  new_case
+  local doc="$script_dir/../references/goal_tags.md" example
+  example="$(awk '
+    /^### HTML のコメントの読み方/ { on = 1 }
+    on && /^```markdown/ { inblock = 1; next }
+    on && inblock && /^```/ { exit }
+    on && inblock && !/^## / && started { print }
+    on && inblock && /^## 次の入口/ { started = 1 }' "$doc")"
+  [ -n "$example" ] || flunk "no example under the heading of the comments in $doc"
+  write_goal_state "$example"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+}
+
+# The optional section "今やっているゴール" changes neither the verdict nor the
+# notes, with tagged and with untagged items.
+# 任意の節「今やっているゴール」は、行に印が在っても無くても、判定と注意を変えない。
+test_goal_tags_current_goals_section_changes_nothing() {
+  new_case
+  local with without
+  write_goal_state $'- [wtclose の印] PR #700 を読む\n- 印の無い行' '- 設定を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  without="$(jq -r '.systemMessage' "$case_dir/out")"
+  GOALS=$'- 表: [wtclose の印] 行をゴールに結ぶ\n- 裏: [herdr の移行] tmux から移す\n- 印の無い行' \
+    write_goal_state $'- [wtclose の印] PR #700 を読む\n- 印の無い行' '- 設定を消してよいか'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  with="$(jq -r '.systemMessage' "$case_dir/out")"
+  [ "$with" = "$without" ] || flunk "the message differs with the section: $with"
+  out="$with"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 1)"
+  assert_tag_notes 2
+}
+
+test_goal_tags_without_waiting_section_is_silent() {
+  new_case
+  write_goal_state '- [ゴール無し] 新しいセッションで #700 を委任する'
+  assert_file_lacks "$mem/state_commander-proj.md" '## ユーザー待ち'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a missing section got a goal-tag note'
+  assert_tag_notes 0
+  write_goal_state '- 印の無い行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  ! grep -qF '「ユーザー待ち」に' <<<"$out" || flunk 'a missing section got a goal-tag note'
+  assert_tag_notes 1
+}
+
+# P3 keeps its three verdicts without "ユーザー待ち": pass on any non-empty
+# section (tagged or not), block on a missing one and on an empty one.
+# 「ユーザー待ち」の節が無くても、P3 の 3 つの判定は変わらない。空でない節は印の
+# 有無によらず通し、節が無いときと空のときは止める。
+test_goal_tags_leave_p3_as_it_was_without_waiting_section() {
+  new_case
+  write_goal_state '- 印の無い行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  [ "$(jq -r '.failed | length' "$wb/_gate_log.jsonl")" -eq 0 ] || flunk 'P3 must pass on an untagged item'
+  write_goal_state '- [ゴール無し] 印の在る行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  write_goal_state '<!-- 空 -->'
+  run_gate "$(hook_input)"
+  assert_exit 2
+  assert_err_has '[P3]'
+  assert_err_has '「## 次の入口」の節が空'
+  assert_err_lacks "$tag_note"
+  sed -i '/^## 次の入口/,$d' "$mem/state_commander-proj.md"
+  run_gate "$(hook_input)"
+  assert_exit 2
+  assert_err_has '[P3]'
+  assert_err_has '「## 次の入口」の節が無い'
+  assert_err_lacks "$tag_note"
+  [ "$(tail -n 1 "$wb/_gate_log.jsonl" | jq -r '.failed | join(",")')" = 'P3' ] || flunk 'only P3 may fail'
 }
 
 # ---------------------------------------------------------------------------
