@@ -843,6 +843,29 @@ test_goal_tags_line_that_begins_with_a_comment_is_not_an_item() {
   assert_out_has "$(tag_note_of '次の入口' 1)"
 }
 
+# The example of references/goal_tags.md is read as the document says: one
+# untagged item in "次の入口" (the example once closed its comment on the line
+# that opened it, PR #1024 review).
+# references/goal_tags.md の例は、文書の説明のとおりに読まれる。「次の入口」の
+# 印の無い行は 1 行である(前は、コメントを開く行でコメントが閉じる例を書いていた。
+# PR #1024 のレビュー)。
+test_goal_tags_example_of_the_reference_is_read_as_it_says() {
+  new_case
+  local doc="$script_dir/../references/goal_tags.md" example
+  example="$(awk '
+    /^### HTML のコメントの読み方/ { on = 1 }
+    on && /^```markdown/ { inblock = 1; next }
+    on && inblock && /^```/ { exit }
+    on && inblock && !/^## / && started { print }
+    on && inblock && /^## 次の入口/ { started = 1 }' "$doc")"
+  [ -n "$example" ] || flunk "no example under the heading of the comments in $doc"
+  write_goal_state "$example"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+}
+
 # The optional section "今やっているゴール" changes neither the verdict nor the
 # notes, with tagged and with untagged items.
 # 任意の節「今やっているゴール」は、行に印が在っても無くても、判定と注意を変えない。
