@@ -21,6 +21,19 @@
 # The gate never deletes or moves work products.
 # 検問は作業物を消さないし、移さない。
 #
+# Notes ("記録した注意") are shown and logged, and never change the verdict of
+# P1-P8. One of them is the goal tags: in the sections "次の入口" and
+# "ユーザー待ち", every first-level item ("- ...") starts with "[<goal tag>] ",
+# or with "[ゴール無し] " when it belongs to no goal. The gate counts the items
+# without a tag and notes the number per section (see note_untagged_lines).
+# It does not check which goal a tag names, nor whether a tag is only a date.
+# 注意(「記録した注意」)は、見せて記録するだけで、P1〜P8 の判定を変えない。
+# その 1 つが、ゴールの印である。「次の入口」と「ユーザー待ち」の節では、箇条書き
+# の 1 段目の行(「- …」)の頭に「[<ゴールの印>] 」を書き、どのゴールにも入らない
+# 行には「[ゴール無し] 」を書く。検問は、印の無い行を数え、節ごとの行数を注意に
+# 出す(note_untagged_lines 参照)。印がどのゴールの名前かと、印が日付だけか
+# どうかは、確かめない。
+#
 # Exit codes / 終了コード:
 #   0 pass (or the gate was skipped) / 通過(または検問を省いた)
 #   2 some conditions are unmet; only emit_result returns 2 / 条件がそろわない(emit_result だけが返す)
@@ -47,8 +60,15 @@ readonly fm_session='session_id'    # frontmatter: the commander's session ID
 readonly as_of_re='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$'
 readonly sec_workers='稼働中の worker' # P5
 readonly sec_remaining='残っているもの' # P4 / P8
-readonly sec_next='次の入口'           # P3
-readonly -a state_sections=("$sec_workers" '判定の途中' 'ユーザー待ち' "$sec_remaining" "$sec_next")
+readonly sec_next='次の入口'           # P3, goal tags / P3 とゴールの印
+readonly sec_waiting='ユーザー待ち'    # goal tags / ゴールの印
+# The optional section "今やっているゴール" is not listed here: the gate does not
+# read it, and the template of P1 does not print it.
+# 任意の節「今やっているゴール」は、ここに並べない。検問は読まず、P1 の雛形にも出さない。
+readonly -a state_sections=("$sec_workers" '判定の途中' "$sec_waiting" "$sec_remaining" "$sec_next")
+# Goal tags: "- [<tag>] ..." in the sections above / ゴールの印: 上の節の「- [<印>] …」
+readonly -a goal_tag_sections=("$sec_next" "$sec_waiting")
+readonly goal_tag_none='ゴール無し' # the tag of an item that belongs to no goal / どのゴールにも入らない行の印
 readonly -a reason_kinds=('マージ待ち' 'レビュー待ち' 'worker 稼働中' '別のセッションの管轄')
 readonly pr_unverified_tag='PR の状態は未確認' # P8: "- [PR の状態は未確認] YYYY-MM-DD HH:MM ..."
 readonly rearm_tag='張り直し:' # P5: "- <name>(... 張り直し: `<command>`)"
@@ -606,6 +626,79 @@ check_p3() {
     fail P3 "「## ${sec_next}」の節が空" \
       "このセッションに固有の次の一手を、節の中に 1 行以上書く(再開の定型は次のセッションの /wtload が行うので書かない)"
   fi
+}
+
+# Goal tags (a note only, #1023): count the first-level items ("- ...") of a
+# section body on stdin that do not start with a goal tag, and print the number.
+#   counted     an item is a line that starts with "- " outside an HTML comment
+#   not counted continuation lines, blank lines, "### " headings, lines that
+#               begin inside an HTML comment (also one that spans several
+#               lines), and the items "- 無し" / "- なし" (nothing to write)
+#   tagged      "- [" + a tag + "]" + a space or a tab. The tag holds neither
+#               "[" nor "]" and has a character other than spaces and tabs.
+#               Only the first "]" is looked at.
+#   untagged    everything else: "- [] x", "- [ ] x" (a checkbox), "- [[note]] x"
+#               and "- [name](path) x [remark] y"
+# ゴールの印(注意だけ。#1023): stdin の節の本文のうち、箇条書きの 1 段目の行
+# (「- …」)で、頭にゴールの印が無い行を数えて、行数を出す。
+#   数える     HTML のコメントの外で「- 」で始まる行
+#   数えない   続きの行、空行、「### 」の小見出し、HTML のコメントの中で始まる行
+#              (コメントが複数の行にまたがる場合を含む)、「- 無し」「- なし」の行
+#              (節に書く物が無いことを表す)
+#   印が在る   「- [」+ 印 +「]」+ 空白かタブ。印は「[」と「]」を含まず、空白と
+#              タブでない字を 1 字以上持つ。見るのは最初の「]」だけである。
+#   印が無い   それ以外。「- [] x」、「- [ ] x」(チェックボックス)、「- [[ノート]] x」、
+#              「- [名前](パス) x [注記] y」
+count_untagged_items() {
+  awk '
+    # Drop the HTML comments from s and keep the state for the next line.
+    # s から HTML のコメントを落とし、次の行のために状態を残す。
+    function strip_comments(s,    out, i) {
+      out = ""
+      while (s != "") {
+        if (incomment) {
+          i = index(s, "-->")
+          if (i == 0) return out
+          s = substr(s, i + 3); incomment = 0
+        } else {
+          i = index(s, "<!--")
+          if (i == 0) return out s
+          out = out substr(s, 1, i - 1); s = substr(s, i + 4); incomment = 1
+        }
+      }
+      return out
+    }
+    function tagged(s,    rest, pos, tag) {
+      if (substr(s, 3, 1) != "[") return 0
+      rest = substr(s, 4)
+      pos = index(rest, "]")
+      if (pos == 0) return 0
+      tag = substr(rest, 1, pos - 1)
+      if (index(tag, "[") > 0 || tag ~ /^[ \t]*$/) return 0
+      return substr(rest, pos + 1, 1) ~ /^[ \t]$/
+    }
+    {
+      began_in_comment = incomment
+      text = strip_comments($0)
+      if (began_in_comment || substr(text, 1, 2) != "- ") next
+      body = substr(text, 3); gsub(/^[ \t]+|[ \t]+$/, "", body)
+      if (body == "無し" || body == "なし") next
+      if (!tagged(text)) n++
+    }
+    END { print n + 0 }'
+}
+
+# Note the items without a goal tag, one note per section. A section that is
+# missing, or whose items are all tagged, gets no note. Nothing here blocks.
+# ゴールの印が無い行を、節ごとに 1 件の注意にする。節が無いときと、全部の行に
+# 印が在るときは、注意を出さない。ここでは何も止めない。
+note_untagged_lines() {
+  local src="${own_state:-/dev/null}" sec n
+  for sec in "${goal_tag_sections[@]}"; do
+    n="$(section_body "$src" "$sec" | count_untagged_items)"
+    [ "$n" -gt 0 ] || continue
+    note "「${sec}」に、ゴールの印が無い行が ${n} 行在る(行の頭に [ゴールの印] を書く。どのゴールにも入らない行は [${goal_tag_none}])"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +1546,7 @@ collect_real_state
 check_p4_p8
 check_p5
 build_reachability
+note_untagged_lines
 note_unread_mail
 # Forced failure for the tests of the safety net / 安全網のテストのための失敗
 [ -z "${WTCLOSE_FAULT:-}" ] || (exit "$WTCLOSE_FAULT")

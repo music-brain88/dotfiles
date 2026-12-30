@@ -1044,6 +1044,53 @@ class NoQuorumTest(Base):
     self.assertEqual(self.notes(out), [self.NOTE + self.LINE.removeprefix("- ")])
 
 
+class GoalTagTest(Base):
+  """The goal tags and the optional section of /wtclose change nothing here (#1023)
+  /wtclose のゴールの印と、任意の節「今やっているゴール」は、ここでは何も変えない"""
+
+  NEXT = ["- [wtclose の印] 新しいセッションで PR #5 のマージ可否を判定する",
+          "- [ゴール無し] 10-04 の夜に見つけた lint の警告を直す"]
+  GOALS = ("## 今やっているゴール\n\n"
+           "- 表: [wtclose の印] 状態ファイルの行をゴールに結ぶ、次の区切りは検問の注意、次の一手は PR #5\n"
+           "- 裏: [herdr の移行] tmux から移す、次の区切りは keybind、次の一手は worker の報告を読む\n\n")
+
+  def _state(self, goals):
+    # The lines after the first one carry the template's indentation (see
+    # NoQuorumTest._state). / 2 行目からは雛形と同じ字下げを付ける。
+    self.fx.state(nxt="\n      ".join(self.NEXT),
+                  remaining="- [別のセッションの管轄] PR #9 依存を更新する PR")
+    if not goals:
+      return
+    path = os.path.join(self.fx.mem, "state_commander-proj.md")
+    with open(path) as f:
+      text = f.read()
+    first = "## 稼働中の worker\n"
+    self.assertEqual(text.count(first), 1)
+    with open(path, "w") as f:
+      f.write(text.replace(first, self.GOALS + first))
+
+  def test_the_goals_section_changes_nothing_and_the_tags_are_copied(self):
+    wt = self.fx.worktree("pr")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(5, "feat/pr", merge="CLEAN")
+    self.fx.pr(9, "deps/bump")
+    self._state(goals=False)
+    without = self.run_ok()
+    self._state(goals=True)
+    path = os.path.join(self.fx.mem, "state_commander-proj.md")
+    with open(path) as f:
+      self.assertIn("## 今やっているゴール\n", f.read())
+    with_goals = self.run_ok()
+    self.assertEqual(with_goals, without)
+    lines = with_goals.splitlines()
+    copy = lines.index("## 次の入口(状態ファイルの写し)")
+    # The copy keeps the tags as they were written / 写しは、印を書かれたまま残す
+    self.assertEqual(lines[copy + 1:], self.NEXT)
+    self.assertNotIn("今やっているゴール", with_goals)
+    self.assertEqual(self.blocks(with_goals), self.blocks(without))
+    self.assertIn("feat/pr", self.blocks(with_goals))
+
+
 class PrTurnTest(unittest.TestCase):
   """2.5: mergeStateStatus decides whose turn an open PR is / だれの番か"""
 
