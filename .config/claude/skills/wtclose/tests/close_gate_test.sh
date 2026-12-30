@@ -635,21 +635,212 @@ test_goal_tags_lines_that_are_not_items_are_not_counted() {
   assert_tag_notes 0
 }
 
-# A comment that ends on a line does not hide the items after it, and an item
-# that opens a comment is still an item.
-# コメントが閉じた後の行は数える。コメントを開く行も、行として数える。
-test_goal_tags_items_around_a_comment_are_counted() {
+# An inline comment that closes on the line is dropped, and the item is read
+# from what is left: the text in front of the comment stays.
+# その行の中で閉じるコメントは落とし、残った字で行を読む。コメントの前の本文は残る。
+test_goal_tags_item_with_a_comment_at_the_end_is_counted() {
+  new_case
+  write_goal_state '- 印の無い行 <!-- 補足 -->'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has '検問を通過した'
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  [ "$(jq -r '.failed | length' "$wb/_gate_log.jsonl")" -eq 0 ] || flunk 'no condition may fail'
+  # The same line with a tag: the exit code is the same, the note is gone.
+  # 同じ行に印を付けると、終了コードは同じで、注意が消える。
+  write_goal_state '- [ゴール無し] 印の在る行 <!-- 補足 -->'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a tagged item with a comment at the end was counted'
+}
+
+# Each form alone in "次の入口": the comments that close on the line are
+# dropped before the tag is read, also two of them on one line.
+# どの形も「次の入口」に 1 行だけ書く。その行の中で閉じるコメントは、1 行に 2 つ
+# 在っても、印を読む前に落とす。
+test_goal_tags_inline_comments_are_dropped_before_the_tag_is_read() {
+  new_case
+  local form
+  local -a untagged=(
+    '- 印の無い行 <!-- 1 つ目 --> の続き <!-- 2 つ目 -->'
+    '- <!-- 先頭のコメント --> 印の無い行'
+    '- <!-- 中身がコメントだけの行 -->'
+    '- [印 <!-- 閉じる角括弧がコメントの中に在る ] 行 -->'
+    '- [<!-- 印の中身がコメントだけ -->] 行'
+    '- <!-- [コメントの中の印] --> 印の無い行'
+  )
+  local -a tagged=(
+    '- [wtclose の印] 行 <!-- 1 つ目 --> の続き <!-- 2 つ目 -->'
+    '- <!-- 先頭のコメント -->[wtclose の印] 行'
+    '- [wtclose <!-- 印の中のコメント -->の印] 行'
+    '- [wtclose の印]<!-- 印の直後のコメント --> 行'
+  )
+  for form in "${untagged[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    out="$(jq -r '.systemMessage' "$case_dir/out")"
+    grep -qF -- "$(tag_note_of '次の入口' 1)" <<<"$out" || flunk "not counted as untagged: $form"
+  done
+  for form in "${tagged[@]}"; do
+    write_goal_state "$form"
+    run_gate "$(hook_input)"
+    assert_exit 0
+    ! grep -qF -- "$tag_note" "$case_dir/out" || flunk "counted as untagged: $form"
+  done
+  write_goal_state '- [ゴール無し] 印の在る行' $'- 無し <!-- 補足 -->\n- <!-- 補足 --> なし'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk '"- 無し" with a comment was counted'
+}
+
+# "<!--" that does not close on the line of an item is plain text: it opens no
+# comment, so the items after it are still counted (a "<!--" quoted in the
+# text must not hide the rest of the file).
+# 行の中で閉じない「<!--」は、ただの字である。コメントを開かないので、後ろの行は
+# 数える(本文に書いた「<!--」が、ファイルの残りを隠してはならない)。
+test_goal_tags_inline_comment_that_does_not_close_is_text() {
+  new_case
+  write_goal_state '- 後ろの節の、印の無い行' "$(printf '%s\n' \
+    '- [wtclose の印] 本文に `<!--` と書いた行' \
+    '- 印の無い行' \
+    '- [印の中に <!-- が在る] 行' \
+    '- 閉じない <!-- を持つ、印の無い行' \
+    '- 次の行の --> の手前に在る、印の無い行' \
+    '  続きの行に --> が在る' \
+    '- [ゴール無し] 印の在る行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 3)"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+}
+
+# A heading inside a block comment does not end the section: the untagged item
+# after the comment is counted, the items inside it are not (PR #1024 review).
+# ブロックのコメントの中の見出しは、節を終わらせない。コメントの後ろの印の無い
+# 行は数え、コメントの中の行は数えない(PR #1024 のレビュー)。
+test_goal_tags_heading_inside_a_comment_does_not_end_the_section() {
   new_case
   write_goal_state "$(printf '%s\n' \
-    '- コメントを開く、印の無い行 <!-- ここから' \
-    '- コメントの中の行' \
-    'ここまで -->' \
+    '- [wtclose の印] コメントの前の、印の在る行' \
+    '<!--' \
+    '## 古い記録' \
+    '- コメントの中の、印の無い行' \
+    '# コメントの中の、1 段目の見出し' \
+    '- [] コメントの中の、中身が空の印' \
+    '-->' \
     '- コメントの後ろの、印の無い行' \
     '- [ゴール無し] コメントの後ろの、印の在る行')"
   run_gate "$(hook_input)"
   assert_exit 0
   out="$(jq -r '.systemMessage' "$case_dir/out")"
-  assert_out_has "$(tag_note_of '次の入口' 2)"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  assert_tag_notes 1
+}
+
+# The heading of the section inside a block comment is not the section: the
+# items under it are not counted, the real section below is read instead.
+# ブロックのコメントの中に在る、対象の節の見出しは、節の始まりにならない。その下の
+# 行は数えず、後ろに在る本物の節を読む。
+test_goal_tags_section_heading_inside_a_comment_is_not_the_section() {
+  new_case
+  local commented
+  commented="$(printf '%s\n' \
+    '<!-- 前のセッションの写し' \
+    '## 次の入口' \
+    '' \
+    '- コメントの中の、印の無い行' \
+    '- コメントの中の、印の無い行の 2 行目' \
+    '## ユーザー待ち' \
+    '' \
+    '- コメントの中の、印の無い行' \
+    '-->')"
+  GOALS="$commented" write_goal_state '- [ゴール無し] 本物の節の、印の在る行' '- [ゴール無し] 本物の節の、印の在る行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'the items under a commented heading were counted'
+  assert_tag_notes 0
+  GOALS="$commented" write_goal_state $'- [ゴール無し] 本物の節の、印の在る行\n- 本物の節の、印の無い行' '- [ゴール無し] 本物の節の、印の在る行'
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  ! grep -qF '「ユーザー待ち」に' <<<"$out" || flunk 'the items under a commented heading were counted'
+}
+
+# A comment that opens in one section and closes in a later one hides the
+# headings between them, as a Markdown renderer does.
+# 節をまたいで閉じるコメントは、間の見出しを隠す(Markdown の表示と同じである)。
+test_goal_tags_comment_across_sections_hides_the_headings_in_it() {
+  new_case
+  write_goal_state "$(printf '%s\n' \
+    '- コメントの中の、印の無い行' \
+    '-->' \
+    '- コメントの後ろの、印の無い行')" \
+    "$(printf '%s\n' \
+    '- コメントの前の、印の無い行' \
+    '<!-- ここから、次の入口の途中まで')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 2)"
+  ! grep -qF '「次の入口」に' <<<"$out" || flunk 'a heading inside a comment started a section'
+}
+
+# A block comment that never closes is plain text, so a forgotten "-->" does
+# not hide the sections after it: their untagged items are still noted.
+# 閉じないブロックのコメントは、ただの字として読む。「-->」を書き忘れても、後ろの
+# 節は隠れず、印の無い行は注意に出る。
+test_goal_tags_block_comment_that_never_closes_hides_nothing() {
+  new_case
+  write_goal_state $'- 後ろの節の、印の無い行\n- [ゴール無し] 印の在る行' \
+    "$(printf '%s\n' \
+    '- [ゴール無し] 印の在る行' \
+    '<!-- 閉じ忘れたコメント' \
+    '- 閉じないコメントの後ろの、印の無い行')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of 'ユーザー待ち' 1)"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
+  # With a "-->" at the very end the same comment closes and hides both.
+  # ファイルの最後に「-->」が在ると、同じコメントが閉じて、両方を隠す。
+  printf '%s\n' '-->' >>"$mem/state_commander-proj.md"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'the items inside a closed comment were counted'
+}
+
+# A line that begins with a comment is a comment line as a whole: what follows
+# the "-->" on it is not an item.
+# コメントで始まる行は、行の全体がコメントである。「-->」の後ろは、行に数えない。
+test_goal_tags_line_that_begins_with_a_comment_is_not_an_item() {
+  new_case
+  write_goal_state "$(printf '%s\n' \
+    '- [ゴール無し] 印の在る行' \
+    '<!-- 1 行のコメント -->- コメントの後ろの字' \
+    '  <!-- 字下げしたコメント -->' \
+    '<!-- 1 つ目 --> <!-- 2 つ目が閉じない' \
+    '<!-- 複数の行の' \
+    'コメント -->- 閉じた行の後ろの字')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  ! grep -qF -- "$tag_note" "$case_dir/out" || flunk 'a comment line was counted as an item'
+  # A comment line that closes on itself opens nothing, also when a later
+  # line holds "-->": the item after it is counted.
+  # その行の中で閉じるコメントの行は、後ろの行に「-->」が在っても、何も開かない。
+  # 後ろの行は数える。
+  write_goal_state "$(printf '%s\n' \
+    '<!-- 1 行のコメント -->' \
+    '- 1 行のコメントの後ろの、印の無い行' \
+    '<!-- 複数の行の' \
+    'コメント -->')"
+  run_gate "$(hook_input)"
+  assert_exit 0
+  out="$(jq -r '.systemMessage' "$case_dir/out")"
+  assert_out_has "$(tag_note_of '次の入口' 1)"
 }
 
 # The optional section "今やっているゴール" changes neither the verdict nor the

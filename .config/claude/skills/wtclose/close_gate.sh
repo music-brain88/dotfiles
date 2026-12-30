@@ -628,45 +628,60 @@ check_p3() {
   fi
 }
 
-# Goal tags (a note only, #1023): count the first-level items ("- ...") of a
-# section body on stdin that do not start with a goal tag, and print the number.
-#   counted     an item is a line that starts with "- " outside an HTML comment
-#   not counted continuation lines, blank lines, "### " headings, lines that
-#               begin inside an HTML comment (also one that spans several
-#               lines), and the items "- 無し" / "- なし" (nothing to write)
+# Goal tags (a note only, #1023): count_untagged_items <file> <heading> prints
+# the number of first-level items ("- ...") under "## <heading>" that do not
+# start with a goal tag. It does not use section_body: it walks the file from
+# the top and keeps track of the HTML comments, so that a heading inside a
+# comment is neither the section nor its end (P1-P8 keep section_body).
+#   comments    a block comment starts on a line that begins with "<!--" (after
+#               spaces or tabs) and runs to the first line that holds "-->".
+#               Every line of it, the last one included, is neither a heading
+#               nor an item. An inline comment is "<!-- ... -->" on one line;
+#               its text is dropped before the item is read.
+#   unclosed    "<!--" without a later "-->" is plain text (inline: on the same
+#               line, block: down to the end of the file), so a forgotten "-->"
+#               or a "<!--" quoted in the text never hides the lines after it
+#   counted     an item is a line that starts with "- " outside a block comment
+#   not counted continuation lines, sub-items, blank lines, "### " headings and
+#               the items "- 無し" / "- なし" (nothing to write)
 #   tagged      "- [" + a tag + "]" + a space or a tab. The tag holds neither
 #               "[" nor "]" and has a character other than spaces and tabs.
 #               Only the first "]" is looked at.
 #   untagged    everything else: "- [] x", "- [ ] x" (a checkbox), "- [[note]] x"
 #               and "- [name](path) x [remark] y"
-# ゴールの印(注意だけ。#1023): stdin の節の本文のうち、箇条書きの 1 段目の行
-# (「- …」)で、頭にゴールの印が無い行を数えて、行数を出す。
-#   数える     HTML のコメントの外で「- 」で始まる行
-#   数えない   続きの行、空行、「### 」の小見出し、HTML のコメントの中で始まる行
-#              (コメントが複数の行にまたがる場合を含む)、「- 無し」「- なし」の行
-#              (節に書く物が無いことを表す)
+# ゴールの印(注意だけ。#1023): count_untagged_items <ファイル> <見出し> は、
+# 「## <見出し>」の節の、箇条書きの 1 段目の行(「- …」)のうち、頭にゴールの印が
+# 無い行の数を出す。section_body は使わない。ファイルの先頭から HTML のコメントを
+# 追うので、コメントの中の見出しは、節の始まりにも終わりにもならない(P1〜P8 は
+# section_body のままである)。
+#   コメント   ブロックのコメントは、(空白かタブの後ろの)「<!--」で始まる行から、
+#              「-->」を含む最初の行までである。閉じる行を含めて、その全部の行は、
+#              見出しにも行にもならない。行の中のコメントは、1 行の中の
+#              「<!-- … -->」で、行を読む前に中身を落とす。
+#   閉じない物 後ろに「-->」が無い「<!--」は、ただの字として読む(行の中のコメントは
+#              同じ行の中、ブロックのコメントはファイルの終わりまでを見る)。「-->」
+#              の書き忘れや、本文に書いた「<!--」が、後ろの行を隠さないためである。
+#   数える     ブロックのコメントの外で「- 」で始まる行
+#   数えない   続きの行、字下げした箇条書き、空行、「### 」の小見出し、
+#              「- 無し」「- なし」の行(節に書く物が無いことを表す)
 #   印が在る   「- [」+ 印 +「]」+ 空白かタブ。印は「[」と「]」を含まず、空白と
 #              タブでない字を 1 字以上持つ。見るのは最初の「]」だけである。
 #   印が無い   それ以外。「- [] x」、「- [ ] x」(チェックボックス)、「- [[ノート]] x」、
 #              「- [名前](パス) x [注記] y」
 count_untagged_items() {
-  awk '
-    # Drop the HTML comments from s and keep the state for the next line.
-    # s から HTML のコメントを落とし、次の行のために状態を残す。
-    function strip_comments(s,    out, i) {
+  awk -v h="$2" '
+    # Drop every "<!-- ... -->" that closes on the line; the rest stays as it is.
+    # その行の中で閉じる「<!-- … -->」を全部落とす。残りは、そのまま返す。
+    function strip_inline(s,    out, i, rest, j) {
       out = ""
-      while (s != "") {
-        if (incomment) {
-          i = index(s, "-->")
-          if (i == 0) return out
-          s = substr(s, i + 3); incomment = 0
-        } else {
-          i = index(s, "<!--")
-          if (i == 0) return out s
-          out = out substr(s, 1, i - 1); s = substr(s, i + 4); incomment = 1
-        }
+      while ((i = index(s, "<!--")) > 0) {
+        rest = substr(s, i + 4)
+        j = index(rest, "-->")
+        if (j == 0) break
+        out = out substr(s, 1, i - 1)
+        s = substr(rest, j + 3)
       }
-      return out
+      return out s
     }
     function tagged(s,    rest, pos, tag) {
       if (substr(s, 3, 1) != "[") return 0
@@ -677,15 +692,35 @@ count_untagged_items() {
       if (index(tag, "[") > 0 || tag ~ /^[ \t]*$/) return 0
       return substr(rest, pos + 1, 1) ~ /^[ \t]$/
     }
-    {
-      began_in_comment = incomment
-      text = strip_comments($0)
-      if (began_in_comment || substr(text, 1, 2) != "- ") next
-      body = substr(text, 3); gsub(/^[ \t]+|[ \t]+$/, "", body)
-      if (body == "無し" || body == "なし") next
-      if (!tagged(text)) n++
-    }
-    END { print n + 0 }'
+    # The whole file is kept: whether a block comment closes is known only
+    # from the lines after it. / ブロックのコメントが閉じるかどうかは後ろの行で
+    # 決まるので、ファイルの全部の行を持つ。
+    { line[NR] = $0; if (index($0, "-->") > 0) last_close = NR }
+    END {
+      for (k = 1; k <= NR; k++) {
+        s = line[k]
+        if (inblock) {
+          if (index(s, "-->") > 0) inblock = 0
+          continue
+        }
+        if (s ~ /^[ \t]*<!--/) {
+          if (index(substr(s, index(s, "<!--") + 4), "-->") > 0) continue
+          if (last_close > k) { inblock = 1; continue }
+        }
+        if (s ~ /^##? /) {
+          if (insec) break
+          t = s; sub(/^## /, "", t); sub(/[ \t]+$/, "", t)
+          if (substr(s, 1, 3) == "## " && t == h) insec = 1
+          continue
+        }
+        if (!insec || substr(s, 1, 2) != "- ") continue
+        text = strip_inline(s)
+        body = substr(text, 3); gsub(/^[ \t]+|[ \t]+$/, "", body)
+        if (body == "無し" || body == "なし") continue
+        if (!tagged(text)) n++
+      }
+      print n + 0
+    }' "$1"
 }
 
 # Note the items without a goal tag, one note per section. A section that is
@@ -695,7 +730,7 @@ count_untagged_items() {
 note_untagged_lines() {
   local src="${own_state:-/dev/null}" sec n
   for sec in "${goal_tag_sections[@]}"; do
-    n="$(section_body "$src" "$sec" | count_untagged_items)"
+    n="$(count_untagged_items "$src" "$sec")"
     [ "$n" -gt 0 ] || continue
     note "「${sec}」に、ゴールの印が無い行が ${n} 行在る(行の頭に [ゴールの印] を書く。どのゴールにも入らない行は [${goal_tag_none}])"
   done
