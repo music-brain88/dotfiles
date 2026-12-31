@@ -973,6 +973,124 @@ class StateFileTest(Base):
     self.assertIn("- これだけ", out)
 
 
+class NoQuorumTest(Base):
+  """The "--no-quorum" lines of "next entry" are notes before the units (#1021, W-142)
+  「次の入口」の --no-quorum の行は、作業単位より先に注意として出る"""
+
+  LINE = "- feat/pr (PR #5) は --no-quorum で合議を外した。関所を委ねるときは「合議は呼ばない」と渡す"
+  NOTE = ("注意: 「次の入口」に --no-quorum の行が在る。この作業単位では合議を呼ばず、"
+          "関所を委ねるときは「合議は呼ばない」と渡す: ")
+
+  def _unit(self):
+    wt = self.fx.worktree("pr")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(5, "feat/pr", merge="CLEAN")
+
+  def _state(self, *lines, **kw):
+    # Fixture.state dedents its template, so the lines after the first one
+    # carry the template's indentation. / Fixture.state は雛形の字下げを取るので、
+    # 2 行目からは雛形と同じ字下げを付ける。
+    self.fx.state(nxt="\n      ".join(lines), **kw)
+
+  def test_the_line_is_a_note_before_the_units_and_stays_in_the_copy(self):
+    self._unit()
+    self._state("- PR #5 のマージ可否を判定する", self.LINE)
+    lines = self.run_ok().splitlines()
+    note = self.NOTE + self.LINE.removeprefix("- ")
+    self.assertEqual(self.notes("\n".join(lines)), [note])
+    block = next(i for i, line in enumerate(lines) if line.startswith("■ feat/pr"))
+    copy = lines.index("## 次の入口(状態ファイルの写し)")
+    self.assertLess(lines.index(note), block)
+    self.assertLess(block, copy)
+    # The copy keeps every line, the marked one included / 写しは、印の行も含めて全部の行を残す
+    self.assertEqual(lines[copy + 1:], ["- PR #5 のマージ可否を判定する", self.LINE])
+
+  def test_one_note_per_line(self):
+    other = "- fix/b は --no-quorum で合議を外した。関所を委ねるときは「合議は呼ばない」と渡す"
+    self._state(self.LINE, other)
+    out = self.run_ok()
+    self.assertEqual(self.notes(out), [self.NOTE + self.LINE.removeprefix("- "),
+                                       self.NOTE + other.removeprefix("- ")])
+
+  def test_without_the_line_nothing_is_added(self):
+    self._unit()
+    self.fx.state()
+    out = self.run_ok()
+    self.assertEqual(self.notes(out), [])
+    self.assertNotIn("--no-quorum", out)
+
+  def test_a_commented_line_is_not_a_note(self):
+    self._state("<!-- " + self.LINE + " -->", "- PR #5 のマージ可否を判定する")
+    out = self.run_ok()
+    self.assertEqual(self.notes(out), [])
+
+  def test_an_old_state_file_still_names_the_line(self):
+    """The next entry of an old state file is not trusted, the line is still named
+    古い状態ファイルの次の入口は信用しないが、合議を外した行は出す"""
+    self.fx.state(as_of=NOW - 20 * DAY, nxt=self.LINE)
+    notes = self.notes(self.run_ok())
+    self.assertIn(self.NOTE + self.LINE.removeprefix("- "), notes)
+    self.assertTrue(any("状態ファイルが古い" in n for n in notes))
+
+  def test_an_unreadable_as_of_still_names_the_line(self):
+    self.fx.state(nxt=self.LINE)
+    path = os.path.join(self.fx.mem, "state_commander-proj.md")
+    with open(path) as f:
+      text = f.read()
+    with open(path, "w") as f:
+      f.write(text.replace(f"as_of: {stamp(AS_OF)}", "as_of: いつか"))
+    out = self.run_ok()
+    self.assertIn("状態ファイル: as_of が読めない", out)
+    self.assertEqual(self.notes(out), [self.NOTE + self.LINE.removeprefix("- ")])
+
+
+class GoalTagTest(Base):
+  """The goal tags and the optional section of /wtclose change nothing here (#1023)
+  /wtclose のゴールの印と、任意の節「今やっているゴール」は、ここでは何も変えない"""
+
+  NEXT = ["- [wtclose の印] 新しいセッションで PR #5 のマージ可否を判定する",
+          "- [ゴール無し] 10-04 の夜に見つけた lint の警告を直す"]
+  GOALS = ("## 今やっているゴール\n\n"
+           "- 表: [wtclose の印] 状態ファイルの行をゴールに結ぶ、次の区切りは検問の注意、次の一手は PR #5\n"
+           "- 裏: [herdr の移行] tmux から移す、次の区切りは keybind、次の一手は worker の報告を読む\n\n")
+
+  def _state(self, goals):
+    # The lines after the first one carry the template's indentation (see
+    # NoQuorumTest._state). / 2 行目からは雛形と同じ字下げを付ける。
+    self.fx.state(nxt="\n      ".join(self.NEXT),
+                  remaining="- [別のセッションの管轄] PR #9 依存を更新する PR")
+    if not goals:
+      return
+    path = os.path.join(self.fx.mem, "state_commander-proj.md")
+    with open(path) as f:
+      text = f.read()
+    first = "## 稼働中の worker\n"
+    self.assertEqual(text.count(first), 1)
+    with open(path, "w") as f:
+      f.write(text.replace(first, self.GOALS + first))
+
+  def test_the_goals_section_changes_nothing_and_the_tags_are_copied(self):
+    wt = self.fx.worktree("pr")
+    self.fx.row(AS_OF - DAY, "git status", wt)
+    self.fx.pr(5, "feat/pr", merge="CLEAN")
+    self.fx.pr(9, "deps/bump")
+    self._state(goals=False)
+    without = self.run_ok()
+    self._state(goals=True)
+    path = os.path.join(self.fx.mem, "state_commander-proj.md")
+    with open(path) as f:
+      self.assertIn("## 今やっているゴール\n", f.read())
+    with_goals = self.run_ok()
+    self.assertEqual(with_goals, without)
+    lines = with_goals.splitlines()
+    copy = lines.index("## 次の入口(状態ファイルの写し)")
+    # The copy keeps the tags as they were written / 写しは、印を書かれたまま残す
+    self.assertEqual(lines[copy + 1:], self.NEXT)
+    self.assertNotIn("今やっているゴール", with_goals)
+    self.assertEqual(self.blocks(with_goals), self.blocks(without))
+    self.assertIn("feat/pr", self.blocks(with_goals))
+
+
 class PrTurnTest(unittest.TestCase):
   """2.5: mergeStateStatus decides whose turn an open PR is / だれの番か"""
 

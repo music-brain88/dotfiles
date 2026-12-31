@@ -137,21 +137,28 @@ run = [
 ]
 
 [tasks."claude:wt-test"]
-description = "Run the tests of the /wt helper scripts ci_wait.sh, gpg_cache_check.sh, worker_wait.sh and quorum_review.sh, and of the Stop hook worker_wait_gate.sh (fakes only, never calls the real GitHub, herdr or copilot-quorum or touches the real keyring or mailbox)"
+description = "Run the tests of the /wt helper scripts ci_wait.sh, gpg_cache_check.sh, worker_wait.sh, worker_shelve.sh, quorum_review.sh and quorum_answer.sh, and of the Stop hook worker_wait_gate.sh (fakes only, never calls the real GitHub, herdr or copilot-quorum or touches the real keyring, mailbox or record of handoffs)"
 # 偽の gh・sleep・date で CI の待ち受け ci_wait.sh を、偽の git・gpg で GPG の確認 gpg_cache_check.sh を試す。
 # worker の手紙の待ち受け worker_wait.sh と Stop hook の worker_wait_gate.sh は、偽の herdr・claude_mail.sh で試す (#958)。
+# 終わった担当を「終わった担当」用の tab へ移す worker_shelve.sh は、pane と tab の並びをファイルに持つ偽の herdr で試す (#1010)。
 # 実物の GitHub は呼ばず、実物の鍵束と gpg-agent には触らない。偽の sleep は偽の時計を進めるだけなので、数秒で終わる。
 # 合議の審査 quorum_review.sh は、偽の copilot-quorum・gh で試す。実物の copilot-quorum は利用料がかかるので、
 # テストは偽物と決まった道具だけの PATH で走り、実物には届かない。時間切れ・排他の待ち・締切の場面が実物の時計で待つので、15 秒ほどかかる。
+# 合議の不成立に決定者の答えを足す quorum_answer.sh も、同じテスト quorum_review_test.sh で試す (#1021)。不成立を人に渡した記録は、
+# テスト用のディレクトリを指す XDG_STATE_HOME の下に書くので、実物の ~/.local/state/quorum_review/ には触らない。
 # Exercises ci_wait.sh with fake gh, sleep and date, gpg_cache_check.sh with fake git and gpg, and
 # worker_wait.sh and the Stop hook worker_wait_gate.sh with fake herdr and claude_mail.sh (#958);
+# worker_shelve.sh, which moves finished workers to a "done" tab, runs with a fake herdr that keeps the panes and tabs in files (#1010);
 # the real GitHub, keyring and gpg-agent are never touched. The fake sleep only moves a fake clock, so it ends in seconds.
 # quorum_review.sh runs with a fake copilot-quorum and gh. The real copilot-quorum costs money, so its test runs with a
 # PATH of the fakes and a fixed list of tools only and cannot reach it. Its timeout, lock and deadline cases wait on the real clock, about 15 seconds.
+# quorum_answer.sh, which adds the decision maker's answer to a review whose quorum was not met, is covered by the same
+# quorum_review_test.sh (#1021). The record of handoffs goes under an XDG_STATE_HOME made for the test, never to the real ~/.local/state/quorum_review/.
 run = [
   "bash .config/claude/skills/wt/tests/ci_wait_test.sh",
   "bash .config/claude/skills/wt/tests/gpg_cache_check_test.sh",
   "bash .config/claude/skills/wt/tests/worker_wait_test.sh",
+  "bash .config/claude/skills/wt/tests/worker_shelve_test.sh",
   "bash .config/claude/skills/wt/tests/quorum_review_test.sh",
   "bash .config/claude/scripts/tests/worker_wait_gate_test.sh",
 ]
