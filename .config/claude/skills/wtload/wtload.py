@@ -301,12 +301,16 @@ TODO_UNCHECKED = "利用者に、確かめられなかったことと、括弧�
 # rewrites nothing in a tag that holds "$" or '"'.
 # ゴールの表(#1025)。3 つとも、外から来た字を持たない。「<印>」は、この字面のまま
 # 出す。引用符は一重引用符にする。印が「$」や「"」を含んでも、シェルが書き換えない
-# ためである。
+# ためである。印が一重引用符を含むときの書き方は、止まる文が言う(#1030 のレビュー)。
+# 止まる文は、先に済ませることも言う。手順 2 は「→」の行のとおりに手を打つので、
+# 文が「ここで止まる」だけだと、呼び鈴を扱う手順 3 より先に止まる読み方になる。
 TODO_GOAL_UNKNOWN = ("利用者に、この印の行がどのゴールの行かを聞く(行は --goal 'ゴール未確認' で読む。"
                      "印は、次に締めるときに付け替える)")
 TODO_GOAL_UNTAGGED = "次に締めるときに、印を付ける(/wtclose の references/goal_tags.md の「注意が出たとき」)"
-TODO_GOAL_STOP = ("ここで止まる。利用者に表を見せ、どのゴールの、どの区切りの、どの一手を進めるかを聞く。"
-                  "選ばれるまで、次の入口の行に手を付けない。選ばれたら、--goal '<印>' を付けて流し直し、"
+TODO_GOAL_STOP = ("上の行の対処と、呼び鈴(「## 連絡」の節)を済ませてから、ここで止まる。"
+                  "利用者に表を見せ、どのゴールの、どの区切りの、どの一手を進めるかを聞く。"
+                  "選ばれるまで、次の入口の行に手を付けない。選ばれたら、--goal '<印>' を付けて流し直し"
+                  "(印の中の ' は '\\'' と書く)、"
                   "そのゴールの行を読む(ゴール無しとゴール未確認の行も、同じ形で読める)")
 # A letter bound to a unit, by its kind. Deleting the letter is not repeated here:
 # the end of the letter's own line carries the command (letter_line).
@@ -1034,7 +1038,11 @@ def goal_items(text, title):
 # is a goal handed to a worker (wtclose/references/goal_tags.md).
 # 「今やっているゴール」の節の、選ばれているゴールの行。「- 表: [<印>] …」は決定者と
 # 司令塔が対話で進めるゴール、「- 裏: …」は worker に渡して進めるゴールである。
-GOAL_LINE = re.compile(r"^- (表|裏): \[([^\[\]]+)\]")
+# The tag follows the rule of goal_tag(): it holds a character other than spaces
+# and tabs, and a space or a tab comes after "]" (review of #1030).
+# 印は goal_tag() と同じ決まりで読む。空白とタブでない字を 1 字以上持ち、「]」の
+# 直後に空白かタブが在る(#1030 のレビュー)。
+GOAL_LINE = re.compile(r"^- (表|裏): \[([^\[\]]*[^\[\] \t][^\[\]]*)\][ \t]")
 
 
 class Goals:
@@ -1244,7 +1252,7 @@ def commander_marker(words, cwd, base, main_root):
   """A simple command that names a commander of this project / この司令塔の名乗りか
 
   - "bash .../commander_rename.sh" (not --base) run at the project
-  - "python3 -I .../wtload.py" (not --no-rename) run at the project
+  - "python3 -I .../wtload.py" (neither --no-rename nor --goal) run at the project
   - "herdr agent rename <pane> <base or base-...>", or the literal
     "commander-$(...)" of the old /wt step 3 run at the project (before #842)
   """
@@ -1260,7 +1268,11 @@ def commander_marker(words, cwd, base, main_root):
   if name == RENAME_SCRIPT:
     return "--base" not in rest
   if name == LOAD_SCRIPT:
-    return "--no-rename" not in rest
+    # --goal reads the state file only and names nobody (#1025): a run of it,
+    # by the commander or by anyone who looks at the state, starts no session.
+    # --goal は状態ファイルを読むだけで、名前を付けない。司令塔が流しても、状態を
+    # 見るだけのだれかが流しても、セッションの始まりには数えない。
+    return "--no-rename" not in rest and "--goal" not in rest
   return False
 
 
@@ -2568,6 +2580,25 @@ def step_no_quorum(ctx, rep):
                "この作業単位では合議を呼ばず、関所を委ねるときは「合議は呼ばない」と渡す(/wt の W-142)")
 
 
+def copy_line(rep, line):
+  """Print one line of a copy of the state file / 状態ファイルの写しの 1 行を出す
+
+  A copy runs down to the next "## " heading (step 2 of wtload/SKILL.md), so no
+  line of a copy may be a heading. The sections are cut at the lines that start
+  with "# " or "## ", but one_line() also folds the line breaks that only
+  Unicode knows (U+2028 and the like): "##" + U+2028 + "x" is no heading in the
+  state file and becomes "## x" on its way out. Such a line gets a backslash in
+  front (review of #1030).
+  写しは、次の「## 」の見出しの前までである(wtload/SKILL.md の手順 2)。なので、写しの
+  行は、見出しになってはいけない。節は「# 」か「## 」で始まる行で切るが、one_line() は
+  Unicode だけが知る改行(U+2028 など)も畳む。「##」+ U+2028 +「x」は、状態ファイルの
+  中では見出しでなく、出すときに「## x」になる。そういう行には、頭に「\」を付ける
+  (#1030 のレビュー)。
+  """
+  text = one_line(line)
+  rep.line("\\" + text if re.match(r"^##? ", text) else text)
+
+
 def step_goals(ctx, rep):
   """7. Print the goal table / ゴールの表を出す (#1025)
 
@@ -2583,8 +2614,9 @@ def step_goals(ctx, rep):
   untagged items and the two fixed tags, and no chosen goal): a table without a
   numbered line would make the commander stop with nothing to choose. So the
   table is there exactly when there is a goal to choose. For a state file that
-  is stale or whose as_of cannot be read, one line says why there is no table:
-  its tags are not to be trusted any more than its "next entry".
+  is stale or whose as_of cannot be read, one line says why there is no table,
+  whether it has a goal to choose or not: its tags are not to be trusted any
+  more than its "next entry".
   「ユーザー待ち」と「次の入口」の行を、行の頭のゴールの印で数え、ゴール 1 本につき
   1 行で出す。司令塔には、止まって利用者にゴールを選んでもらうように言う。表の行は
   全部、このスクリプトが決めた頭(空白 2 つと、番号か「[」か「印」)で始まるので、印が
@@ -2596,19 +2628,27 @@ def step_goals(ctx, rep):
   無く、選ばれているゴールも無い物)では、何も出さない。番号の付く行が無い表を出すと、
   司令塔は、選ぶ物が無いのに止まることになる。なので、表が在ることと、選べるゴールが
   在ることは、いつも同じである。状態ファイルが古いときと、as_of が読めないときは、
-  表を出さない理由を 1 行で出す。その印は、「次の入口」と同じく信用しない。
+  選べるゴールが在っても無くても、表を出さない理由を 1 行で出す。その印は、「次の入口」と
+  同じく信用しない。
   """
   if ctx.state.text is None:
     return
-  goals = Goals(ctx.state.text)
-  if not goals.order:
-    return
+  # The freshness comes first, also without a goal to choose from: step 4 of
+  # wtload/SKILL.md tells the commander not to trust "next entry" when this line
+  # is printed, and a state file whose as_of cannot be read has no other line
+  # that says so (review of #1030).
+  # 鮮度を先に見る。選べるゴールが無くても出す。wtload/SKILL.md の手順 4 は、この行が
+  # 出たときに「次の入口」を信用しないと決めていて、as_of が読めない状態ファイルには、
+  # それを言う行がほかに無い(#1030 のレビュー)。
   if ctx.state.as_of_ns is None:
     rep.line("ゴールの表: 出さない(as_of が読めない)")
     return
   # The same test as the note of step_state / step_state の注意と同じ判定
   if days(ctx.now - ctx.state.as_of_ns) > STALE_DAYS:
     rep.line("ゴールの表: 出さない(状態ファイルが古い)")
+    return
+  goals = Goals(ctx.state.text)
+  if not goals.order:
     return
   rep.line(f"## ゴールの表(利用者の決定を待つ行: {len(goals.items[SEC_WAITING])} 行)")
   for number, tag in enumerate(goals.order, 1):
@@ -2630,7 +2670,7 @@ def step_goals(ctx, rep):
   if goals.section:
     rep.line(f"## {SEC_GOALS}(状態ファイルの写し)")
     for line in goals.section:
-      rep.line(line)
+      copy_line(rep, line)
 
 
 def step_goal_lines(ctx, rep):
@@ -2661,7 +2701,7 @@ def step_goal_lines(ctx, rep):
   if chosen:
     rep.line(f"## {SEC_GOALS}のうち [{tag}] の行(状態ファイルの写し)")
     for line in chosen:
-      rep.line(line)
+      copy_line(rep, line)
   for title in Goals.SECTIONS:
     if not found[title]:
       rep.line(f"## {title}のうち [{tag}] の行: 無い")
@@ -2669,7 +2709,7 @@ def step_goal_lines(ctx, rep):
     rep.line(f"## {title}のうち [{tag}] の行(状態ファイルの写し)")
     for lines in found[title]:
       for line in lines:
-        rep.line(line)
+        copy_line(rep, line)
 
 
 def step_next(ctx, rep):
@@ -2682,7 +2722,7 @@ def step_next(ctx, rep):
     return
   rep.line(f"## {SEC_NEXT}(状態ファイルの写し)")
   for line in body:
-    rep.line(line)
+    copy_line(rep, line)
 
 
 def parse_args(argv):
