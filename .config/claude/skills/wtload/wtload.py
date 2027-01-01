@@ -289,7 +289,15 @@ class Report:
     self.lines.append(text)
 
   def note(self, text, todo=None):
-    """A note says the fact; todo, when given, is the next line / 注意は事実を言う。todo が在れば次の行に積む"""
+    """A note says the fact; todo, when given, is the next line / 注意は事実を言う。todo が在れば次の行に積む
+
+    The text is folded into one line. A note can hold a value from outside (a key
+    of the user settings, an error message), and a line break in it would start a
+    line of its own, which step 2 of the skill could read as a "→" line.
+    文は 1 行に畳む。注意の文は外から来た値(ユーザー設定のキー、エラーの文)を含みうる。
+    値の中の改行は新しい行を作り、手順 2 がそれを「→」の行として読みうるためである。
+    """
+    text = " ".join(str(text).split())
     self.lines.append(f"注意: {text}")
     if todo:
       self.lines.append(todo_line(todo))
@@ -1631,13 +1639,20 @@ def block(unit, since, now, after):
   lines = [f"■ {unit.branch}{who} — {unit.turn}{mark}"]
   if unit.outside:
     lines.append(todo_line("利用者に知らせ、管轄の持ち主が今も居るかを確かめてもらう"))
+  # Only a unit whose turn is the waiting ask (rank 0) is told to answer. A merged
+  # or closed PR settles the ask (judge), so its lines stay without that action.
+  # 回答を送る指示は、返事待ちの【相談】の番の作業単位(rank 0)にだけ付ける。マージ済みか
+  # 閉じた PR は【相談】を決着済みにする(judge)ので、その行には回答の指示を付けない。
+  waiting = unit.rank == 0
   if unit.open_ask:
     lines.append(f"【相談】{hm(unit.open_ask[0])}  {clip(unit.open_ask[2])}")
-    lines.append(todo_line(TODO_ASK))
+    if waiting:
+      lines.append(todo_line(TODO_ASK))
   for letter in unit.letters:
     lines.append(letter_line(letter))
-    if letter.kind in LETTER_TODO:
-      lines.append(todo_line(LETTER_TODO[letter.kind]))
+    todo = LETTER_TODO.get(letter.kind)
+    if todo and (waiting or letter.kind != "【相談】"):
+      lines.append(todo_line(todo))
   for ts, _kind, text in unit.silent_asks[-2:]:
     lines.append(f"【相談】{hm(ts)} 返事が履歴に無いまま worker は先へ進んだ: {clip(text)}")
   if unit.silent_asks:
