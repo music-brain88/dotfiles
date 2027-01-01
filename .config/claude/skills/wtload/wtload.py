@@ -246,6 +246,52 @@ def iso_ns(text):
     return None
 
 
+def one_line(text):
+  """text with every line break turned into a space / 改行を全部、空白 1 つに置き換えた文
+
+  Report prints one entry per line, and step 2 of wtload/SKILL.md acts on a line
+  that starts with "→ ". A value from outside (a branch name, a destination of
+  ssh, a line of the state file) must not start a line by a line break of its
+  own, so every entry passes here on its way out. Indentation is kept.
+  Report は 1 件を 1 行で出し、wtload/SKILL.md の手順 2 は「→ 」で始まる行のとおりに
+  手を打つ。外から来た値(ブランチ名、ssh の接続先、状態ファイルの行)が、自分の改行で
+  行を作らないように、出す行は全部ここを通る。字下げは変えない。
+  """
+  return " ".join(str(text).splitlines()) if text else ""
+
+
+def todo_line(text):
+  """The line after its trigger: what the commander does next (#1025)
+  引き金の行の直後に出す、司令塔が次にすることの行
+
+  The trigger line says the fact only, and this line says the action. Step 2 of
+  wtload/SKILL.md tells the commander to act on every line that starts with
+  "→ " after its indentation, so the action is written here once and not in the
+  skill. Inside a unit block the indentation of block() is added to this one.
+  引き金の行は事実だけを言い、することはこの行が言う。wtload/SKILL.md の手順 2 は、
+  行頭の空白の後ろが「→ 」で始まる行のとおりに手を打つと決めている。することは
+  ここに 1 回だけ書き、手順書には書かない。作業単位のかたまりの中では、block() の
+  字下げがこの字下げに足される。
+  """
+  return f"  → {text}"
+
+
+# What the commander does next, where more than one trigger line says the same.
+# 2 つ以上の引き金の行が同じことを言う「司令塔が次にすること」。
+TODO_ASK = ("`herdr agent read <worker の名前> --source recent --lines 50` で全文と、"
+            "worker が今も回答を待つ状態かを確かめてから、/wt の手順 5(1) で回答を送る")
+TODO_REPORT = "詳細は、worker の pane の直近の出力で読む"
+TODO_WINDOW = ("利用者に知らせる。利用者が窓を別の手段(セッションの中の /autocompact など)で 1M にしていると"
+               "分かっていれば、そのまま続ける。分からなければ、今のセッションで続けるか、"
+               "原因を直してから状態を書き出して素の claude で起動し直すかを決めてもらう")
+TODO_UNCHECKED = "利用者に、確かめられなかったことと、括弧の中の理由を知らせる"
+# A letter bound to a unit, by its kind. Deleting the letter is not repeated here:
+# the end of the letter's own line carries the command (letter_line).
+# 作業単位に結び付いた手紙の、種類ごとの文。手紙を消すことは、ここで繰り返さない。
+# 消すコマンドは、手紙の行の末尾が持つ(letter_line)。
+LETTER_TODO = {"【相談】": TODO_ASK, "【報告】": TODO_REPORT}
+
+
 class Report:
   """The lines to print, in the order of the steps / 出す行を手順の順にためる"""
 
@@ -254,10 +300,21 @@ class Report:
     self.broken = False
 
   def line(self, text=""):
-    self.lines.append(text)
+    self.lines.append(one_line(text))
 
-  def note(self, text):
+  def note(self, text, todo=None):
+    """A note says the fact; todo, when given, is the next line / 注意は事実を言う。todo が在れば次の行に積む
+
+    The text is folded into one line. A note can hold a value from outside (a key
+    of the user settings, an error message), and a line break in it would start a
+    line of its own, which step 2 of the skill could read as a "→" line.
+    文は 1 行に畳む。注意の文は外から来た値(ユーザー設定のキー、エラーの文)を含みうる。
+    値の中の改行は新しい行を作り、手順 2 がそれを「→」の行として読みうるためである。
+    """
+    text = " ".join(str(text).split())
     self.lines.append(f"注意: {text}")
+    if todo:
+      self.lines.append(one_line(todo_line(todo)))
 
   def guard(self, label, func, *args):
     """Run one step; an unexpected failure becomes one line / 想定外の失敗は 1 行にする"""
@@ -1147,7 +1204,8 @@ def absence_start(ctx, rep):
     end, host = found
     if (host or "").split(":")[0].lower() != this_host():
       rep.note("前のセッションは別の機械で動いていた。その司令塔は、この機械の worker の push を"
-               "受け取れていない。留守のあいだは as_of から数える")
+               "受け取れていない。留守のあいだは as_of から数える",
+               "その機械で動いていた worker の作業単位は、pane でなく PR と状態ファイルで確かめる")
     elif not ctx.other_commanders:
       b = end
   if b is not None and (a is None or b >= a):
@@ -1593,21 +1651,38 @@ def block(unit, since, now, after):
     who = "(worker " + "・".join(unit.listed) + ": herdr に居ない)"
   mark = f"({OUTSIDE_TAG})" if unit.outside else ""
   lines = [f"■ {unit.branch}{who} — {unit.turn}{mark}"]
+  if unit.outside:
+    lines.append(todo_line("利用者に知らせ、管轄の持ち主が今も居るかを確かめてもらう"))
+  # Only a unit whose turn is the waiting ask (rank 0) is told to answer. A merged
+  # or closed PR settles the ask (judge), so its lines stay without that action.
+  # 回答を送る指示は、返事待ちの【相談】の番の作業単位(rank 0)にだけ付ける。マージ済みか
+  # 閉じた PR は【相談】を決着済みにする(judge)ので、その行には回答の指示を付けない。
+  waiting = unit.rank == 0
   if unit.open_ask:
     lines.append(f"【相談】{hm(unit.open_ask[0])}  {clip(unit.open_ask[2])}")
+    if waiting:
+      lines.append(todo_line(TODO_ASK))
   for letter in unit.letters:
     lines.append(letter_line(letter))
+    todo = LETTER_TODO.get(letter.kind)
+    if todo and (waiting or letter.kind != "【相談】"):
+      lines.append(todo_line(todo))
   for ts, _kind, text in unit.silent_asks[-2:]:
     lines.append(f"【相談】{hm(ts)} 返事が履歴に無いまま worker は先へ進んだ: {clip(text)}")
+  if unit.silent_asks:
+    # One line for the (up to 2) lines above / 上の行(2 つまで)に、1 回だけ出す
+    lines.append(todo_line("worker の報告(pane の直近の出力か PR の本文)で worker が採った案を確かめ、利用者に知らせる"))
   if since is not None:
     reports = [p for p in unit.pushes if p[1] == "【報告】" and p[0] > since]
     if reports:
       more = f"(ほか {len(reports) - 1} 件)" if len(reports) > 1 else ""
       lines.append(f"【報告】{after} {hm(reports[-1][0])}  {clip(reports[-1][2])}{more}")
+      lines.append(todo_line(TODO_REPORT))
     opaque = [p for p in unit.pushes if p[1] == "opaque" and p[0] > since]
     if opaque:
-      lines.append(f"push {hm(opaque[-1][0])}: 本文は変数経由で、履歴から読めない(worker の pane で読む)"
+      lines.append(f"push {hm(opaque[-1][0])}: 本文は変数経由で、履歴から読めない"
                    + (f"(ほか {len(opaque) - 1} 件)" if len(opaque) > 1 else ""))
+      lines.append(todo_line("本文は、worker の pane で読む"))
   pr = unit.pr
   if pr is GH_FAILED:
     lines.append("PR: 未確認(gh が失敗した)")
@@ -1669,6 +1744,8 @@ def render_units(units, since, now, full, after):
     lines += block(unit, since, now, after)
   for turn, group in folded.items():
     lines.append(fold_line(turn, group, now, after))
+    if turn == OUTSIDE_FOLD:
+      lines.append(todo_line("畳まれた作業単位には、手を打たない"))
   if folded:
     lines.append("  畳んだ分は --full で全部出る")
   return lines
@@ -1818,7 +1895,8 @@ def step_rename(ctx, rep):
   ctx.other_commanders = others
   if others:
     names = "・".join(f"{a.get('name')}(pane {a.get('pane_id')})" for a in others)
-    rep.note(f"別の司令塔 {names} が動いている。状態ファイルはその司令塔が上書きしうる")
+    rep.note(f"別の司令塔 {names} が動いている。状態ファイルはその司令塔が上書きしうる",
+             "利用者に知らせ、どちらの司令塔が状態ファイルを持つかを決めてもらう")
 
 
 def window_tokens(value):
@@ -1940,21 +2018,25 @@ def check_window(ctx, rep):
     if not pid:
       return  # not run by Claude Code / Claude Code の外で呼ばれた
     path = f"/proc/{pid}/cmdline"
-  fix = ("次の司令塔は、--autocompact を付けずに素の claude で起動する"
-         "(wt/SKILL.md の手順 3「司令塔の起動」)")
   env_value = os.environ.get(WINDOW_ENV)
   if env_value:
     # The variable wins over the flag and the settings / 環境変数はフラグと設定より優先される
     tokens = window_tokens(env_value)
     if tokens is None or tokens < COMMANDER_WINDOW:
-      rep.note(f"環境変数 {WINDOW_ENV}={env_value} が起動のフラグと設定より優先され、自動の要約の窓が 1M でない。"
+      # The value comes from outside: folded into one line, so that it cannot
+      # start a line of its own. The check above uses the value as it is.
+      # 値は外から来るので、1 行に畳む(値が自分の行を始められないようにする)。
+      # 上の判定は、畳む前の値を使う。
+      shown = " ".join(env_value.split())
+      rep.note(f"環境変数 {WINDOW_ENV}={shown} が起動のフラグと設定より優先され、自動の要約の窓が 1M でない",
                "利用者に、この変数をシェルから外して素の claude で起動し直してもらう")
     return
   try:
     with open(path, "rb") as f:
       argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
   except OSError as exc:
-    rep.note(f"自動の要約の窓を確かめられなかった(Claude Code の起動の引数を読めない: {type(exc).__name__})")
+    rep.note(f"自動の要約の窓を確かめられなかった(Claude Code の起動の引数を読めない: {type(exc).__name__})",
+             TODO_WINDOW)
     return
   value = launch_window(argv)
   if value:
@@ -1963,24 +2045,32 @@ def check_window(ctx, rep):
     if tokens is None:
       rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない(起動の --autocompact が {value} で、"
                "設定の autoCompactWindow より優先される。auto はアカウントの既定の窓になり、"
-               f"2.1.334 では 400k だった)。{fix}")
+               "2.1.334 では 400k だった)", TODO_WINDOW)
     elif tokens < COMMANDER_WINDOW:
-      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)。{fix}")
+      rep.note(f"司令塔の自動の要約の窓が 1M でない(起動の --autocompact {value} が 1M より小さい)",
+               "利用者に知らせ、今のセッションで続けるか、状態を書き出して --autocompact を付けない"
+               "素の claude で起動し直すかを決めてもらう(wt/SKILL.md の手順 3「司令塔の起動」)")
     return
   if any(a == "--settings" or a.startswith("--settings=") for a in argv):
     rep.note("司令塔の自動の要約の窓が 1M かを確かめられない(起動に --settings が在り、"
-             f"スクリプトはその値を読まない。--settings の値はユーザー設定より優先される)。{fix}")
+             "スクリプトはその値を読まない。--settings の値はユーザー設定より優先される)", TODO_WINDOW)
     return
   why, smaller = settings_window(user_settings_path())
   if why is None:
     return
   if smaller:
-    rep.note(f"司令塔の自動の要約の窓が 1M でない({why})。"
-             "ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を 1000000 に戻して配備する")
+    rep.note(f"司令塔の自動の要約の窓が 1M でない({why})",
+             "利用者に知らせ、今のセッションで続けるか、状態を書き出して素の claude で起動し直すかを決めてもらう。"
+             "起動し直す前に、ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を"
+             " 1000000 に戻して配備してもらう。戻して配備するまで、起動し直しても窓は戻らない")
     return
   rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。何も指定が無ければ、2.1.334 の既定の auto は"
-           " 400k になる)。.config/claude/settings.json の最上位に autoCompactWindow 1000000 が在り、"
-           "配備(mise run nix:switch)が済んでいるかを確かめる")
+           " 400k になる)",
+           ".config/claude/settings.json の最上位に autoCompactWindow 1000000 が在り、"
+           "配備(mise run nix:switch)が済んでいるかを確かめ、利用者に知らせる。"
+           "利用者が窓を別の手段で 1M にしていると分かっていれば、そのまま続ける。"
+           "分からなければ、今のセッションで続けるか、原因を直してから状態を書き出して"
+           "素の claude で起動し直すかを決めてもらう")
 
 
 def step_sync(ctx, rep):
@@ -2014,7 +2104,7 @@ def step_state(ctx, rep):
     return
   ctx.state.name, ctx.state.text = name, text
   if suffixed:
-    rep.note(f"サフィックス付きの状態ファイル {name} を読んだ({plain} より as_of が新しいか、{plain} が無い)。"
+    rep.note(f"サフィックス付きの状態ファイル {name} を読んだ({plain} より as_of が新しいか、{plain} が無い)",
              f"次に締めるときは {plain} に書く")
   ctx.state.workers = state_workers(ctx.state.text)
   as_of = frontmatter_get(ctx.state.text, "as_of") or ""
@@ -2105,6 +2195,8 @@ def step_units(ctx, rep):
     rep.line(f"## 作業単位(司令塔が手を打つ順。留守のあいだ = {anchor} より後)")
   for letter in stray:
     rep.line(letter_line(letter, stray=True))
+    rep.line(todo_line("`herdr agent list` で差出人の worker を探す。自分が起こした worker の手紙だと"
+                       "確かめられるまで、手紙を消さない(/wt の W-129)"))
   if not units:
     rep.line("作業単位なし")
     return
@@ -2133,10 +2225,10 @@ def step_keys(ctx, rep):
   gpg = script("WTLOAD_GPG", os.pardir, "wt", "gpg_cache_check.sh")
   code, out, err = run(["bash", gpg], cwd=ctx.top or ctx.cwd, timeout=GPG_TIMEOUT)
   if code == 1:
-    rep.note("GPG の署名鍵が冷えている。利用者に端末で `echo test | gpg --clearsign -o /dev/null` を"
-             "1 回打ってもらう")
+    rep.note("GPG の署名鍵が冷えている",
+             "利用者に、端末で `echo test | gpg --clearsign -o /dev/null` を 1 回打ってもらう")
   elif code != 0:
-    rep.note(f"GPG の署名を確かめられなかった({first_line(err) or f'exit {code}'})")
+    rep.note(f"GPG の署名を確かめられなかった({first_line(err) or f'exit {code}'})", TODO_UNCHECKED)
   if not ctx.top:
     return
   code, out, _ = run(["git", "-C", ctx.top, "remote", "get-url", "origin"], timeout=15)
@@ -2156,14 +2248,15 @@ def step_keys(ctx, rep):
     # 「鍵が使えない」とは言い切らない。時間切れは確かめられなかったことである。
     # パスフレーズを待っている鍵は、拒否ではなく時間切れになることがある。
     rep.note(f"ssh の鍵を確かめられなかった({SSH_TIMEOUT:g} 秒で {dest} に届かなかった。"
-             f"鍵のパスフレーズを待っているのかもしれない)。利用者に端末で `ssh -T {dest}` を 1 回打ってもらう")
+             "鍵のパスフレーズを待っているのかもしれない)",
+             f"利用者に、端末で `ssh -T {dest}` を 1 回打ってもらう")
   elif re.search(r"Permission denied|agent refused operation|sign_and_send_pubkey", text):
     reason = first_line("\n".join(x for x in text.splitlines()
                                   if re.search(r"Permission denied|refused|sign_and_send", x)))
-    rep.note(f"ssh の鍵が使えない({reason})。利用者に端末で `ssh -T {dest}` を 1 回打ってもらう"
-             "(パスフレーズを入れる)")
+    rep.note(f"ssh の鍵が使えない({reason})",
+             f"利用者に、端末で `ssh -T {dest}` を 1 回打ってもらう(パスフレーズを入れる)")
   else:
-    rep.note(f"ssh の鍵を確かめられなかった({first_line(err or out) or f'exit {code}'})")
+    rep.note(f"ssh の鍵を確かめられなかった({first_line(err or out) or f'exit {code}'})", TODO_UNCHECKED)
 
 
 def step_mail(ctx, rep):
@@ -2222,8 +2315,8 @@ def step_no_quorum(ctx, rep):
   """
   for line in next_entry(ctx):
     if NO_QUORUM_MARK in line:
-      rep.note(f"「{SEC_NEXT}」に {NO_QUORUM_MARK} の行が在る。この作業単位では合議を呼ばず、"
-               f"関所を委ねるときは「合議は呼ばない」と渡す: {line.strip().removeprefix('- ')}")
+      rep.note(f"「{SEC_NEXT}」に {NO_QUORUM_MARK} の行が在る: {line.strip().removeprefix('- ')}",
+               "この作業単位では合議を呼ばず、関所を委ねるときは「合議は呼ばない」と渡す(/wt の W-142)")
 
 
 def step_next(ctx, rep):
