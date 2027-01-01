@@ -246,6 +246,20 @@ def iso_ns(text):
     return None
 
 
+def one_line(text):
+  """text with every line break turned into a space / 改行を全部、空白 1 つに置き換えた文
+
+  Report prints one entry per line, and step 2 of wtload/SKILL.md acts on a line
+  that starts with "→ ". A value from outside (a branch name, a destination of
+  ssh, a line of the state file) must not start a line by a line break of its
+  own, so every entry passes here on its way out. Indentation is kept.
+  Report は 1 件を 1 行で出し、wtload/SKILL.md の手順 2 は「→ 」で始まる行のとおりに
+  手を打つ。外から来た値(ブランチ名、ssh の接続先、状態ファイルの行)が、自分の改行で
+  行を作らないように、出す行は全部ここを通る。字下げは変えない。
+  """
+  return " ".join(str(text).splitlines()) if text else ""
+
+
 def todo_line(text):
   """The line after its trigger: what the commander does next (#1025)
   引き金の行の直後に出す、司令塔が次にすることの行
@@ -286,7 +300,7 @@ class Report:
     self.broken = False
 
   def line(self, text=""):
-    self.lines.append(text)
+    self.lines.append(one_line(text))
 
   def note(self, text, todo=None):
     """A note says the fact; todo, when given, is the next line / 注意は事実を言う。todo が在れば次の行に積む
@@ -300,7 +314,7 @@ class Report:
     text = " ".join(str(text).split())
     self.lines.append(f"注意: {text}")
     if todo:
-      self.lines.append(todo_line(todo))
+      self.lines.append(one_line(todo_line(todo)))
 
   def guard(self, label, func, *args):
     """Run one step; an unexpected failure becomes one line / 想定外の失敗は 1 行にする"""
