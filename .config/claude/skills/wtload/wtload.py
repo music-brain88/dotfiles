@@ -940,32 +940,28 @@ def goal_tag(item):
   return tag if rest[close + 1:close + 2] in (" ", "\t") else None
 
 
-def goal_items(text, title):
-  """[(tag or None, lines)] of the first-level items under "## <title>"
-  「## <title>」の節の、箇条書きの 1 段目の行ごとの (印か None, 行の list)
+def lines_outside_block_comments(text):
+  """The lines of the file that are not in a block comment, from the top
+  ファイルの行のうち、ブロックのコメントの外に在る行を、先頭から順に返す
 
-  lines is the item and the lines that follow it, as they were written, down to
-  the next item or the end of the section; empty lines and the lines of a block
-  comment are left out. The items "- 無し" / "- なし" are not returned.
-  The file is walked from the top and the HTML comments are tracked, as
-  count_untagged_items does: a block comment starts on a line that begins with
-  "<!--" (after spaces or tabs) and runs to the first line that holds "-->";
-  none of its lines is a heading or an item. "<!--" without a later "-->" is
-  plain text. A comment that closes on the line of an item is dropped before
-  the tag is read. The lines are split at "\\n" only, as awk splits them.
-  lines は、1 段目の行と、その行に続く行(次の 1 段目の行か、節の終わりの前まで)を
-  字面のまま持つ。空の行と、ブロックのコメントの行は入れない。「- 無し」「- なし」の
-  行は返さない。count_untagged_items と同じく、ファイルの先頭から読み、HTML の
-  コメントを追う。ブロックのコメントは、(空白かタブの後ろの)「<!--」で始まる行から、
-  「-->」を含む最初の行までで、その全部の行は見出しにも行にもならない。後ろに
-  「-->」が無い「<!--」は、ただの字として読む。1 段目の行の中で閉じるコメントは、
-  印を読む前に落とす。行は、awk と同じく「\\n」だけで切る。
+  The one place that tracks the HTML comments, as count_untagged_items does: a
+  block comment starts on a line that begins with "<!--" (after spaces or tabs)
+  and runs to the first line that holds "-->"; every line of it, the last one
+  included, is left out. A line that begins with "<!--" and closes on itself is
+  left out too. "<!--" without a later "-->" is plain text, so a forgotten "-->"
+  never hides the lines after it. The lines are split at "\\n" only, as awk
+  splits them.
+  HTML のコメントを追う、ただ 1 つの場所。count_untagged_items と同じ決まりである。
+  ブロックのコメントは、(空白かタブの後ろの)「<!--」で始まる行から、「-->」を含む
+  最初の行までで、閉じる行を含めて、その全部の行を落とす。「<!--」で始まって同じ行の
+  中で閉じる行も落とす。後ろに「-->」が無い「<!--」は、ただの字として読むので、
+  「-->」の書き忘れが後ろの行を隠すことは無い。行は、awk と同じく「\\n」だけで切る。
   """
   lines = text.split("\n")
   # Whether a block comment closes is known only from the lines after it.
   # ブロックのコメントが閉じるかどうかは、後ろの行で決まる。
   last_close = max((k for k, line in enumerate(lines) if "-->" in line), default=-1)
-  items, current, in_block, inside = [], None, False, False
+  in_block = False
   for k, line in enumerate(lines):
     if in_block:
       in_block = "-->" not in line
@@ -976,13 +972,50 @@ def goal_items(text, title):
       if last_close > k:
         in_block = True
         continue
+    yield line
+
+
+def section_outside_block_comments(text, title):
+  """The lines under "## <title>" that are not in a block comment
+  「## <title>」の節の行のうち、ブロックのコメントの外に在る行
+
+  A heading inside a block comment is neither the section nor its end. Whatever
+  decides a line, a number or an order of the goal table reads a section here
+  (goal_items, Goals); only the copies read it with section_lines.
+  ブロックのコメントの中の見出しは、節の始まりにも終わりにもならない。ゴールの表の
+  行・数・並び順を決める所は、全部ここから節を読む(goal_items と Goals)。
+  section_lines で節を読むのは、写しだけである。
+  """
+  out, inside = [], False
+  for line in lines_outside_block_comments(text):
     if re.match(r"^##? ", line):
       if inside:
         break
       inside = line.startswith("## ") and line[3:].rstrip(" \t") == title
       continue
-    if not inside:
-      continue
+    if inside:
+      out.append(line)
+  return out
+
+
+def goal_items(text, title):
+  """[(tag or None, lines)] of the first-level items under "## <title>"
+  「## <title>」の節の、箇条書きの 1 段目の行ごとの (印か None, 行の list)
+
+  lines is the item and the lines that follow it, as they were written, down to
+  the next item or the end of the section; empty lines and the lines of a block
+  comment are left out. The items "- 無し" / "- なし" are not returned. The
+  section is read outside the block comments (section_outside_block_comments),
+  and a comment that closes on the line of an item is dropped before the tag is
+  read.
+  lines は、1 段目の行と、その行に続く行(次の 1 段目の行か、節の終わりの前まで)を
+  字面のまま持つ。空の行と、ブロックのコメントの行は入れない。「- 無し」「- なし」の
+  行は返さない。節は、ブロックのコメントの外から読む
+  (section_outside_block_comments)。1 段目の行の中で閉じるコメントは、印を読む前に
+  落とす。
+  """
+  items, current = [], None
+  for line in section_outside_block_comments(text, title):
     if not line.startswith("- "):
       if current is not None and line.strip():
         current.append(line)
@@ -1007,8 +1040,22 @@ GOAL_LINE = re.compile(r"^- (表|裏): \[([^\[\]]+)\]")
 class Goals:
   """What the goal table and --goal read from the state file / ゴールの表と --goal が状態ファイルから読む物
 
-  section  the lines of "今やっているゴール" to copy / 「今やっているゴール」の節の、写す行
+  section  the lines of "今やっているゴール" to copy, as step_next copies "次の入口":
+           a copy does not track the comments, since no line of a copy is read
+           as a word of this script
+           「今やっているゴール」の節の、写す行。step_next の「次の入口」の写しと同じ
+           読み方である。写しは、コメントを追わない。写しの行は、このスクリプトの
+           言葉として読まれないためである
   items    {section title: goal_items()} of "ユーザー待ち" and "次の入口"
+  chosen   [(tag, "表" or "裏", line)] of the lines of "今やっているゴール" that
+           start with "- 表: [tag]" or "- 裏: [tag]", read outside the block
+           comments as the items are (review of #1030): a line kept in a comment
+           chooses no goal. A comment that closes on the line is dropped before
+           the tag is read; line is the line as it was written
+           「今やっているゴール」の節の、「- 表: [印]」か「- 裏: [印]」で始まる行。
+           行と同じく、ブロックのコメントの外から読む(#1030 のレビュー)。コメントに
+           残した行は、ゴールを選ばない。行の中で閉じるコメントは、印を読む前に
+           落とす。line は、字面のままの行である
   side     {chosen goal: "表" or "裏"}, in the order of the section; the first
            line of a tag wins, and the two fixed tags are not goals
            選ばれているゴールと、表か裏か。節に出た順。同じ印は先の行を採り、決まった
@@ -1024,11 +1071,15 @@ class Goals:
   def __init__(self, text):
     self.section = copied_lines(text, SEC_GOALS)
     self.items = {title: goal_items(text, title) for title in self.SECTIONS}
+    self.chosen = []
+    for line in section_outside_block_comments(text, SEC_GOALS):
+      found = GOAL_LINE.match(strip_inline_comments(line))
+      if found:
+        self.chosen.append((found.group(2), found.group(1), line))
     self.side = {}
-    for line in self.section:
-      found = GOAL_LINE.match(line)
-      if found and found.group(2) not in self.FIXED:
-        self.side.setdefault(found.group(2), found.group(1))
+    for tag, side, _line in self.chosen:
+      if tag not in self.FIXED:
+        self.side.setdefault(tag, side)
     self.order = list(self.side)
     for title in self.SECTIONS:
       for tag, _lines in self.items[title]:
@@ -1045,12 +1096,7 @@ class Goals:
 
   def chosen_lines(self, tag):
     """The lines of "今やっているゴール" that start with "- 表: [tag]" or "- 裏: [tag]" / その印の、表か裏の行"""
-    out = []
-    for line in self.section:
-      found = GOAL_LINE.match(line)
-      if found and found.group(2) == tag:
-        out.append(line)
-    return out
+    return [line for found, _side, line in self.chosen if found == tag]
 
   def known(self):
     """The tags --goal can read: order, then each fixed tag that has a line / --goal で読める印"""

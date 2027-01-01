@@ -1443,6 +1443,78 @@ class GoalTableTest(GoalBase):
     self._rewrite(f"as_of: {stamp(AS_OF)}", "as_of: いつか")
     self.assertNotIn("ゴールの表", self.run_ok())
 
+  def test_a_goal_line_inside_a_block_comment_chooses_no_goal(self):
+    # The chosen goals are read outside the block comments, as the items are
+    # (review of #1030): a line kept in a comment from an earlier session is not
+    # a goal to choose, so this state file has no table.
+    # 選ばれているゴールは、行と同じく、ブロックのコメントの外から読む(#1030 の
+    # レビュー)。前のセッションの写しとしてコメントに残した行は、選べるゴールに
+    # ならないので、この状態ファイルでは表が出ない。
+    self._state(goals=["<!-- 前のセッションの写し", "- 表: [古いゴール] 前に選ばれていた", "-->"],
+                waiting=["- [ゴール無し] 忘れる候補を消してよいか"],
+                nxt=["- [ゴール無し] lint の警告を直す"])
+    out = self.run_ok()
+    self.assertNotIn("ゴールの表", out)
+    self.assertNotIn("選べるゴール", out)
+    self.assertEqual(self.run_ok("--goal", "古いゴール").splitlines()[1:], [
+      "印 [古いゴール] の行は、状態ファイルに無い。在る印は、次のとおりである",
+      "  [ゴール無し]"])
+
+  def test_the_lines_of_a_block_comment_decide_nothing_but_stay_in_the_copy(self):
+    # Inside the comment: a goal that is no longer chosen, the older side of a
+    # goal that is still chosen, and a fixed tag. None of them decides a line,
+    # a number or the order of the table; the copy (G10) still shows the section
+    # as it was written, since a copy does not track the comments.
+    # コメントの中に、もう選ばれていないゴールと、今も選ばれているゴールの古い
+    # 表裏と、決まった印を置く。どれも、表の行・数・並び順を決めない。写し(G10)は、
+    # コメントを追わないので、節を字面のまま出す。
+    goals = ["<!-- 前のセッションの写し",
+             "- 裏: [古いゴール] 前に選ばれていた",
+             "- 表: [ゴール A] 前は表だった",
+             "- 裏: [ゴール未確認] 前に聞けなかった",
+             "-->",
+             "- 裏: [ゴール A] 今は裏である",
+             "- 表: [ゴール B] 今の表である"]
+    nxt = ["- [ゴール B] 一手", "- [ゴール無し] lint の警告を直す"]
+    self._state(goals=goals, nxt=nxt)
+    self.assertEqual(self.table(self.run_ok()), [
+      "## ゴールの表(利用者の決定を待つ行: 0 行)",
+      "  1. [ゴール A] ユーザー待ち 0・次の入口 0(裏)",
+      "  2. [ゴール B] ユーザー待ち 0・次の入口 1(表)",
+      "  [ゴール無し] ユーザー待ち 0・次の入口 1",
+      "選べるゴール: 2 本(選ばれているゴール: 2 本)",
+      TODO + TODO_GOAL_STOP,
+      "## 今やっているゴール(状態ファイルの写し)",
+      *goals,
+      "## 次の入口(状態ファイルの写し)",
+      *nxt])
+    # L0 copies the line outside the comment only, and L4 lists no tag of the comment
+    # L0 は、コメントの外の行だけを写し、L4 の一覧は、コメントの中の印を出さない
+    as_of = f"状態ファイル: as_of {stamp(AS_OF)}"
+    self.assertEqual(self.run_ok("--goal", "ゴール A").splitlines(), [
+      as_of,
+      "## 今やっているゴールのうち [ゴール A] の行(状態ファイルの写し)",
+      "- 裏: [ゴール A] 今は裏である",
+      "## ユーザー待ちのうち [ゴール A] の行: 無い",
+      "## 次の入口のうち [ゴール A] の行: 無い"])
+    for tag in ("古いゴール", "ゴール未確認"):
+      with self.subTest(tag=tag):
+        self.assertEqual(self.run_ok("--goal", tag).splitlines(), [
+          as_of,
+          f"印 [{tag}] の行は、状態ファイルに無い。在る印は、次のとおりである",
+          "  [ゴール A]",
+          "  [ゴール B]",
+          "  [ゴール無し]"])
+
+  def test_a_comment_that_never_closes_hides_no_goal_line(self):
+    # "<!--" without a later "-->" is plain text, as for the items
+    # 後ろに「-->」が無い「<!--」は、行のときと同じく、ただの字として読む
+    self._state(goals=["<!-- 閉じる記号を書き忘れたコメント", "- 表: [ゴール A] 対話で進める"],
+                nxt=["- [ゴール無し] lint の警告を直す"])
+    self.assertEqual(self.table(self.run_ok())[:2], [
+      "## ゴールの表(利用者の決定を待つ行: 0 行)",
+      "  1. [ゴール A] ユーザー待ち 0・次の入口 0(表)"])
+
   def test_a_tag_or_a_line_that_looks_like_an_instruction_makes_no_such_line_outside_the_copies(self):
     # A tag is printed after a head the script decides, and the lines of the
     # state file only in a copy (design 9).
@@ -1741,6 +1813,42 @@ class GoalItemsTest(unittest.TestCase):
                      [(0, 0), (1, 1), (0, 1), (1, 0), (0, 0), (0, 1)])
     self.assertEqual(goals.chosen_lines("A"), ["- 表: [A] 対話で進める", "- 裏: [A] 同じ印の 2 行目"])
     self.assertEqual(goals.known(), ["B", "A", "C", "D", "ゴール無し", "ゴール未確認"])
+
+  def test_goals_reads_the_chosen_goals_outside_the_block_comments(self):
+    # The chosen goals are read with the same part as the items (review of #1030)
+    # 選ばれているゴールは、行と同じ部品で読む(#1030 のレビュー)
+    text = "\n".join([
+      "<!--",
+      "## 今やっているゴール",
+      "- 表: [コメントの中の節] 節の始まりにならない",
+      "-->",
+      "## 今やっているゴール",
+      "<!-- 1 行のコメント --> - 表: [コメントで始まる行] 丸ごと飛ばす",
+      "- 裏: [A] 今の行 <!-- 補足 -->",
+      "<!-- 古い行",
+      "## 次の入口",
+      "- 表: [B] コメントの中の見出しは、節を終わらせない",
+      "--> - 表: [C] 閉じる行の後ろの字は、読まない",
+      "- 表: [D<!-- 前の名前 -->] 行の中で閉じるコメントは、印を読む前に落とす",
+      "- 裏: [ゴール無し] 決まった印",
+      "## 次の入口",
+      "- [E] 一手",
+    ])
+    goals = wtload.Goals(text)
+    self.assertEqual(goals.chosen, [
+      ("A", "裏", "- 裏: [A] 今の行 <!-- 補足 -->"),
+      ("D", "表", "- 表: [D<!-- 前の名前 -->] 行の中で閉じるコメントは、印を読む前に落とす"),
+      ("ゴール無し", "裏", "- 裏: [ゴール無し] 決まった印"),
+    ])
+    self.assertEqual(goals.order, ["A", "D", "E"])
+    self.assertEqual(goals.side, {"A": "裏", "D": "表"})
+    self.assertEqual(goals.known(), ["A", "D", "E", "ゴール無し"])
+    for tag in ("B", "C", "コメントの中の節", "コメントで始まる行"):
+      self.assertEqual(goals.chosen_lines(tag), [], tag)
+    self.assertEqual(wtload.section_outside_block_comments(text, "今やっているゴール"), [
+      "- 裏: [A] 今の行 <!-- 補足 -->",
+      "- 表: [D<!-- 前の名前 -->] 行の中で閉じるコメントは、印を読む前に落とす",
+      "- 裏: [ゴール無し] 決まった印"])
 
 
 # The gate's own reading of the goal tags, taken out of close_gate.sh as it is:
