@@ -28,7 +28,11 @@ Steps / 手順 (#842, the second comment, "5"):
   4. build the state of each unit                        / 作業単位ごとの現況を作る
   5. check GPG and ssh                                   / GPG と ssh を確かめる
   6. take the unread bells (claude_mail.sh list)         / 未読の呼び鈴を取る
-  7. copy "next entry" of the state file                 / 状態ファイルの「次の入口」を写す
+  7. count the items of "ユーザー待ち" and "next entry"   / 「ユーザー待ち」と「次の入口」の行を
+     by goal tag and print the goal table (#1025)        ゴールの印で数え、ゴールの表を出す
+  8. copy "next entry" of the state file                 / 状態ファイルの「次の入口」を写す
+With --goal, only step 3 runs, and the lines of that tag are copied.
+--goal を付けたときは、手順 3 だけを実行し、その印の行を写す。
 
 The script changes nothing but the commander's herdr name (step 1) and the atuin
 sync (step 2, and the sync inside claude_mail.sh list). It never writes the state
@@ -40,10 +44,17 @@ atuin history database is opened read-only (mode=ro).
 (mode=ro)。
 
 Usage / 使い方:
-  python3 -I ~/.claude/skills/wtload/wtload.py [--full] [--no-rename] [--cwd <dir>]
+  python3 -I ~/.claude/skills/wtload/wtload.py [--full] [--no-rename] [--cwd <dir>] [--goal <印>]
     --full       name every unit instead of folding them / 畳まずに全部の作業単位を出す
     --no-rename  skip step 1 (for a check by a worker) / 手順 1 を飛ばす(worker の確認用)
     --cwd <dir>  run as if called in <dir> / <dir> で呼ばれたものとして動く
+    --goal <印>  read the state file only and copy the lines of the goal tag <印>
+                 of "今やっているゴール", "ユーザー待ち" and "next entry"; <印> may
+                 be written with its "[" and "]", and a tag without a line prints
+                 the tags that have one
+                 状態ファイルだけを読み、「今やっているゴール」「ユーザー待ち」
+                 「次の入口」の、印 <印> の行を写す。<印> は「[」と「]」で囲んで
+                 書いてもよい。行の無い印では、行の在る印の一覧を出す
 
 Exit codes / 終了コード:
   0  printed the report, also when a source was missing (each gap is one line)
@@ -285,6 +296,22 @@ TODO_WINDOW = ("利用者に知らせる。利用者が窓を別の手段(セッ
                "分かっていれば、そのまま続ける。分からなければ、今のセッションで続けるか、"
                "原因を直してから状態を書き出して素の claude で起動し直すかを決めてもらう")
 TODO_UNCHECKED = "利用者に、確かめられなかったことと、括弧の中の理由を知らせる"
+# The goal table (#1025). None of the three holds a value from outside: "<印>" is
+# printed as it is written here. The quotes are single quotes, so that the shell
+# rewrites nothing in a tag that holds "$" or '"'.
+# ゴールの表(#1025)。3 つとも、外から来た字を持たない。「<印>」は、この字面のまま
+# 出す。引用符は一重引用符にする。印が「$」や「"」を含んでも、シェルが書き換えない
+# ためである。印が一重引用符を含むときの書き方は、止まる文が言う(#1030 のレビュー)。
+# 止まる文は、先に済ませることも言う。手順 2 は「→」の行のとおりに手を打つので、
+# 文が「ここで止まる」だけだと、呼び鈴を扱う手順 3 より先に止まる読み方になる。
+TODO_GOAL_UNKNOWN = ("利用者に、この印の行がどのゴールの行かを聞く(行は --goal 'ゴール未確認' で読む。"
+                     "印は、次に締めるときに付け替える)")
+TODO_GOAL_UNTAGGED = "次に締めるときに、印を付ける(/wtclose の references/goal_tags.md の「注意が出たとき」)"
+TODO_GOAL_STOP = ("上の行の対処と、呼び鈴(「## 連絡」の節)を済ませてから、ここで止まる。"
+                  "利用者に表を見せ、どのゴールの、どの区切りの、どの一手を進めるかを聞く。"
+                  "選ばれるまで、次の入口の行に手を付けない。選ばれたら、--goal '<印>' を付けて流し直し"
+                  "(印の中の ' は '\\'' と書く)、"
+                  "そのゴールの行を読む(ゴール無しとゴール未確認の行も、同じ形で読める)")
 # A letter bound to a unit, by its kind. Deleting the letter is not repeated here:
 # the end of the letter's own line carries the command (letter_line).
 # 作業単位に結び付いた手紙の、種類ごとの文。手紙を消すことは、ここで繰り返さない。
@@ -792,6 +819,16 @@ class History:
 # ---------------------------------------------------------------------------
 SEC_WORKERS = "稼働中の worker"
 SEC_NEXT = "次の入口"
+SEC_WAITING = "ユーザー待ち"
+SEC_GOALS = "今やっているゴール"
+# The two fixed goal tags of wtclose/references/goal_tags.md: an item that belongs
+# to no goal, and an item whose goal the decision maker was not asked about (#1025).
+# Neither is a goal to choose, so neither gets a numbered line of the goal table.
+# wtclose/references/goal_tags.md の、決まった 2 つの印。どのゴールにも入らない行と、
+# どのゴールの行かを決定者に確かめられなかった行である(#1025)。どちらも選べるゴール
+# ではないので、ゴールの表の番号の付く行にはならない。
+TAG_NONE = "ゴール無し"
+TAG_UNKNOWN = "ゴール未確認"
 # The word that marks a unit whose quorum review is off, in a line of "next
 # entry" (W-142). / 「次の入口」の行で、合議を外した作業単位を表す語(W-142)。
 NO_QUORUM_MARK = "--no-quorum"
@@ -851,6 +888,227 @@ def section_lines(text, title):
   while out and not out[0].strip():
     out.pop(0)
   return out
+
+
+def copied_lines(text, title):
+  """The lines of a section to copy: without empty and comment-only ones / 写す節の行(空の行とコメントだけの行を除く)"""
+  return [line for line in section_lines(text, title)
+          if not re.match(r"^\s*(<!--.*-->)?\s*$", line)]
+
+
+# ---------------------------------------------------------------------------
+# Goal tags / ゴールの印 (#1025)
+# The rule of the tag is wtclose/references/goal_tags.md, and the reading is the
+# one of count_untagged_items in close_gate.sh, written again here. The two are
+# kept equal by a test that sends the same samples through both
+# (GoalItemsParityTest in tests/wtload_test.py): when one changes, change the other.
+# 印の決まりの正は wtclose/references/goal_tags.md。読み方は close_gate.sh の
+# count_untagged_items と同じ決まりを、ここにもう 1 度書いた物である。2 つが同じで
+# あることは、同じ標本を両方に通すテスト(tests/wtload_test.py の
+# GoalItemsParityTest)が確かめる。片方を変えるときは、もう片方も変える。
+# ---------------------------------------------------------------------------
+def strip_inline_comments(line):
+  """line without every "<!-- ... -->" that closes on it / その行の中で閉じる「<!-- … -->」を全部落とした行"""
+  out = ""
+  while True:
+    start = line.find("<!--")
+    if start < 0:
+      break
+    rest = line[start + 4:]
+    end = rest.find("-->")
+    if end < 0:
+      break
+    out += line[:start]
+    line = rest[end + 3:]
+  return out + line
+
+
+def goal_tag(item):
+  """The goal tag at the head of a first-level item, or None / 1 段目の行の頭のゴールの印。無ければ None
+
+  A tagged item is "- [" + a tag + "]" + a space or a tab. The tag holds neither
+  "[" nor "]" and has a character other than spaces and tabs. Only the first "]"
+  is looked at.
+  印が在る行は「- [」+ 印 +「]」+ 空白かタブ。印は「[」と「]」を含まず、空白とタブで
+  ない字を 1 字以上持つ。見るのは最初の「]」だけである。
+  """
+  if item[2:3] != "[":
+    return None
+  rest = item[3:]
+  close = rest.find("]")
+  if close < 0:
+    return None
+  tag = rest[:close]
+  if "[" in tag or not tag.strip(" \t"):
+    return None
+  return tag if rest[close + 1:close + 2] in (" ", "\t") else None
+
+
+def lines_outside_block_comments(text):
+  """The lines of the file that are not in a block comment, from the top
+  ファイルの行のうち、ブロックのコメントの外に在る行を、先頭から順に返す
+
+  The one place that tracks the HTML comments, as count_untagged_items does: a
+  block comment starts on a line that begins with "<!--" (after spaces or tabs)
+  and runs to the first line that holds "-->"; every line of it, the last one
+  included, is left out. A line that begins with "<!--" and closes on itself is
+  left out too. "<!--" without a later "-->" is plain text, so a forgotten "-->"
+  never hides the lines after it. The lines are split at "\\n" only, as awk
+  splits them.
+  HTML のコメントを追う、ただ 1 つの場所。count_untagged_items と同じ決まりである。
+  ブロックのコメントは、(空白かタブの後ろの)「<!--」で始まる行から、「-->」を含む
+  最初の行までで、閉じる行を含めて、その全部の行を落とす。「<!--」で始まって同じ行の
+  中で閉じる行も落とす。後ろに「-->」が無い「<!--」は、ただの字として読むので、
+  「-->」の書き忘れが後ろの行を隠すことは無い。行は、awk と同じく「\\n」だけで切る。
+  """
+  lines = text.split("\n")
+  # Whether a block comment closes is known only from the lines after it.
+  # ブロックのコメントが閉じるかどうかは、後ろの行で決まる。
+  last_close = max((k for k, line in enumerate(lines) if "-->" in line), default=-1)
+  in_block = False
+  for k, line in enumerate(lines):
+    if in_block:
+      in_block = "-->" not in line
+      continue
+    if re.match(r"^[ \t]*<!--", line):
+      if "-->" in line[line.index("<!--") + 4:]:
+        continue
+      if last_close > k:
+        in_block = True
+        continue
+    yield line
+
+
+def section_outside_block_comments(text, title):
+  """The lines under "## <title>" that are not in a block comment
+  「## <title>」の節の行のうち、ブロックのコメントの外に在る行
+
+  A heading inside a block comment is neither the section nor its end. Whatever
+  decides a line, a number or an order of the goal table reads a section here
+  (goal_items, Goals); only the copies read it with section_lines.
+  ブロックのコメントの中の見出しは、節の始まりにも終わりにもならない。ゴールの表の
+  行・数・並び順を決める所は、全部ここから節を読む(goal_items と Goals)。
+  section_lines で節を読むのは、写しだけである。
+  """
+  out, inside = [], False
+  for line in lines_outside_block_comments(text):
+    if re.match(r"^##? ", line):
+      if inside:
+        break
+      inside = line.startswith("## ") and line[3:].rstrip(" \t") == title
+      continue
+    if inside:
+      out.append(line)
+  return out
+
+
+def goal_items(text, title):
+  """[(tag or None, lines)] of the first-level items under "## <title>"
+  「## <title>」の節の、箇条書きの 1 段目の行ごとの (印か None, 行の list)
+
+  lines is the item and the lines that follow it, as they were written, down to
+  the next item or the end of the section; empty lines and the lines of a block
+  comment are left out. The items "- 無し" / "- なし" are not returned. The
+  section is read outside the block comments (section_outside_block_comments),
+  and a comment that closes on the line of an item is dropped before the tag is
+  read.
+  lines は、1 段目の行と、その行に続く行(次の 1 段目の行か、節の終わりの前まで)を
+  字面のまま持つ。空の行と、ブロックのコメントの行は入れない。「- 無し」「- なし」の
+  行は返さない。節は、ブロックのコメントの外から読む
+  (section_outside_block_comments)。1 段目の行の中で閉じるコメントは、印を読む前に
+  落とす。
+  """
+  items, current = [], None
+  for line in section_outside_block_comments(text, title):
+    if not line.startswith("- "):
+      if current is not None and line.strip():
+        current.append(line)
+      continue
+    plain = strip_inline_comments(line)
+    if plain[2:].strip(" \t") in ("無し", "なし"):
+      current = None
+      continue
+    current = [line]
+    items.append((goal_tag(plain), current))
+  return items
+
+
+# A line of "今やっているゴール" that names a chosen goal: "- 表: [<tag>] ..." is
+# the goal the decision maker and the commander work on in dialogue, "- 裏: ..."
+# is a goal handed to a worker (wtclose/references/goal_tags.md).
+# 「今やっているゴール」の節の、選ばれているゴールの行。「- 表: [<印>] …」は決定者と
+# 司令塔が対話で進めるゴール、「- 裏: …」は worker に渡して進めるゴールである。
+# The tag follows the rule of goal_tag(): it holds a character other than spaces
+# and tabs, and a space or a tab comes after "]" (review of #1030).
+# 印は goal_tag() と同じ決まりで読む。空白とタブでない字を 1 字以上持ち、「]」の
+# 直後に空白かタブが在る(#1030 のレビュー)。
+GOAL_LINE = re.compile(r"^- (表|裏): \[([^\[\]]*[^\[\] \t][^\[\]]*)\][ \t]")
+
+
+class Goals:
+  """What the goal table and --goal read from the state file / ゴールの表と --goal が状態ファイルから読む物
+
+  section  the lines of "今やっているゴール" to copy, as step_next copies "次の入口":
+           a copy does not track the comments, since no line of a copy is read
+           as a word of this script
+           「今やっているゴール」の節の、写す行。step_next の「次の入口」の写しと同じ
+           読み方である。写しは、コメントを追わない。写しの行は、このスクリプトの
+           言葉として読まれないためである
+  items    {section title: goal_items()} of "ユーザー待ち" and "次の入口"
+  chosen   [(tag, "表" or "裏", line)] of the lines of "今やっているゴール" that
+           start with "- 表: [tag]" or "- 裏: [tag]", read outside the block
+           comments as the items are (review of #1030): a line kept in a comment
+           chooses no goal. A comment that closes on the line is dropped before
+           the tag is read; line is the line as it was written
+           「今やっているゴール」の節の、「- 表: [印]」か「- 裏: [印]」で始まる行。
+           行と同じく、ブロックのコメントの外から読む(#1030 のレビュー)。コメントに
+           残した行は、ゴールを選ばない。行の中で閉じるコメントは、印を読む前に
+           落とす。line は、字面のままの行である
+  side     {chosen goal: "表" or "裏"}, in the order of the section; the first
+           line of a tag wins, and the two fixed tags are not goals
+           選ばれているゴールと、表か裏か。節に出た順。同じ印は先の行を採り、決まった
+           2 つの印はゴールに数えない
+  order    the goals to choose from: the chosen ones first, then the other tags
+           in the order they first appear in "ユーザー待ち" and then "次の入口"
+           選べるゴール。選ばれているゴールが先で、残りは「ユーザー待ち」「次の入口」の
+           順に見て、印が初めて出た順
+  """
+  SECTIONS = (SEC_WAITING, SEC_NEXT)
+  FIXED = (TAG_NONE, TAG_UNKNOWN)
+
+  def __init__(self, text):
+    self.section = copied_lines(text, SEC_GOALS)
+    self.items = {title: goal_items(text, title) for title in self.SECTIONS}
+    self.chosen = []
+    for line in section_outside_block_comments(text, SEC_GOALS):
+      found = GOAL_LINE.match(strip_inline_comments(line))
+      if found:
+        self.chosen.append((found.group(2), found.group(1), line))
+    self.side = {}
+    for tag, side, _line in self.chosen:
+      if tag not in self.FIXED:
+        self.side.setdefault(tag, side)
+    self.order = list(self.side)
+    for title in self.SECTIONS:
+      for tag, _lines in self.items[title]:
+        if tag is not None and tag not in self.FIXED and tag not in self.order:
+          self.order.append(tag)
+
+  def count(self, tag):
+    """(items of "ユーザー待ち", items of "次の入口") with this tag; None is "no tag" / その印の行数。None は印の無い行"""
+    return tuple(sum(1 for found, _lines in self.items[title] if found == tag) for title in self.SECTIONS)
+
+  def counts(self, tag):
+    waiting, nxt = self.count(tag)
+    return f"{SEC_WAITING} {waiting}・{SEC_NEXT} {nxt}"
+
+  def chosen_lines(self, tag):
+    """The lines of "今やっているゴール" that start with "- 表: [tag]" or "- 裏: [tag]" / その印の、表か裏の行"""
+    return [line for found, _side, line in self.chosen if found == tag]
+
+  def known(self):
+    """The tags --goal can read: order, then each fixed tag that has a line / --goal で読める印"""
+    return self.order + [tag for tag in self.FIXED if any(self.count(tag)) or self.chosen_lines(tag)]
 
 
 WORKER_LINE = re.compile(r"^\s*[-*]\s+([^\s(（]+)\s*[(（](.*)$")
@@ -994,7 +1252,7 @@ def commander_marker(words, cwd, base, main_root):
   """A simple command that names a commander of this project / この司令塔の名乗りか
 
   - "bash .../commander_rename.sh" (not --base) run at the project
-  - "python3 -I .../wtload.py" (not --no-rename) run at the project
+  - "python3 -I .../wtload.py" (neither --no-rename nor --goal) run at the project
   - "herdr agent rename <pane> <base or base-...>", or the literal
     "commander-$(...)" of the old /wt step 3 run at the project (before #842)
   """
@@ -1010,7 +1268,11 @@ def commander_marker(words, cwd, base, main_root):
   if name == RENAME_SCRIPT:
     return "--base" not in rest
   if name == LOAD_SCRIPT:
-    return "--no-rename" not in rest
+    # --goal reads the state file only and names nobody (#1025): a run of it,
+    # by the commander or by anyone who looks at the state, starts no session.
+    # --goal は状態ファイルを読むだけで、名前を付けない。司令塔が流しても、状態を
+    # 見るだけのだれかが流しても、セッションの始まりには数えない。
+    return "--no-rename" not in rest and "--goal" not in rest
   return False
 
 
@@ -2291,8 +2553,7 @@ def next_entry(ctx):
   """The lines of "next entry", without empty and comment-only ones / 「次の入口」の行(空の行とコメントだけの行を除く)"""
   if ctx.state.text is None:
     return []
-  return [line for line in section_lines(ctx.state.text, SEC_NEXT)
-          if not re.match(r"^\s*(<!--.*-->)?\s*$", line)]
+  return copied_lines(ctx.state.text, SEC_NEXT)
 
 
 def step_no_quorum(ctx, rep):
@@ -2302,14 +2563,14 @@ def step_no_quorum(ctx, rep):
   wt/references/quorum.md), and that line is the only thing that carries
   "--no-quorum" over to the next session. It is printed as a note before the
   units, so that the commander reads it before it hands a merge gate to the
-  secretary. The line also stays in the copy of "next entry" (step 7). It is
+  secretary. The line also stays in the copy of "next entry" (step 8). It is
   printed however old the state file is: leaving it out would send a diff to
   outside models against the decision maker's word, printing it needlessly
   only skips one review.
   司令塔は、合議を外した作業単位ごとに 1 行を「次の入口」に書く(wt/references/
   quorum.md の W-142)。「--no-quorum」を次のセッションへ運ぶのは、この行だけで
   ある。司令塔が関所を secretary に委ねる前に読めるように、作業単位より先に注意と
-  して出す。行は、「次の入口」の写し(手順 7)にもそのまま残る。状態ファイルが古く
+  して出す。行は、「次の入口」の写し(手順 8)にもそのまま残る。状態ファイルが古く
   ても出す。出さないと、決定者の指示に反して差分を外のモデルに送ることになり、
   余計に出しても、審査を 1 回省くだけで済むためである。
   """
@@ -2319,8 +2580,140 @@ def step_no_quorum(ctx, rep):
                "この作業単位では合議を呼ばず、関所を委ねるときは「合議は呼ばない」と渡す(/wt の W-142)")
 
 
+def copy_line(rep, line):
+  """Print one line of a copy of the state file / 状態ファイルの写しの 1 行を出す
+
+  A copy runs down to the next "## " heading (step 2 of wtload/SKILL.md), so no
+  line of a copy may be a heading. The sections are cut at the lines that start
+  with "# " or "## ", but one_line() also folds the line breaks that only
+  Unicode knows (U+2028 and the like): "##" + U+2028 + "x" is no heading in the
+  state file and becomes "## x" on its way out. Such a line gets a backslash in
+  front (review of #1030).
+  写しは、次の「## 」の見出しの前までである(wtload/SKILL.md の手順 2)。なので、写しの
+  行は、見出しになってはいけない。節は「# 」か「## 」で始まる行で切るが、one_line() は
+  Unicode だけが知る改行(U+2028 など)も畳む。「##」+ U+2028 +「x」は、状態ファイルの
+  中では見出しでなく、出すときに「## x」になる。そういう行には、頭に「\」を付ける
+  (#1030 のレビュー)。
+  """
+  text = one_line(line)
+  rep.line("\\" + text if re.match(r"^##? ", text) else text)
+
+
+def step_goals(ctx, rep):
+  """7. Print the goal table / ゴールの表を出す (#1025)
+
+  The items of "ユーザー待ち" and "次の入口" are counted by the goal tag at their
+  head, one line per goal, and the commander is told to stop and let the user
+  choose a goal. Every line of the table starts with a head this script decides
+  (two spaces, then a number, "[" or "印"), so a tag that starts with "→" or
+  "待ち受け:" never makes a line of that form; the "→" lines hold no value from
+  outside. The lines of "今やっているゴール" come last, as a copy: a section
+  whose heading ends with "(状態ファイルの写し)" is a copy down to the next "## "
+  heading (step 2 of wtload/SKILL.md).
+  Nothing is printed for a state file without a goal to choose from (only
+  untagged items and the two fixed tags, and no chosen goal): a table without a
+  numbered line would make the commander stop with nothing to choose. So the
+  table is there exactly when there is a goal to choose. For a state file that
+  is stale or whose as_of cannot be read, one line says why there is no table,
+  whether it has a goal to choose or not: its tags are not to be trusted any
+  more than its "next entry".
+  「ユーザー待ち」と「次の入口」の行を、行の頭のゴールの印で数え、ゴール 1 本につき
+  1 行で出す。司令塔には、止まって利用者にゴールを選んでもらうように言う。表の行は
+  全部、このスクリプトが決めた頭(空白 2 つと、番号か「[」か「印」)で始まるので、印が
+  「→」や「待ち受け:」で始まっていても、その形の行にならない。「→」の行は、外から
+  来た字を持たない。「今やっているゴール」の節の行は、写しとして最後に出す。見出しが
+  「(状態ファイルの写し)」で終わる節は、次の「## 」の見出しの前までが写しである
+  (wtload/SKILL.md の手順 2)。
+  選べるゴールが 1 本も無い状態ファイル(印の無い行と、決まった 2 つの印の行しか
+  無く、選ばれているゴールも無い物)では、何も出さない。番号の付く行が無い表を出すと、
+  司令塔は、選ぶ物が無いのに止まることになる。なので、表が在ることと、選べるゴールが
+  在ることは、いつも同じである。状態ファイルが古いときと、as_of が読めないときは、
+  選べるゴールが在っても無くても、表を出さない理由を 1 行で出す。その印は、「次の入口」と
+  同じく信用しない。
+  """
+  if ctx.state.text is None:
+    return
+  # The freshness comes first, also without a goal to choose from: step 4 of
+  # wtload/SKILL.md tells the commander not to trust "next entry" when this line
+  # is printed, and a state file whose as_of cannot be read has no other line
+  # that says so (review of #1030).
+  # 鮮度を先に見る。選べるゴールが無くても出す。wtload/SKILL.md の手順 4 は、この行が
+  # 出たときに「次の入口」を信用しないと決めていて、as_of が読めない状態ファイルには、
+  # それを言う行がほかに無い(#1030 のレビュー)。
+  if ctx.state.as_of_ns is None:
+    rep.line("ゴールの表: 出さない(as_of が読めない)")
+    return
+  # The same test as the note of step_state / step_state の注意と同じ判定
+  if days(ctx.now - ctx.state.as_of_ns) > STALE_DAYS:
+    rep.line("ゴールの表: 出さない(状態ファイルが古い)")
+    return
+  goals = Goals(ctx.state.text)
+  if not goals.order:
+    return
+  rep.line(f"## ゴールの表(利用者の決定を待つ行: {len(goals.items[SEC_WAITING])} 行)")
+  for number, tag in enumerate(goals.order, 1):
+    side = goals.side.get(tag)
+    rep.line(f"  {number}. [{tag}] {goals.counts(tag)}" + (f"({side})" if side else ""))
+  for head, tag, todo in ((f"[{TAG_NONE}]", TAG_NONE, None),
+                          (f"[{TAG_UNKNOWN}]", TAG_UNKNOWN, TODO_GOAL_UNKNOWN),
+                          ("印の無い行:", None, TODO_GOAL_UNTAGGED)):
+    if not any(goals.count(tag)):
+      continue
+    rep.line(f"  {head} {goals.counts(tag)}")
+    if todo:
+      rep.line(todo_line(todo))
+  if goals.side:
+    rep.line(f"選べるゴール: {len(goals.order)} 本(選ばれているゴール: {len(goals.side)} 本)")
+  else:
+    rep.line(f"選べるゴール: {len(goals.order)} 本(選ばれているゴールは、状態ファイルに無い)")
+  rep.line(todo_line(TODO_GOAL_STOP))
+  if goals.section:
+    rep.line(f"## {SEC_GOALS}(状態ファイルの写し)")
+    for line in goals.section:
+      copy_line(rep, line)
+
+
+def step_goal_lines(ctx, rep):
+  """4 (--goal). Copy the lines of one goal tag / 1 つの印の行を写す (#1025)
+
+  The commander runs the script again with --goal '<tag>' after the user chose
+  a goal from the table. Only the state file is read. The lines are printed as
+  copies, also from a stale state file; the note of step_state still says that
+  the file is stale. A tag that has no line prints the tags that have one, and
+  the exit code stays 0.
+  利用者が表からゴールを選んだ後に、司令塔が --goal '<印>' を付けて流し直す。読むのは
+  状態ファイルだけである。行は、写しとして出す。状態ファイルが古くても出す。古い
+  ことは、step_state の注意が、そのまま言う。行の無い印では、行の在る印の一覧を出し、
+  終了コードは 0 のままにする。
+  """
+  if ctx.state.text is None:
+    return
+  tag = ctx.opts["goal"]
+  goals = Goals(ctx.state.text)
+  chosen = goals.chosen_lines(tag)
+  found = {title: [lines for item_tag, lines in goals.items[title] if item_tag == tag]
+           for title in Goals.SECTIONS}
+  if not chosen and not any(found.values()):
+    rep.line(f"印 [{tag}] の行は、状態ファイルに無い。在る印は、次のとおりである")
+    for known in goals.known():
+      rep.line(f"  [{known}]")
+    return
+  if chosen:
+    rep.line(f"## {SEC_GOALS}のうち [{tag}] の行(状態ファイルの写し)")
+    for line in chosen:
+      copy_line(rep, line)
+  for title in Goals.SECTIONS:
+    if not found[title]:
+      rep.line(f"## {title}のうち [{tag}] の行: 無い")
+      continue
+    rep.line(f"## {title}のうち [{tag}] の行(状態ファイルの写し)")
+    for lines in found[title]:
+      for line in lines:
+        copy_line(rep, line)
+
+
 def step_next(ctx, rep):
-  """7. Copy "next entry" / 「次の入口」を写す"""
+  """8. Copy "next entry" / 「次の入口」を写す"""
   if ctx.state.text is None:
     return
   body = next_entry(ctx)
@@ -2329,11 +2722,11 @@ def step_next(ctx, rep):
     return
   rep.line(f"## {SEC_NEXT}(状態ファイルの写し)")
   for line in body:
-    rep.line(line)
+    copy_line(rep, line)
 
 
 def parse_args(argv):
-  opts = {"full": False, "no_rename": False, "cwd": None}
+  opts = {"full": False, "no_rename": False, "cwd": None, "goal": None}
   args = list(argv)
   while args:
     arg = args.pop(0)
@@ -2343,6 +2736,19 @@ def parse_args(argv):
       opts["no_rename"] = True
     elif arg == "--cwd" and args:
       opts["cwd"] = args.pop(0)
+    elif arg == "--goal" and args:
+      # The next argument is the tag whatever it starts with ("--full" can be a
+      # tag). One pair of "[" and "]" around it is dropped, so that the commander
+      # can paste "[...]" from the table as it is.
+      # 次の引数は、何で始まっていても印として読む(「--full」も印になりうる)。外側の
+      # 1 組の「[」と「]」は除く。司令塔が、表の「[…]」をそのまま貼れるようにする。
+      goal = args.pop(0)
+      if len(goal) >= 2 and goal.startswith("[") and goal.endswith("]"):
+        goal = goal[1:-1]
+      if not goal:
+        print("wtload.py: --goal needs a tag, and the tag is empty / --goal の印が空である", file=sys.stderr)
+        sys.exit(64)
+      opts["goal"] = goal
     elif arg in ("-h", "--help"):
       print(__doc__.strip())
       sys.exit(0)
@@ -2357,6 +2763,17 @@ def main(argv):
   ctx = Context(os.path.abspath(opts["cwd"] or os.getcwd()), opts)
   rep = Report()
   rep.guard("場所の確認", locate, ctx, rep)
+  if opts["goal"] is not None:
+    # --goal reads the state file only: no rename, sync, units, keys or bells.
+    # Choosing a goal would otherwise call "atuin sync" and gh again and print
+    # the same notes twice (#1025).
+    # --goal は状態ファイルだけを読む。名前の付け直し・同期・作業単位・鍵・呼び鈴は
+    # 行わない。行うと、ゴールを選ぶたびに atuin sync と gh を呼び、同じ注意を 2 回
+    # 出すことになる(#1025)。
+    rep.guard("手順 3(状態ファイル)", step_state, ctx, rep)
+    rep.guard("手順 4(ゴールの行)", step_goal_lines, ctx, rep)
+    print(rep.text())
+    return 1 if rep.broken else 0
   rep.guard("手順 1(名前の付け直し)", step_rename, ctx, rep)
   rep.guard("手順 1(窓の確認)", check_window, ctx, rep)
   rep.guard("手順 2(atuin sync)", step_sync, ctx, rep)
@@ -2365,7 +2782,8 @@ def main(argv):
   rep.guard("手順 4(作業単位)", step_units, ctx, rep)
   rep.guard("手順 5(GPG と ssh)", step_keys, ctx, rep)
   rep.guard("手順 6(呼び鈴)", step_mail, ctx, rep)
-  rep.guard("手順 7(次の入口)", step_next, ctx, rep)
+  rep.guard("手順 7(ゴールの表)", step_goals, ctx, rep)
+  rep.guard("手順 8(次の入口)", step_next, ctx, rep)
   print(rep.text())
   return 1 if rep.broken else 0
 
