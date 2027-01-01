@@ -2178,12 +2178,14 @@ class WindowTest(Base):
        "決めてもらう(wt/SKILL.md の手順 3「司令塔の起動」)"),
       (["claude", "--settings=/x.json"], {}, UNKNOWN + "起動に --settings が在り、", TODO_WINDOW),
       (["claude"], {"settings": {"autoCompactWindow": 400000}}, SMALLER + "ユーザー設定の autoCompactWindow 400000 が",
-       "利用者に知らせ、ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を 1000000 に戻して"
+       "利用者に知らせ、今のセッションで続けるか、状態を書き出して素の claude で起動し直すかを決めてもらう。"
+       "起動し直す前に、ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を 1000000 に戻して"
        "配備してもらう。戻して配備するまで、起動し直しても窓は戻らない"),
       (["claude"], {"WTLOAD_CLAUDE_SETTINGS": bare},
        f"ユーザー設定 {bare} に autoCompactWindow が無い。何も指定が無ければ、2.1.334 の既定の auto は 400k になる)",
        ".config/claude/settings.json の最上位に autoCompactWindow 1000000 が在り、配備(mise run nix:switch)が"
-       "済んでいるかを確かめ、利用者に知らせる。利用者が窓を別の手段で 1M にしていると分かっていれば、そのまま続ける"),
+       "済んでいるかを確かめ、利用者に知らせる。利用者が窓を別の手段で 1M にしていると分かっていれば、そのまま続ける。"
+       "分からなければ、今のセッションで続けるか、原因を直してから状態を書き出して素の claude で起動し直すかを決めてもらう"),
     ]
     for argv, kw, note, todo in rows:
       with self.subTest(note=note):

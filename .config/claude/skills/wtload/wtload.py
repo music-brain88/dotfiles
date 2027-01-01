@@ -2031,14 +2031,17 @@ def check_window(ctx, rep):
     return
   if smaller:
     rep.note(f"司令塔の自動の要約の窓が 1M でない({why})",
-             "利用者に知らせ、ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を"
+             "利用者に知らせ、今のセッションで続けるか、状態を書き出して素の claude で起動し直すかを決めてもらう。"
+             "起動し直す前に、ユーザー設定(.config/claude/settings.json)の最上位の autoCompactWindow を"
              " 1000000 に戻して配備してもらう。戻して配備するまで、起動し直しても窓は戻らない")
     return
   rep.note(f"司令塔の自動の要約の窓が 1M かを確かめられない({why}。何も指定が無ければ、2.1.334 の既定の auto は"
            " 400k になる)",
            ".config/claude/settings.json の最上位に autoCompactWindow 1000000 が在り、"
            "配備(mise run nix:switch)が済んでいるかを確かめ、利用者に知らせる。"
-           "利用者が窓を別の手段で 1M にしていると分かっていれば、そのまま続ける")
+           "利用者が窓を別の手段で 1M にしていると分かっていれば、そのまま続ける。"
+           "分からなければ、今のセッションで続けるか、原因を直してから状態を書き出して"
+           "素の claude で起動し直すかを決めてもらう")
 
 
 def step_sync(ctx, rep):
